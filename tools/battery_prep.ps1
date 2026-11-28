@@ -115,10 +115,14 @@ if ($oraclesFrozen) {
     foreach ($t in $Targets) {
         $src = TargetPath $t
         Invoke-Raw "tools\diff\oracle\$t.pkl_gen.ir"  $oracleGen @("ir", $src)
-        Invoke-Raw "tools\diff\oracle\$t.pkl_gen.irx" $oracleGen @("irx", $src)
+        # `irx` has a disk cache keyed by source path and dependency hashes.
+        # A stale entry from an earlier toolchain shadows the current compiler
+        # and silently produces a short oracle, so oracle regeneration must
+        # never consult it.
+        Invoke-Raw "tools\diff\oracle\$t.pkl_gen.irx" $oracleGen @("irx", "--no-cache", $src)
     }
     Invoke-Raw "tools\diff\oracle\gen2_run_one.pkl.ir"  $oracleGen @("ir", $gen2)
-    Invoke-Raw "tools\diff\oracle\gen2_run_one.pkl.irx" $oracleGen @("irx", $gen2)
+    Invoke-Raw "tools\diff\oracle\gen2_run_one.pkl.irx" $oracleGen @("irx", "--no-cache", $gen2)
     $genLabel = "Rust"
     if ($oracleGen -ne $batteryCommonCli) { $genLabel = "PICKLED SEED CLI" }
     Write-Output "PREP oracles (14 IR/IRX pairs, REGENERATED from $genLabel): $($sw.Elapsed.TotalSeconds.ToString('F1'))s"
