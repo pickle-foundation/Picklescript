@@ -1,4 +1,7 @@
 $ErrorActionPreference = "Continue"
+# Release gate: fail closed on unpinned bootstrap inputs. Set PKL_STRICT_TRUST=0
+# explicitly when experimenting with a seed that has no pin yet.
+if ($env:PKL_STRICT_TRUST -eq "") { $env:PKL_STRICT_TRUST = "1" }
 # Auto-GC is the shipped default now: the port's codegen emits shadow frames for
 # the managed homes of every collect-capable function, so the collector roots them
 # and the former UAF is gone. The battery therefore runs UNPINNED, exercising
@@ -143,10 +146,11 @@ Write-Output "GATE1 PORT PARITY (27x2): PASS=$gate1ok FAIL=$gate1fail"
 # compiled driver emits the same artifacts as the JIT, so one run through the AOT
 # driver covers both old loops; Rust is used only to bootstrap-link.
 $pklc2 = "tools\diff\port\pklc_gen2.exe"
+$gate2ok = 0; $gate2fail = 0
 if (-not (Invoke-BuildDriver "cli\gen2_run_one.pkl" $pklc2)) {
+    $gate2fail++
     Write-Output "GATE2 AOT GEN2: DRIVER BUILD FAILED"
 } else {
-    $gate2ok = 0; $gate2fail = 0
     foreach ($t in $Targets) {
         if ($t -eq "resolve" -or $t -eq "front" -or $t -eq "main") {
             $src = Join-Path $repoAbs $(if ($t -eq "main") { "cli\main.pkl" } else { "compiler\$t.pkl" })
@@ -174,6 +178,8 @@ if (-not (Invoke-BuildDriver "cli\gen2_run_one.pkl" $pklc2)) {
 # ---- GATE 3: gen2_run_one driver artifact parity (port/<gen2_run_one>_self vs oracle) ----
 $g3ir  = ByteEq "tools\diff\port\gen2_run_one_self.ir"  "tools\diff\oracle\gen2_run_one.pkl.ir"
 $g3irx = ByteEq "tools\diff\port\gen2_run_one_self.irx" "tools\diff\oracle\gen2_run_one.pkl.irx"
+$gate3fail = 0
+if (-not ($g3ir -and $g3irx)) { $gate3fail++ }
 Write-Output "GATE3 GEN2_DRIVER PARITY (2): ir=$g3ir irx=$g3irx"
 
 # ---- GATE 4: AOT driver runtime independence (Stage 4) ----
@@ -182,7 +188,9 @@ Write-Output "GATE3 GEN2_DRIVER PARITY (2): ir=$g3ir irx=$g3irx"
 # against the Rust oracles. Rust becomes bootstrap-only here: the compiled driver
 # runs the full pipeline standalone and produces Rust-identical artifacts.
 $pklc = "tools\diff\port\pklc_main.exe"
+$gate4ok = 0; $gate4fail = 0; $gate4skip = 0
 if (-not (Invoke-BuildDriver "cli\main.pkl" $pklc)) {
+    $gate4fail++
     Write-Output "GATE4 AOT DRIVER: BUILD FAILED"
 } else {
     $battery = @(Get-ChildItem "tests\pickle\*_main.pkl") + @(Get-ChildItem "tests\pickle\*_test.pkl")
@@ -192,7 +200,6 @@ if (-not (Invoke-BuildDriver "cli\main.pkl" $pklc)) {
     # basenames makes every target fail with "cannot read" and no .lex is produced.
     $aotPaths = @($battery | ForEach-Object { "tests\pickle\$($_.Name)" })
     & $pklc $aotPaths 2>&1 | Out-Null
-    $gate4ok = 0; $gate4fail = 0; $gate4skip = 0
     foreach ($n in $aotNames) {
         $portLex = "tools\diff\port\$n.pkl.lex"
         $oracleLex = "tools\diff\oracle\$n.pkl.lex"
@@ -237,6 +244,7 @@ $rtlibCand = Get-RtlibArchive
 $g7dir = "tools\diff\ptest"; New-Item -ItemType Directory -Path $g7dir -Force | Out-Null
 $gate7ok = 0; $gate7fail = 0
 if (-not $rtlibCand) {
+    $gate7fail++
     Write-Output "GATE7 PORT UNIT SUITE: RUNTIME ARCHIVE MISSING"
 } else {
 Invoke-BuildDriver "cli\test.pkl" $pklcTest | Out-Null
@@ -334,6 +342,7 @@ if (-not $rtlibCand) {
 $g10total = 0; $g10pass = 0; $g10fail = 0
 if (-not (Test-Path -LiteralPath $pklcTest)) { Invoke-BuildDriver "cli\test.pkl" $pklcTest | Out-Null }
 if (-not $rtlibCand) {
+    $g10fail++
     Write-Output "GATE10 PICKLE RUNTIME SUITE: RUNTIME ARCHIVE MISSING"
 } else {
     $g10dir = "tools\diff\ptest"; New-Item -ItemType Directory -Path $g10dir -Force | Out-Null
@@ -377,6 +386,7 @@ $g11tests = @(Get-ChildItem "tests\stdlib" -Recurse -Filter *_test.pkl)
 $g11ok = 0; $g11fail = 0; $g11skip = 0; $g11portOnly = 0; $g11dir = "tools\diff\g11"
 New-Item -ItemType Directory -Path $g11dir -Force | Out-Null
 if (-not $rtlibCand) {
+    $g11fail++
     Write-Output "GATE11 STDLIB BYTE-PARITY: RUNTIME ARCHIVE MISSING"
 } else {
     $g11dirAbs = Abs $g11dir
@@ -426,16 +436,18 @@ if (-not $rtlibCand) {
 # must then run with stdout+exit byte-identical to the frozen `pickle run` golden
 # for the same source (tools\capture_goldens.ps1).
 $pklcBuild = "tools\diff\port\pklc_build.exe"
+$g12ok = 0; $g12fail = 0; $g12skip = 0
 if (-not (Invoke-BuildDriver "cli\build.pkl" $pklcBuild)) {
+    $g12fail++
     Write-Output "GATE12 PORTED BUILD: DRIVER BUILD FAILED"
 } else {
     $rtlibCand = Get-RtlibArchive
     if (-not $rtlibCand) {
+        $g12fail++
         Write-Output "GATE12 PORTED BUILD: RUNTIME ARCHIVE MISSING (pickle rtlib driver build failed)"
     } else {
         $g12dir = "tools\diff\g12"
         New-Item -ItemType Directory -Path $g12dir -Force | Out-Null
-        $g12ok = 0; $g12fail = 0; $g12skip = 0
         $rtlibAbs = Abs $rtlibCand
         $goldenAbs = Abs $goldenDir
         $pklcBuildAbs = Abs $pklcBuild
@@ -481,16 +493,18 @@ if (-not (Invoke-BuildDriver "cli\build.pkl" $pklcBuild)) {
 # command line via GetCommandLineW/CommandLineToArgvW (routed through shell32 by the
 # ported PE linker), so os_args_main runs WITH arguments here, unlike the build block.
 $pklcRun = "tools\diff\port\pklc_run.exe"
+$g12bok = 0; $g12bfail = 0
 if (-not (Invoke-BuildDriver "cli\run.pkl" $pklcRun)) {
+    $g12bfail++
     Write-Output "GATE12b PORTED RUN: DRIVER BUILD FAILED"
 } else {
     $rtlibCand = Get-RtlibArchive
     if (-not $rtlibCand) {
+        $g12bfail++
         Write-Output "GATE12b PORTED RUN: RUNTIME ARCHIVE MISSING (pickle rtlib driver build failed)"
     } else {
         $g12bdir = "tools\diff\g12run"
         New-Item -ItemType Directory -Path $g12bdir -Force | Out-Null
-        $g12bok = 0; $g12bfail = 0
         $rtlibAbs = Abs $rtlibCand
         $goldenAbs = Abs $goldenDir
         $pklcRunAbs = Abs $pklcRun
@@ -541,12 +555,13 @@ if (-not (Invoke-BuildDriver "cli\run.pkl" $pklcRun)) {
 # golden. `history`/`builds` are not captured — their output tracks the live
 # git log, so there is no stable golden for them. ----
 $pklcMain = "tools\diff\port\pklc_cli.exe"
+$g13ok = 0; $g13fail = 0
 if (-not (Invoke-BuildDriver "cli\main.pkl" $pklcMain)) {
+    $g13fail++
     Write-Output "CLI PERSONALITY: DRIVER BUILD FAILED"
 } else {
     $g13dir = "tools\diff\g13"
     New-Item -ItemType Directory -Path $g13dir -Force | Out-Null
-    $g13ok = 0; $g13fail = 0
     $versionExpected = "$g13dir\expected_version.out"
     Set-Content -LiteralPath $versionExpected -Value ("pickle " + (Get-PickleVersion) + "`n") -NoNewline -Encoding ascii
     foreach ($c in @(@("-V", "V"), @("--version", "version"), @("jar", "jar"))) {
@@ -563,7 +578,7 @@ if (-not (Invoke-BuildDriver "cli\main.pkl" $pklcMain)) {
 
 # ---- Crash-stanza personality: an uncaught throw in a self-host compiled exe
 # (linked by the selfhost PE linker against the PICKLE runtime directory) must match
-# the frozen golden on all three channels byte for byte �?" exit code, stdout, and
+# the frozen golden on all three channels byte for byte — exit code, stdout, and
 # stderr. Runs with NO Rust (the selfhost linker is seed-built). ----
 $g14out = @()
 $g14pass = 0; $g14fails = 0
@@ -616,4 +631,26 @@ if ($g17fail -ne 0) { Write-Output "selfhost_gate.ps1 failed (exit $g17fail)" }
 
 $batterySw.Stop()
 Write-Output "===== BATTERY COMPLETE ($([math]::Round($batterySw.Elapsed.TotalMinutes, 2)) min) ====="
+
+# A missing driver or runtime archive prints a line and leaves the gate at zero
+# failures unless it is counted here. Sum every gate, including the nested
+# scripts' FAIL lines, so the process exit code is the battery result and a
+# skipped pillar cannot look green.
+$gateFailures = 0
+foreach ($n in @(
+    $gate1fail, $gate2fail, $gate3fail, $gate4fail, $gate6fail,
+    $gate7fail, $g8fail, $g9fail, $g10fail, $g11fail, $g12fail,
+    $g12bfail, $g13fail,
+    ([Math]::Max([int]$g14fail, [int]$g14fails)),
+    ([Math]::Max([int]$g15fail, [int]$g15fails)),
+    ([Math]::Max([int]$g16fail, [int]$g16fails)),
+    ([Math]::Max([int]$g17fail, [int]$g17fails))
+)) {
+    $gateFailures += [int]$n
+}
+if ($gateFailures -ne 0) {
+    Write-Output "===== BATTERY FAILED: $gateFailures failure(s) ====="
+    exit 1
+}
+Write-Output "===== BATTERY PASSED ====="
 

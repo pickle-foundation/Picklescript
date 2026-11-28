@@ -62,6 +62,18 @@ fn lowerFExt(f: IrFunc, e: IrExtern) -> X64Func {
     takeF(x64LowerModule(m, d, false))
 }
 
+fn lowerFSysV(f: IrFunc) -> X64Func {
+    let m = mkModuleOne(f)
+    let d = DiagnosticSink()
+    takeF(x64LowerModule(m, d, true))
+}
+
+fn lowerFExtSysV(f: IrFunc, e: IrExtern) -> X64Func {
+    let m = mkModuleExtern(f, e)
+    let d = DiagnosticSink()
+    takeF(x64LowerModule(m, d, true))
+}
+
 fn bytesHex(bs: List<int>) -> string {
     var acc = ""
     var i = 0
@@ -535,6 +547,107 @@ test fn large_frame_sizes_slots_in_bytes() {
     assertBytes(xf, "554889e54881ec20020000488b85f0fdffff4889ec5dc3")
 }
 
+/// 23 integer parameters: Win64 puts args 4..22 on the stack, SysV puts 6..22
+/// there. The last slots reach +0xC0 and +0x90, so both callees must encode
+/// `[rbp+0x80]` (and above) with disp32 instead of wrapping the signed disp8
+/// to a negative slot and reading the caller's frame.
+fn ints23() -> List<IrTy> {
+    var ts: List<IrTy> = []
+    var i = 0
+    while (i < 23) {
+        ts.push(IrTy.Int)
+        i = i + 1
+    }
+    ts
+}
+
+fn callee23() -> IrFunc {
+    var ps: List<IrParam> = []
+    var slots: List<IrTy> = []
+    var i = 0
+    while (i < 23) {
+        ps.push(IrParam("a" + str(i), IrTy.Int))
+        slots.push(IrTy.Int)
+        i = i + 1
+    }
+    mkFuncParams("f", "pkl_f", ps, IrTy.Int, slots, oneBlockTerm(
+        IrTerm.Return(0),
+        [IrInstr.LoadSlot(0, 22)]))
+}
+
+test fn callee_stack_arguments_past_127_use_disp32() {
+    let win = lowerF(callee23()).bytes
+    // mov rax, [rbp+0x80] - arg 14 under Win64 (16 + 32 + 10*8).
+    expect(containsSeq(win, [0x48, 0x8B, 0x85, 0x80, 0, 0, 0])).toBe(true)
+    let sysv = lowerFSysV(callee23()).bytes
+    // mov rax, [rbp+0x80] - arg 20 under SysV (16 + 14*8).
+    expect(containsSeq(sysv, [0x48, 0x8B, 0x85, 0x80, 0, 0, 0])).toBe(true)
+}
+
+/// The caller stores the same out-of-register arguments at [rsp+0x80] and
+/// beyond. A disp8 store wraps to a negative offset below rsp, outside the
+/// reserved argument area.
+fn callerInts23() -> IrFunc {
+    var ins: List<IrInstr> = []
+    var args: List<int> = []
+    var i = 0
+    while (i < 23) {
+        ins.push(IrInstr.Const(i, IrConst.Int(i)))
+        args.push(i)
+        i = i + 1
+    }
+    ins.push(IrInstr.Call(none, Callee.Extern(0), args))
+    IrFunc("g", "pkl_g", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, oneBlockTerm(
+        IrTerm.Return(none), ins), false, false, List<string>())
+}
+
+test fn caller_stack_arguments_past_127_use_disp32() {
+    let e = IrExtern("sink", ints23(), IrTy.Unit)
+    // mov [rsp+0x80], rax
+    expect(containsSeq(lowerFExt(callerInts23(), e).bytes, [0x48, 0x89, 0x84, 0x24, 0x80, 0, 0, 0])).toBe(true)
+    expect(containsSeq(lowerFExtSysV(callerInts23(), e).bytes, [0x48, 0x89, 0x84, 0x24, 0x80, 0, 0, 0])).toBe(true)
+}
+
+/// Nine floats: the stack spill must use a scratch register that is not a live
+/// argument register. Win64 passes four floats in xmm0..xmm3 and uses xmm5;
+/// SysV passes eight in xmm0..xmm7 and uses xmm15. Emitting xmm4 (the old bug)
+/// silently renamed it to xmm12 and clobbered an argument.
+fn floats9() -> List<IrTy> {
+    var ts: List<IrTy> = []
+    var i = 0
+    while (i < 9) {
+        ts.push(IrTy.Float)
+        i = i + 1
+    }
+    ts
+}
+
+fn callerFloats9() -> IrFunc {
+    var ins: List<IrInstr> = []
+    var args: List<int> = []
+    var i = 0
+    while (i < 9) {
+        ins.push(IrInstr.Const(i, IrConst.Float(i as float)))
+        args.push(i)
+        i = i + 1
+    }
+    ins.push(IrInstr.Call(none, Callee.Extern(0), args))
+    IrFunc("h", "pkl_h", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, oneBlockTerm(
+        IrTerm.Return(none), ins), false, false, List<string>())
+}
+
+test fn nine_float_arguments_spill_with_the_abi_scratch_register() {
+    let e = IrExtern("sink", floats9(), IrTy.Unit)
+    let win = lowerFExt(callerFloats9(), e).bytes
+    // movsd [rsp+0x20], xmm5
+    expect(containsSeq(win, [0xF2, 0x0F, 0x11, 0x6C, 0x24, 0x20])).toBe(true)
+    // movsd [rsp+0x20], xmm4 would clobber the fourth live argument.
+    expect(containsSeq(win, [0xF2, 0x0F, 0x11, 0x64, 0x24, 0x20])).toBe(false)
+    let sysv = lowerFExtSysV(callerFloats9(), e).bytes
+    // movsd [rsp+0x0], xmm15
+    expect(containsSeq(sysv, [0xF2, 0x44, 0x0F, 0x11, 0x7C, 0x24, 0x00])).toBe(true)
+}
+
 test fn x64_dump_smoke() {
     let f = mkFunc("f", "pkl_f", IrTy.Int, List<IrTy>(), oneBlockTerm(
         IrTerm.Return(0), [IrInstr.Const(0, IrConst.Int(42))]))
@@ -692,7 +805,7 @@ test fn inline_list_get_lowering() {
          IrInstr.Const(1, IrConst.Int(0)),
          IrInstr.Call(2, Callee.Extern(0), [0, 1])]))
     let xf = lowerFExt(f, e)
-    assertBytes(xf, "554889e54881ec5000000048894de8488b45e84889c148ba0000000000000000488b41184839c27d0a488b4128488b04d0eb0231c04889ec5dc3")
+    assertBytes(xf, "554889e54881ec5000000048894de8488b45e84889c148ba00000000000000004885d27813488b41184839c27d0a488b4128488b04d0eb0231c04889ec5dc3")
     expect(len(xf.relocs)).toBe(0)
 }
 
@@ -705,8 +818,9 @@ test fn inline_list_set_lowering() {
          IrInstr.LoadSlot(2, 1),
          IrInstr.Call(none, Callee.Extern(0), [0, 1, 2])]))
     let xf = lowerFExt(f, e)
-    // cmp rdx, rax; jge done; mov rax, [rcx+40]; mov [rax+rdx*8], r8.
-    expect(containsSeq(xf.bytes, [0x48, 0x39, 0xC2, 0x7D, 0x08, 0x48, 0x8B, 0x41, 0x28, 0x4C, 0x89, 0x04, 0xD0])).toBe(true)
+    // test rdx, rdx; js done; mov rax, [rcx+24]; cmp rdx, rax; jge done;
+    // mov rax, [rcx+40]; mov [rax+rdx*8], r8.
+    expect(containsSeq(xf.bytes, [0x48, 0x85, 0xD2, 0x78, 0x11, 0x48, 0x8B, 0x41, 0x18, 0x48, 0x39, 0xC2, 0x7D, 0x08, 0x48, 0x8B, 0x41, 0x28, 0x4C, 0x89, 0x04, 0xD0])).toBe(true)
     var calls = 0
     for (r in xf.relocs) {
         if (r.sym == "pickle_list_set") { calls = calls + 1 }

@@ -16,8 +16,13 @@
 #   * FIXED POINT the pickle-built build driver rebuilds itself byte-identically
 #
 # Genesis is only needed once. On a tree that already ships a seed (a committed
-# tools\bootstrap\seed\pklc_build.exe, or the output of a previous run), pass
+# tools\diff\selfhost\seed.exe, or the output of a previous run), pass
 # -Seed <path> and no Rust tool is required at all.
+#
+# A seed that is used is checked against the SHA-256 in `<seed>.sha256` when that
+# pin exists. Rebuilding a seed changes its bytes, so after reviewing the new
+# binary run `tools\selfhost.ps1 -SeedOnly -PinSeed` (or `-PinSeed` with the same
+# arguments) to update the pin, and commit both files together.
 
 param(
     [string]$Seed,
@@ -26,7 +31,8 @@ param(
     [string]$WorkDir = "tools\diff\selfhost",
     [string[]]$Only,
     [switch]$SeedOnly,
-    [switch]$NoVerify
+    [switch]$NoVerify,
+    [switch]$PinSeed
 )
 
 $ErrorActionPreference = "Stop"
@@ -131,6 +137,24 @@ if (-not (Test-Path -LiteralPath $SeedLib)) {
     throw "selfhost: runtime archive '$SeedLib' missing (pass -SeedLib, or run genesis with the Rust cli present)"
 }
 Write-Output "SELFHOST: seed=$Seed lib=$SeedLib out=$OutDir"
+
+# ---- Pin the seed before it is trusted -----------------------------------------
+# The pin lives next to the seed as `<seed>.sha256` and is committed with it. A
+# mismatched pin means the seed changed without review; refuse to run it. -PinSeed
+# is the explicit, reviewable way to accept a new seed after inspecting it.
+$seedPin = [System.IO.Path]::ChangeExtension($Seed, ".sha256")
+$seedHash = (Get-FileHash -LiteralPath $Seed -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($PinSeed) {
+    Set-Content -LiteralPath $seedPin -Value $seedHash -NoNewline
+    Write-Output "SELFHOST: pinned seed $seedHash -> $seedPin"
+} elseif (Test-Path -LiteralPath $seedPin) {
+    $want = ((Get-Content -LiteralPath $seedPin -Raw) -replace '\s', '').ToLowerInvariant()
+    if ($want -ne $seedHash) {
+        throw "selfhost: seed hash $seedHash does not match pinned $want; review the new seed and pass -PinSeed to accept it"
+    }
+} else {
+    Write-Output "SELFHOST: WARN no seed pin at $seedPin (pass -PinSeed to record one)"
+}
 
 if ($SeedOnly) { Write-Output "SELFHOST: DONE (seed only)"; exit 0 }
 
