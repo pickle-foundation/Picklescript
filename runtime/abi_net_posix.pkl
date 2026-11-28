@@ -44,6 +44,11 @@ const F_SETFL: int = 4
 const O_NONBLOCK: int = 2048
 const FIONREAD: int = 21531
 
+/// Suppresses `SIGPIPE` for this send. Without it, writing to a stream whose
+/// peer closed its receive side kills the process before the `EPIPE` can be
+/// returned to the caller.
+const MSG_NOSIGNAL: int = 16384
+
 const POLLIN: int = 1
 const POLLOUT: int = 4
 const POLLERR: int = 8
@@ -355,9 +360,9 @@ fn netAccept(s: int, meta: int) -> int {
 
 fn netSend(s: int, buf: int, n: int) -> int {
     worldRelease()
-    let rc = sysnoSendto(s, buf, n, 0, 0, 0)
+    let rc = sysnoSendto(s, buf, n, MSG_NOSIGNAL, 0, 0)
     worldAcquire()
-    if (rc == 0 - EAGAIN && optTimevalSet(s, SO_SNDTIMEO)) {
+    if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_SNDTIMEO)) {
         return 0 - ETIMEDOUT
     }
     return rc
@@ -368,7 +373,7 @@ fn netRecv(s: int, buf: int, n: int) -> int {
     worldRelease()
     let rc = sysnoRecvfrom(s, buf, n, 0, 0, 0)
     worldAcquire()
-    if (rc == 0 - EAGAIN && optTimevalSet(s, SO_RCVTIMEO)) {
+    if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_RCVTIMEO)) {
         return 0 - ETIMEDOUT
     }
     return rc
@@ -383,7 +388,7 @@ fn netSendTo(s: int, buf: int, n: int, fam: int, w0: int, w1: int, port: int) ->
             worldRelease()
             rc = sysnoSendto(s, buf, n, 0, sa as int, sl)
             worldAcquire()
-            if (rc == 0 - EAGAIN && optTimevalSet(s, SO_SNDTIMEO)) {
+            if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_SNDTIMEO)) {
                 rc = 0 - ETIMEDOUT
             }
         }
@@ -401,7 +406,7 @@ fn netRecvFrom(s: int, buf: int, n: int, meta: int) -> int {
         worldRelease()
         var rc = sysnoRecvfrom(s, buf, n, 0, sa as int, lp as int)
         worldAcquire()
-        if (rc == 0 - EAGAIN && optTimevalSet(s, SO_RCVTIMEO)) {
+        if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_RCVTIMEO)) {
             rc = 0 - ETIMEDOUT
         }
         if (rc >= 0) {
@@ -481,9 +486,20 @@ fn setOptTimeval(s: int, opt: int, ms: int) -> int {
     }
 }
 
+/// True when `s` is in non-blocking mode. Linux returns `EAGAIN` immediately
+/// for such a socket and never waits for a configured timeout, so a timeout
+/// value alone must not reclassify the miss as a timeout.
+fn sockNonBlocking(s: int) -> bool {
+    let fl = sysnoFcntl(s, F_GETFL, 0)
+    if (fl < 0) {
+        return false
+    }
+    return (fl & O_NONBLOCK) != 0
+}
+
 /// True when `opt` (a `SO_*TIMEO`) holds a nonzero timeout. Linux reports a
 /// timed-out blocking call as `EAGAIN`, the same code as a non-blocking miss;
-/// the timeout value is what tells the two apart.
+/// the timeout value and the file status flags together tell the two apart.
 fn optTimevalSet(s: int, opt: int) -> bool {
     unsafe {
         let tv = alloc(int, 2)
@@ -545,27 +561,24 @@ fn netSetOpt(s: int, which: int, val: int) -> int {
     return 0 - EINVAL
 }
 
+/// True when the host is exactly `localhost`.
+fn isLocalhost(host: *int, hostLen: int) -> bool {
+    if (hostLen != 9) {
+        return false
+    }
+    return rawByteAtBuf(host, 0) == 108 && rawByteAtBuf(host, 1) == 111 && rawByteAtBuf(host, 2) == 99 && rawByteAtBuf(host, 3) == 97 && rawByteAtBuf(host, 4) == 108 && rawByteAtBuf(host, 5) == 104 && rawByteAtBuf(host, 6) == 111 && rawByteAtBuf(host, 7) == 115 && rawByteAtBuf(host, 8) == 116
+}
+
 /// Parse "localhost" or a dotted quad into meta[0..3] = a, b, c, d.
 /// Returns 0 or -1.
 fn parseLocal4(meta: *int, host: *int, hostLen: int) -> int {
     unsafe {
-        if (hostLen == 9) {
-            let l0 = rawByteAtBuf(host, 0)
-            let l1 = rawByteAtBuf(host, 1)
-            let l2 = rawByteAtBuf(host, 2)
-            let l3 = rawByteAtBuf(host, 3)
-            let l4 = rawByteAtBuf(host, 4)
-            let l5 = rawByteAtBuf(host, 5)
-            let l6 = rawByteAtBuf(host, 6)
-            let l7 = rawByteAtBuf(host, 7)
-            let l8 = rawByteAtBuf(host, 8)
-            if (l0 == 108 && l1 == 111 && l2 == 99 && l3 == 97 && l4 == 108 && l5 == 104 && l6 == 111 && l7 == 115 && l8 == 116) {
-                meta[0] = 127
-                meta[1] = 0
-                meta[2] = 0
-                meta[3] = 1
-                return 0
-            }
+        if (isLocalhost(host, hostLen)) {
+            meta[0] = 127
+            meta[1] = 0
+            meta[2] = 0
+            meta[3] = 1
+            return 0
         }
         var oct = 0
         var digits = 0
@@ -627,6 +640,7 @@ fn netResolve(hostBuf: int, fam: int, out: int, max: int) -> int {
             hl = hl + 1
         }
         let meta = alloc(int, 4)
+        let local = isLocalhost(hp, hl)
         let rc = parseLocal4(meta, hp, hl)
         var count = 0
         if (rc == 0) {
@@ -636,11 +650,15 @@ fn netResolve(hostBuf: int, fam: int, out: int, max: int) -> int {
                 o[1] = (meta[0] & 255) | ((meta[1] & 255) << 8) | ((meta[2] & 255) << 16) | ((meta[3] & 255) << 24)
                 o[2] = 0
                 count = 1
-            } else if (fam == 6 && hl == 9) {
-                o[0] = 6
-                o[1] = 0
-                o[2] = 1 << 56
-                count = 1
+            }
+            // `localhost` has both forms. An any-family lookup returns both,
+            // matching the Windows resolver, so a service listening only on
+            // `::1` is still reachable through the default family.
+            if (local && (fam == 0 || fam == 6) && count < max) {
+                o[count * 3] = 6
+                o[count * 3 + 1] = 0
+                o[count * 3 + 2] = 1 << 56
+                count = count + 1
             }
         }
         free(meta)
