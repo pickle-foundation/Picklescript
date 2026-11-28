@@ -3,7 +3,7 @@ module runtime.abi_raw
 import { abiEngineAllocCount, abiEngineAllocBytes, abiEngineResetCounters, abiEngineRegister, abiEngineUnregister, abiEngineRegisteredCount, abiEngineRegisteredAt, abiEngineRegisteredBytes, abiEngineTempRoot, abiEngineTempUnroot, abiEngineTempCount, abiEngineParallelOn, abiGcPoll } from runtime.abi_gcengine
 import { writeStderr } from runtime.abi_stdio
 import { STR_BYTES_OFF } from runtime.layout
-import { abiShadowSelf, abiShadowSelfIfRegistered, SHADOW_W_ARENA_BASE, SHADOW_W_ARENA_USED, SHADOW_W_ARENA_CAP, SHADOW_W_ARENA_CHUNK } from runtime.abi_shadow
+import { abiShadowSelf, abiShadowSelfIfRegistered, shadowCriticalEnter, shadowCriticalExit, SHADOW_W_ARENA_BASE, SHADOW_W_ARENA_USED, SHADOW_W_ARENA_CAP, SHADOW_W_ARENA_CHUNK } from runtime.abi_shadow
 import { rawLockAcquire, rawLockRelease } from runtime.abi_lock
 import { sysHeapAlloc, sysHeapFree, sysExit } from runtime.abi_sys
 
@@ -42,19 +42,17 @@ import { sysHeapAlloc, sysHeapFree, sysExit } from runtime.abi_sys
 ///     expectations that a fresh block reads back as zero are written against
 ///     the `Heap` free-list model, not against this symbol.
 ///
-/// WHAT IS DELIBERATELY NOT PORTED - `raw.rs` also keeps a thread-local `LIVE`
-/// map from pointer to size, and `pickle_raw_free` panics with "raw free of a
-/// pointer that was not allocated (double free?)" when the pointer is not in
-/// it. The registry is not portable as it stands: Pickle's only module-level
-/// mutable storage is the `pickle_static_get` / `pickle_static_set` pair, and
-/// those are themselves still Rust symbols, so a port that waited on them would
-/// simply move the dependency rather than remove it. Nor would the map buy its
-/// cost here - the reference's own header calls it "not a safety mechanism",
-/// and no Pickle-level test reaches the panic. The consequence is recorded
-/// rather than hidden: a double free or a foreign pointer now reaches
-/// `HeapFree`, where the reference produced a clean diagnostic instead. That is
-/// a strictly worse failure mode for buggy programs and no change at all for
-/// correct ones, and it closes the moment `pickle_static_*` is ported.
+/// THE LIVE-BLOCK REGISTRY IS PORTED, WITH ONE DELIBERATE DIVERGENCE.
+/// `raw.rs` keeps a thread-local `LIVE` map from pointer to size and panics
+/// when a free names a pointer that is not in it. The port uses one
+/// process-wide open-addressing table under a lock instead: a raw block can
+/// legitimately be allocated on one thread and released on another, which the
+/// reference map would reject. The table catches double frees and foreign
+/// pointers before they reach the heap, where a second release corrupts the
+/// free list on POSIX or the process heap on Windows. It is a diagnostic
+/// guard, not a memory-safety mechanism: a dangling pointer used before free
+/// is still unchecked, exactly like the reference. A null pointer is ignored,
+/// because the port's own registry-growth helper frees a zero-capacity block.
 ///
 /// SIGNATURES. `pickle_raw_alloc(size: i64) -> usize` and
 /// `pickle_raw_free(ptr: usize)` - the latter returns nothing, so the body is
@@ -69,6 +67,176 @@ import { sysHeapAlloc, sysHeapFree, sysExit } from runtime.abi_sys
 /// tests that import these names from `runtime.abi_raw` are unchanged; the
 /// counters and registry themselves live and are documented in
 /// `abi_gcengine.pkl`.
+
+// ------------------------------------------------------ raw live-block registry
+
+/// Minimum table capacity. Open addressing with linear probing; `RAW_REG_TOMB`
+/// marks a deleted slot so a probe that passed it can still find a later key.
+/// The table is rebuilt when live entries plus tombstones reach 70 percent.
+const RAW_REG_MIN_CAP: int = 64
+const RAW_REG_TOMB: int = 1
+
+var rawRegKeys: int = 0
+var rawRegCap: int = 0
+var rawRegCount: int = 0
+var rawRegTomb: int = 0
+var rawRegLock: int = 0
+
+/// Both lock sites run inside `shadowCriticalEnter`/`shadowCriticalExit`.
+/// The probe and growth loops are ordinary loops, so a loop header inside the
+/// locked region carries a safepoint poll. A thread that parked there would
+/// hold `rawRegLock` across the collection; a peer blocked on the lock is
+/// counted as running and cannot reach a poll, so the collector's barrier
+/// never drains. The critical section keeps the holder runnable until it
+/// releases, and the peer then acquires, releases, and parks at its next poll.
+/// This is the same rule `geLock` follows.
+
+/// Report a fatal registry violation and exit. The message path does not
+/// allocate or take `rawRegLock`, so it is safe to call while the lock is held
+/// (the growth path does).
+fn rawRegFatal(msg: string) {
+    unsafe {
+        var p = &msg
+        let _ = writeStderr((p as int) + STR_BYTES_OFF, len(msg))
+    }
+    sysExit(1)
+}
+
+fn rawRegLockAddr() -> int {
+    var a = 0
+    unsafe {
+        a = (&rawRegLock) as int
+    }
+    a
+}
+
+/// Mix the pointer before masking. Heap blocks are 16-byte aligned, so the low
+/// four bits are constant; shifting them off and multiplying by the 32-bit
+/// golden ratio spreads sequential addresses across the table.
+fn rawRegHash(ptr: int, cap: int) -> int {
+    var h = ptr >> 4
+    h = h ^ (h >> 21)
+    h = h * 2654435761
+    return h & (cap - 1)
+}
+
+/// Insert into the current table without growing. The caller holds the lock.
+fn rawRegPlaceLocked(ptr: int) {
+    var i = rawRegHash(ptr, rawRegCap)
+    while (true) {
+        var k = 0
+        unsafe {
+            k = (rawRegKeys as *int)[i]
+        }
+        if (k == 0) {
+            unsafe {
+                (rawRegKeys as *int)[i] = ptr
+            }
+            rawRegCount = rawRegCount + 1
+            return
+        }
+        i = (i + 1) & (rawRegCap - 1)
+    }
+}
+
+/// Rebuild the table at `newCap`. The caller holds the lock.
+fn rawRegGrowLocked(newCap: int) {
+    let oldKeys = rawRegKeys
+    let oldCap = rawRegCap
+    let fresh = sysHeapAlloc(newCap * 8)
+    if (fresh == 0) {
+        rawRegFatal("fatal: pickle: raw allocation registry failed\n")
+    }
+    var i = 0
+    while (i < newCap) {
+        unsafe {
+            (fresh as *int)[i] = 0
+        }
+        i = i + 1
+    }
+    rawRegKeys = fresh
+    rawRegCap = newCap
+    rawRegCount = 0
+    rawRegTomb = 0
+    if (oldKeys != 0) {
+        i = 0
+        while (i < oldCap) {
+            var k = 0
+            unsafe {
+                k = (oldKeys as *int)[i]
+            }
+            if (k != 0 && k != RAW_REG_TOMB) {
+                rawRegPlaceLocked(k)
+            }
+            i = i + 1
+        }
+        sysHeapFree(oldKeys)
+    }
+}
+
+/// Record a live block. The caller holds the lock.
+fn rawRegInsertLocked(ptr: int) {
+    if (rawRegCap == 0) {
+        rawRegGrowLocked(RAW_REG_MIN_CAP)
+    }
+    if ((rawRegCount + rawRegTomb + 1) * 10 >= rawRegCap * 7) {
+        rawRegGrowLocked(rawRegCap * 2)
+    }
+    var i = rawRegHash(ptr, rawRegCap)
+    var tomb = -1
+    while (true) {
+        var k = 0
+        unsafe {
+            k = (rawRegKeys as *int)[i]
+        }
+        if (k == ptr) {
+            return
+        }
+        if (k == RAW_REG_TOMB) {
+            if (tomb < 0) {
+                tomb = i
+            }
+        } else if (k == 0) {
+            if (tomb >= 0) {
+                i = tomb
+                rawRegTomb = rawRegTomb - 1
+            }
+            unsafe {
+                (rawRegKeys as *int)[i] = ptr
+            }
+            rawRegCount = rawRegCount + 1
+            return
+        }
+        i = (i + 1) & (rawRegCap - 1)
+    }
+}
+
+/// Remove a live block; false when it was not registered. The caller holds
+/// the lock.
+fn rawRegRemoveLocked(ptr: int) -> bool {
+    if (rawRegCap == 0) {
+        return false
+    }
+    var i = rawRegHash(ptr, rawRegCap)
+    while (true) {
+        var k = 0
+        unsafe {
+            k = (rawRegKeys as *int)[i]
+        }
+        if (k == 0) {
+            return false
+        }
+        if (k == ptr) {
+            unsafe {
+                (rawRegKeys as *int)[i] = RAW_REG_TOMB
+            }
+            rawRegCount = rawRegCount - 1
+            rawRegTomb = rawRegTomb + 1
+            return true
+        }
+        i = (i + 1) & (rawRegCap - 1)
+    }
+}
 
 /// Allocate `size` raw bytes. Mirrors `raw.rs::pickle_raw_alloc`.
 ///
@@ -104,13 +272,30 @@ fn abiRawAlloc(size: int) -> int {
         }
         sysExit(1)
     }
+    shadowCriticalEnter()
+    rawLockAcquire(rawRegLockAddr())
+    rawRegInsertLocked(addr)
+    rawLockRelease(rawRegLockAddr())
+    shadowCriticalExit()
     return addr
 }
 
 /// Release a block previously returned by `abiRawAlloc`.
-/// Mirrors `raw.rs::pickle_raw_free`, minus the `LIVE` registry above.
+/// Mirrors `raw.rs::pickle_raw_free`: a pointer that is not live is reported
+/// and the process exits before the heap is touched.
 #[symbol("pickle_raw_free")]
 fn abiRawFree(ptr: int) {
+    if (ptr == 0) {
+        return
+    }
+    shadowCriticalEnter()
+    rawLockAcquire(rawRegLockAddr())
+    let live = rawRegRemoveLocked(ptr)
+    rawLockRelease(rawRegLockAddr())
+    shadowCriticalExit()
+    if (!live) {
+        rawRegFatal("fatal: pickle: raw free of a pointer that was not allocated (double free?)\n")
+    }
     sysHeapFree(ptr)
 }
 

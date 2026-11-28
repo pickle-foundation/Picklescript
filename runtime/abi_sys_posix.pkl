@@ -418,6 +418,41 @@ fn tlsInitLockAddr() -> int {
     a
 }
 
+/// Publish the table pointer with release semantics. `sys_cas` is the
+/// linker's acquire/release primitive: on AArch64 a successful compare is a
+/// `stlxr` (release), and on x86-64 `lock cmpxchg` is a full barrier. The
+/// compare is against zero, so only the first initializer can install a
+/// pointer; a loser frees its own tables instead of overwriting the winner.
+fn tlsTablePublish(v: int) -> int {
+    var a = 0
+    unsafe {
+        a = (&tlsValues) as int
+    }
+    return sys_cas(a, 0, v)
+}
+
+/// Read the table pointer with acquire semantics. The compare is against the
+/// value just loaded and writes that same value back, so it never changes the
+/// word; it only supplies the barrier a plain load lacks on AArch64. A zero
+/// answer means the publisher's store has not become visible yet, and the
+/// caller retries.
+fn tlsTableAcquire() -> int {
+    var a = 0
+    unsafe {
+        a = (&tlsValues) as int
+    }
+    while (true) {
+        let v = tlsValues
+        if (v == 0) {
+            return 0
+        }
+        let seen = sys_cas(a, v, v)
+        if (seen != 0) {
+            return seen
+        }
+    }
+}
+
 /// Install both tables. Called before `tlsLock` is taken, so a failed
 /// allocation leaves the module in the "no TLS" state rather than half-built.
 fn tlsInit() {
@@ -443,8 +478,21 @@ fn tlsInit() {
                 }
                 i = i + 1
             }
-            tlsTids = t
-            tlsValues = v
+            // Publish the values pointer first, then the tid table. A reader
+            // that sees a non-zero tid table has also acquired the pointer.
+            if (tlsTablePublish(v) == 0) {
+                tlsTids = t
+            } else {
+                sysHeapFree(t)
+                sysHeapFree(v)
+            }
+        } else {
+            if (t != 0) {
+                sysHeapFree(t)
+            }
+            if (v != 0) {
+                sysHeapFree(v)
+            }
         }
     }
     sysUnlockWord(tlsInitLockAddr())
@@ -489,12 +537,16 @@ fn sysTlsGet(slot: int) -> int {
     if (tlsTids == 0) {
         return 0
     }
+    let values = tlsTableAcquire()
+    if (values == 0) {
+        return 0
+    }
     let idx = tlsIndex(sysThreadId())
     if (idx < 0) {
         return 0
     }
     unsafe {
-        return (tlsValues as *int)[idx * TLS_SLOTS + slot]
+        return (values as *int)[idx * TLS_SLOTS + slot]
     }
 }
 
@@ -505,6 +557,10 @@ fn sysTlsSet(slot: int, v: int) -> int {
     }
     tlsInit()
     if (tlsTids == 0) {
+        return 0
+    }
+    let values = tlsTableAcquire()
+    if (values == 0) {
         return 0
     }
     let tid = sysThreadId()
@@ -546,13 +602,13 @@ fn sysTlsSet(slot: int, v: int) -> int {
         var s = 0
         while (s < TLS_SLOTS) {
             unsafe {
-                (tlsValues as *int)[idx * TLS_SLOTS + s] = 0
+                (values as *int)[idx * TLS_SLOTS + s] = 0
             }
             s = s + 1
         }
     }
     unsafe {
-        (tlsValues as *int)[idx * TLS_SLOTS + slot] = v
+        (values as *int)[idx * TLS_SLOTS + slot] = v
     }
     sysUnlockWord(tlsLockAddr())
     return 1
@@ -566,6 +622,10 @@ fn sysTlsThreadExit() {
     if (tlsTids == 0) {
         return
     }
+    let values = tlsTableAcquire()
+    if (values == 0) {
+        return
+    }
     let tid = sysThreadId()
     sysLockWord(tlsLockAddr())
     let idx = tlsIndex(tid)
@@ -573,7 +633,7 @@ fn sysTlsThreadExit() {
         var s = 0
         while (s < TLS_SLOTS) {
             unsafe {
-                (tlsValues as *int)[idx * TLS_SLOTS + s] = 0
+                (values as *int)[idx * TLS_SLOTS + s] = 0
             }
             s = s + 1
         }

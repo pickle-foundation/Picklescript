@@ -51,12 +51,12 @@ module runtime.abi_gcengine
 /// `regCapGrown` vs `abi_gc`'s `blockCapGrown`), so a helper reused across
 /// modules would collide. Public entry points are `abiEngine*`.
 
-import { shadowRegistryLockAcquire, shadowRegistryLockRelease, abiShadowRegistryHead, abiShadowSelf, abiShadowSelfIfRegistered, abiShadowReapDeadLocked, shadowCriticalEnter, shadowCriticalExit, SHADOW_W_NEXT, SHADOW_W_REG_BASE, SHADOW_W_REG_COUNT, SHADOW_W_REG_CAP, SHADOW_W_ALLOC_BYTES, SHADOW_W_ALLOC_COUNT, SHADOW_W_REG_BYTES, SHADOW_W_STATE, SHADOW_W_PARK, SHADOW_W_PARK_LOCK, SHADOW_W_CRITICAL, SHADOW_W_TEMP_BASE, SHADOW_W_TEMP_COUNT, SHADOW_W_TEMP_CAP, SHADOW_STATE_RUNNING, SHADOW_STATE_PARKED, SHADOW_STATE_NATIVE, SHADOW_STATE_COLLECTING } from runtime.abi_shadow
+import { shadowRegistryLockAcquire, shadowRegistryLockRelease, abiShadowRegistryHead, abiShadowSelf, abiShadowSelfIfRegistered, abiShadowReapDeadLocked, abiShadowClearExc, shadowCriticalEnter, shadowCriticalExit, SHADOW_W_NEXT, SHADOW_W_REG_BASE, SHADOW_W_REG_COUNT, SHADOW_W_REG_CAP, SHADOW_W_ALLOC_BYTES, SHADOW_W_ALLOC_COUNT, SHADOW_W_REG_BYTES, SHADOW_W_STATE, SHADOW_W_PARK, SHADOW_W_PARK_LOCK, SHADOW_W_CRITICAL, SHADOW_W_FLAGS, SHADOW_W_TEMP_BASE, SHADOW_W_TEMP_COUNT, SHADOW_W_TEMP_CAP, SHADOW_W_EXC_PAYLOAD, SHADOW_STATE_RUNNING, SHADOW_STATE_PARKED, SHADOW_STATE_NATIVE, SHADOW_STATE_COLLECTING } from runtime.abi_shadow
 import { abiClassOwnedMaskOf, abiClassFinalizerOf } from runtime.abi_classwords
 import { abiManagedRelease, abiRawParallelMode } from runtime.abi_raw
 import { rawLockAcquire, rawLockRelease, rawParkOn, rawWakeOn, rawWakeAllOn } from runtime.abi_lock
 import { MAP_BLOOM_OFF } from runtime.layout
-import { sysEnvPresent, sysEnvInt } from runtime.abi_sys
+import { sysEnvPresent, sysEnvInt, sysExit } from runtime.abi_sys
 
 /// Managed class ids on object words (mirror of `runtime/object` labels).
 /// Word 1 carries the id; string's id is 0 (see `abi_raw`'s note on word 0's
@@ -402,6 +402,14 @@ fn abiEngineUnregister(obj: *int) {
     if ((obj as int) == 0) {
         return
     }
+    // The registry blocks are swept by the collector under `shadowLock`, but
+    // this function is a mutator: it may run between a collection's start and
+    // the barrier. The loops below carry safepoint polls, so without this
+    // section the thread could park after reading a count/index and resume
+    // after the sweep has compacted the block, then write a stale slot. The
+    // critical section keeps the thread runnable until the mutation is done;
+    // the collector cannot finish its barrier, so it cannot start the sweep.
+    shadowCriticalEnter()
     var i = 0
     var found = false
     while (i < regCount && !found) {
@@ -448,6 +456,7 @@ fn abiEngineUnregister(obj: *int) {
             }
             regBytes = regBytes - psize
         }
+        shadowCriticalExit()
         return
     }
     unsafe {
@@ -460,6 +469,7 @@ fn abiEngineUnregister(obj: *int) {
     }
     regCount = regCount - 1
     regBytes = regBytes - size
+    shadowCriticalExit()
 }
 
 /// One-time read of `PKL_NO_AUTO_GC` (presence suppresses auto-collection),
@@ -591,10 +601,17 @@ fn geRegParallel(objAddr: int, size: int) -> int {
         cap = rec[SHADOW_W_REG_CAP]
     }
     if (count >= cap) {
+        // Growth copies the block and has a poll-bearing loop. The collector
+        // sweeps this block under `shadowLock`; a park between the copy and
+        // the publish would let the sweep compact the old block and then be
+        // overwritten by the stale copy. Keep the thread runnable until the
+        // new block is published.
+        shadowCriticalEnter()
         unsafe {
             rec[SHADOW_W_REG_BASE] = geRegGrow(rec[SHADOW_W_REG_BASE], cap, count)
             rec[SHADOW_W_REG_CAP] = geRegCapGrown(cap, count)
         }
+        shadowCriticalExit()
     }
     unsafe {
         ((rec[SHADOW_W_REG_BASE]) as *int)[count] = objAddr
@@ -667,6 +684,13 @@ fn abiEngineRegister(objAddr: int) {
         }
         if (stressGc != 0 || geAllocBytesOf(rec) >= th) {
             abiEngineCollect(false)
+            // The collection is over, so the in-flight pin has done its job.
+            // The serial path below clears it on both exits; the parallel path
+            // used to return here with the mark still set, which kept the
+            // triggering object alive forever.
+            if (pinning != 0) {
+                geRegUnpin(objAddr)
+            }
             return
         }
         if (pinning != 0) {
@@ -1004,6 +1028,10 @@ fn geMarkFromRoots() {
                 geEnqueue((tb as *int)[ti])
                 ti = ti + 1
             }
+            // The thread's pending exception payload. It is a managed object
+            // held only by the node, so without this enqueue a collection
+            // between throw and take could reclaim it.
+            geEnqueue((threadNode as *int)[SHADOW_W_EXC_PAYLOAD])
             threadNode = (threadNode as *int)[SHADOW_W_NEXT]
         }
     }
@@ -1299,6 +1327,22 @@ fn abiGcPoll() {
         if (node[SHADOW_W_STATE] == SHADOW_STATE_COLLECTING) {
             return
         }
+        // A native section already uncounted this thread in `abiGcEnterNative`.
+        // Parking it here would decrement a second time, and the matching
+        // `abiGcLeaveNative` would then see RUNNING and skip the restore,
+        // leaving the barrier count permanently short (negative under load).
+        // The collector does not wait for native threads, and a native section
+        // must not touch the managed heap until `abiGcLeaveNative` polls.
+        if (node[SHADOW_W_STATE] == SHADOW_STATE_NATIVE) {
+            return
+        }
+        // A thread on its way out is uncounted by `abiGcThreadExited` and still
+        // runs the entry lambda's epilogue, whose TLS teardown walks a table.
+        // Parking there would decrement the barrier a second time with no
+        // matching restore.
+        if (node[SHADOW_W_FLAGS] != 0) {
+            return
+        }
         // Runtime-internal critical section: a peer may be blocked on the
         // lock this thread holds (with `rawLockAcquire`, so it is counted and
         // cannot park). Parking here would stall the collector's barrier
@@ -1405,6 +1449,10 @@ fn abiGcThreadExited() {
             // also keeps a throw that unwound past a helper from retaining
             // objects forever.
             (self as *int)[SHADOW_W_TEMP_COUNT] = 0
+            // A pending exception can no longer reach a handler on this thread,
+            // so drop the payload root instead of retaining it until the node
+            // is recycled.
+            abiShadowClearExc(self)
             if ((self as *int)[SHADOW_W_STATE] == SHADOW_STATE_NATIVE) {
                 return
             }
