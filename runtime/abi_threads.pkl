@@ -37,8 +37,9 @@ module runtime.abi_threads
 ///   [2] exit code (reserved) [3] body closure object (as int)
 ///   [4] entry closure object (as int)
 ///   [5] task id              [6] failure message (reserved)
-///   [7] joined flag          [8] record lock
-///   [9] shadow registry node (retired by the first reaper)
+///   [7] join state           [8] record lock
+///   [9] shadow registry node (retired by the reaper)
+///   [10] join wait cell
 ///
 /// Both closures are GC objects that the raw record cannot keep alive by
 /// itself, so spawn takes a temp-root lease on each. The entry's lease is
@@ -47,12 +48,13 @@ module runtime.abi_threads
 /// the same window native's `TASKS` table closes by being a GC root.
 ///
 /// JOINS. The record lock makes `join`/`finished` safe against each other: the
-/// joiner owns the wait, keeps the OS handle open until the thread has exited,
-/// and clears the handle under the lock before closing it. A second joiner sees
-/// `joined` set and does not wait again (the first joiner already reaped it).
+/// first joiner claims the wait, keeps the OS handle open until the thread has
+/// exited, and clears the handle under the lock before closing it. A second
+/// joiner sees the claim and parks on the record's wait cell until the owner
+/// publishes `reaped`; it must never return while the target is still running.
 /// `finished` performs its zero-timeout probe under the same lock, so the
 /// handle cannot be closed while a probe is in flight. Whoever observes the OS
-/// thread exit also retires its shadow-registry node: the first reaper clears
+/// thread exit also retires its shadow-registry node: the reaper clears
 /// `TASK_NODE` under the record lock and recycles the node, so a second
 /// join/finished cannot double-unlink it.
 ///
@@ -73,9 +75,9 @@ import { abiObjSlotGet } from runtime.abi_class
 import { abiUnboxI64 } from runtime.abi_box
 import { abiGcRegisterThread, abiShadowRetireNode, abiShadowSelfIfRegistered } from runtime.abi_shadow
 import { abiRawSetParallel } from runtime.abi_raw
-import { worldAcquire, worldRelease, worldHeld, lockAcquire, lockRelease } from runtime.abi_world
+import { worldAcquire, worldRelease, worldHeld, lockAcquire, lockRelease, parkOn, wakeAllOn } from runtime.abi_world
 import { abiGilMode } from runtime.abi_gil
-import { sysThreadSpawn, sysThreadWait, sysThreadClose, sysThreadSleep, sysThreadYield } from runtime.abi_sys
+import { sysThreadSpawn, sysThreadWait, sysThreadClose, sysThreadSleep, sysThreadYield, sysTlsThreadExit } from runtime.abi_sys
 
 /// Task-record word indexes. See the header layout table.
 const TASK_HANDLE: int = 0
@@ -85,14 +87,21 @@ const TASK_BODY: int = 3
 const TASK_ENTRY: int = 4
 const TASK_ID: int = 5
 const TASK_MSG: int = 6
-const TASK_JOINED: int = 7
+const TASK_JOIN: int = 7
 const TASK_LOCK: int = 8
 const TASK_NODE: int = 9
-const TASK_WORDS: int = 10
+const TASK_CV: int = 10
+const TASK_WORDS: int = 11
 
 const TASK_RUNNING: int = 0
 const TASK_DONE: int = 1
 const TASK_FAILED: int = 2
+
+/// `TASK_JOIN` states. `CLAIMED` is held by the joiner that owns the OS wait;
+/// every other joiner parks until the owner publishes `REAPED`.
+const JOIN_UNJOINED: int = 0
+const JOIN_CLAIMED: int = 1
+const JOIN_REAPED: int = 2
 
 /// How many tasks have been spawned. Handles are the pre-increment counter
 /// value (0-based, like `threads.rs:134`).
@@ -211,6 +220,11 @@ fn abiThreadRun(recAddr: int) {
             } else {
                 abiGcThreadExited()
             }
+            // This OS thread is about to exit. Recycle its TLS row only after
+            // the exit accounting above, which still reads the shadow head
+            // through TLS. A later task that receives the same tid must not
+            // inherit this thread's shadow or exception state.
+            sysTlsThreadExit()
         }
     }
 }
@@ -299,25 +313,42 @@ fn abiThreadJoin(handle: int) -> bool {
         lockAcquire(taskWord(rec, TASK_LOCK))
         let h = rec[TASK_HANDLE]
         var mine = false
-        if (h != 0 && rec[TASK_JOINED] == 0) {
-            rec[TASK_JOINED] = 1
+        if (h != 0 && rec[TASK_JOIN] == JOIN_UNJOINED) {
+            rec[TASK_JOIN] = JOIN_CLAIMED
             mine = true
         }
-        lockRelease(taskWord(rec, TASK_LOCK))
-        if (mine) {
-            worldRelease()
-            let _ = sysThreadWait(h, -1)
-            worldAcquire()
-            lockAcquire(taskWord(rec, TASK_LOCK))
-            rec[TASK_HANDLE] = 0
-            let node = rec[TASK_NODE]
-            rec[TASK_NODE] = 0
-            lockRelease(taskWord(rec, TASK_LOCK))
-            if (node != 0) {
-                abiShadowRetireNode(node)
+        if (!mine) {
+            // Another joiner owns the OS wait. Block until it has reaped the
+            // task; returning on the claim alone would let a second join
+            // observe the target before its body finished.
+            while (rec[TASK_JOIN] == JOIN_CLAIMED) {
+                parkOn(taskWord(rec, TASK_LOCK), taskWord(rec, TASK_CV))
             }
-            sysThreadClose(h)
+            lockRelease(taskWord(rec, TASK_LOCK))
+            if (rec[TASK_STATE] == TASK_FAILED) {
+                return false
+            }
+            return true
         }
+        lockRelease(taskWord(rec, TASK_LOCK))
+        worldRelease()
+        let _ = sysThreadWait(h, -1)
+        worldAcquire()
+        lockAcquire(taskWord(rec, TASK_LOCK))
+        rec[TASK_HANDLE] = 0
+        let node = rec[TASK_NODE]
+        rec[TASK_NODE] = 0
+        lockRelease(taskWord(rec, TASK_LOCK))
+        if (node != 0) {
+            abiShadowRetireNode(node)
+        }
+        sysThreadClose(h)
+        // Publish `reaped` only after the OS handle is closed, so every other
+        // joiner observes a fully retired task.
+        lockAcquire(taskWord(rec, TASK_LOCK))
+        rec[TASK_JOIN] = JOIN_REAPED
+        wakeAllOn(taskWord(rec, TASK_CV))
+        lockRelease(taskWord(rec, TASK_LOCK))
         if (rec[TASK_STATE] == TASK_FAILED) {
             return false
         }
