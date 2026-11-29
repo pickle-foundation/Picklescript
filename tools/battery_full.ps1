@@ -240,20 +240,21 @@ Write-Output "GATE6 IRX COMPILE COVERAGE (mains lowered by the port, no irfail):
 # ---- GATE 7: port-side unit suite — the port tests itself (native, no Rust) ----
 # `tests/compiler/*_test.pkl` import the ported components and assert on their
 # behavior via the `expect` DSL. The AOT-built ported test driver (cli/test.pkl)
-# synthesizes the harness, links it against the pickle runtime archive, spawns it, and
-# propagates its exit code — so the port's own components are exercised entirely on the
-# pickle runtime. GATE7 runs every port `_test.pkl` and requires 0 failures.
+# synthesizes the harness, lowers it together with the pickle runtime sources,
+# spawns it, and propagates its exit code — so the port's own components are
+# exercised entirely on the pickle runtime. GATE7 runs every port `_test.pkl` and
+# requires 0 failures.
 $pklcTest = "tools\diff\port\pklc_test.exe"
-$rtlibCand = Get-RtlibArchive
+$placeholder = Get-BuildPlaceholder
 $g7dir = "tools\diff\ptest"; New-Item -ItemType Directory -Path $g7dir -Force | Out-Null
 $gate7ok = 0; $gate7fail = 0
-if (-not $rtlibCand) {
+if (-not $placeholder) {
     $gate7fail++
-    Write-Output "GATE7 PORT UNIT SUITE: RUNTIME ARCHIVE MISSING"
+    Write-Output "GATE7 PORT UNIT SUITE: BUILD PLACEHOLDER MISSING"
 } else {
 Invoke-BuildDriver "cli\test.pkl" $pklcTest | Out-Null
 $portTests = @(Get-ChildItem "tests\compiler\*_test.pkl")
-$rtlibAbs = Abs $rtlibCand
+$placeholderAbs = Abs $placeholder
 $pklcTestAbs = Abs $pklcTest
 $g7dirAbs = Abs $g7dir
 $g7items = @()
@@ -265,7 +266,7 @@ foreach ($pt in $portTests) {
     $g7items += [pscustomobject]@{
         gate = "GATE7"; tag = $pt.BaseName
         kind = "result"; exitOnly = $true
-        exe = $pklcTestAbs; argv = @($pt.FullName, $rtlibAbs)
+        exe = $pklcTestAbs; argv = @($pt.FullName, $placeholderAbs)
         capture = (Join-Path $g7dirAbs ("g7_" + $pt.BaseName + ".txt"))
         budget = 600
     }
@@ -278,18 +279,18 @@ Write-Output "GATE7 PORT UNIT SUITE (self-test, native): PASS=$gate7ok FAIL=$gat
 # ---- GATE 8: std.test runner byte-parity — the ported runner reproduces the
 # committed Rust goldens (describe/hook DSL: 2-pass, mixed pass/fail, hook
 # scheduling) with NO Rust. The ported run driver (cli/run.pkl) compiles the
-# runner fixture, links it against the pickle runtime archive, and spawns it; its
+# runner fixture together with the pickle runtime sources, and spawns it; its
 # stdout must equal tools\diff\testrunner_golden.txt byte for byte. ----
 $g8ok = 0; $g8fail = 0
 $g8dir = "tools\diff\g8"; New-Item -ItemType Directory -Path $g8dir -Force | Out-Null
 $testDriver = "tools\diff\testrunner_golden_main.pkl"
 if (-not (Test-Path -LiteralPath $testDriver)) {
     $g8fail++; Write-Output "GATE8: missing fixture $testDriver"
-} elseif (-not $rtlibCand) {
-    $g8fail++; Write-Output "GATE8: RUNTIME ARCHIVE MISSING"
+} elseif (-not $placeholder) {
+    $g8fail++; Write-Output "GATE8: BUILD PLACEHOLDER MISSING"
 } else {
     Invoke-BuildDriver "cli\run.pkl" "tools\diff\port\pklc_run.exe" | Out-Null
-    $code = Invoke-NativeTimeout "tools\diff\port\pklc_run.exe" @($testDriver, $rtlibCand) "$g8dir\runner.txt" 180
+    $code = Invoke-NativeTimeout "tools\diff\port\pklc_run.exe" @($testDriver, $placeholder) "$g8dir\runner.txt" 180
     if ($code -ne 0) { $g8fail++; Write-Output "GATE8 $($testDriver): run exit=$code" }
     elseif (ByteEq "$g8dir\runner.txt" "tools\diff\testrunner_golden.txt") { $g8ok++ }
     else { $g8fail++; Write-Output "GATE8 testrunner: stdout mismatch vs golden" }
@@ -297,34 +298,45 @@ if (-not (Test-Path -LiteralPath $testDriver)) {
 Write-Output "GATE8 TESTRUNNER BYTE-PARITY (stdout byte-eq vs goldens, native): PASS=$g8ok FAIL=$g8fail"
 
 # ---- GATE 9: `pickle test` byte-parity — the ported test driver (AOT-built
-# pklc_test.exe) synthesizes a harness for every battery *_test.pkl, links it
-# against the pickle runtime archive, spawns it, and its stdout+exit must equal the
+# pklc_test.exe) synthesizes a harness for every battery *_test.pkl, lowers it
+# together with the pickle runtime sources, spawns it, and its stdout+exit must equal the
 # frozen golden captured from `pickle test` (tools\capture_goldens.ps1). Proves the
 # whole ported test stack — Loader/Rewriter/Resolver/emit + captureBegin/captureTake
 # + ported std.test runner + describe/hook decoding — with no Rust in the loop. ----
 $g9tests = @(Get-ChildItem "tests\pickle\*_test.pkl")
 $g9dir = "tools\diff\g9"; New-Item -ItemType Directory -Path $g9dir -Force | Out-Null
-$g9ok = 0; $g9fail = 0; $g9skip = 0
+$g9ok = 0; $g9fail = 0; $g9skip = 0; $g9portOnly = 0
 if (-not (Test-Path -LiteralPath $pklcTest)) { Invoke-BuildDriver "cli\test.pkl" $pklcTest | Out-Null }
-if (-not $rtlibCand) {
-    Write-Output "GATE9 TEST BYTE-PARITY: RUNTIME ARCHIVE MISSING"
+if (-not $placeholder) {
+    Write-Output "GATE9 TEST BYTE-PARITY: BUILD PLACEHOLDER MISSING"
 } else {
     $g9dirAbs = Abs $g9dir
     $goldenAbs = Abs $goldenDir
-    $rtlibAbs = Abs $rtlibCand
+    $placeholderAbs = Abs $placeholder
     $pklcTestAbs = Abs $pklcTest
     $g9items = @()
     foreach ($m in $g9tests) {
         $target = "tests\pickle\$($m.Name)"
         $key = Get-GoldenKey $target
         if ($threadGoldenKeys -contains $key) { $g9skip++; Write-Output "GATE9 SKIP $($m.BaseName) (std-runtime-only OS-thread test; ported runtime is the nostd contract)"; continue }
+        if ($portOnlyPickleKeys -contains $key) {
+            $g9portOnly++
+            $g9items += [pscustomobject]@{
+                gate = "GATE9"; tag = $m.BaseName
+                kind = "result"; exitOnly = $false
+                exe = $pklcTestAbs; argv = @($target, $placeholderAbs)
+                capture = (Join-Path $g9dirAbs ("port_" + $m.BaseName + ".txt"))
+                budget = 180
+            }
+            continue
+        }
         $goldOut = "$goldenAbs\test\$key.out"
         $goldExit = "$goldenAbs\test\$key.exit"
         if (-not (Test-Path -LiteralPath $goldOut)) { $g9fail++; Write-Output "GATE9 $($m.BaseName): golden missing ($key)"; continue }
         $g9items += [pscustomobject]@{
             gate = "GATE9"; tag = $m.BaseName
             kind = "parity"
-            exe = $pklcTestAbs; argv = @($target, $rtlibAbs)
+            exe = $pklcTestAbs; argv = @($target, $placeholderAbs)
             capture = (Join-Path $g9dirAbs ("port_" + $m.BaseName + ".txt"))
             budget = 180
             goldenOut = $goldOut; goldenExit = $goldExit
@@ -332,25 +344,25 @@ if (-not $rtlibCand) {
     }
     $g9r = Invoke-GateShards $g9items (Join-Path $g9dirAbs "g9.spec") (Join-Path $g9dirAbs "g9res")
     $g9ok = $g9r.ok; $g9fail += $g9r.fail
-    Write-Output "GATE9 TEST BYTE-PARITY (stdout+exit, $($g9tests.Count) files, native vs golden, skip=$g9skip): PASS=$g9ok FAIL=$g9fail"
+    Write-Output "GATE9 TEST BYTE-PARITY (stdout+exit, $($g9tests.Count) files, native vs golden, skip=$g9skip port-only=$g9portOnly): PASS=$g9ok FAIL=$g9fail"
 }
 
 # ---- GATE 10: runtime unit suite — the ported runtime tested in Pickle ----
 # The runtime pillar's parallel to GATE7: every `tests/runtime/*_test.pkl` is compiled
-# by the ported test driver (AOT-built cli/test.pkl), linked against the pickle
-# runtime archive, spawned, and must report 0 failures — the ported runtime is exercised
+# by the ported test driver (AOT-built cli/test.pkl), lowered with the pickle
+# runtime sources, spawned, and must report 0 failures — the ported runtime is exercised
 # by Pickle, with no Rust harness and no Rust interpreter in the loop. (The Rust `test`
 # dir-mode is replaced by an explicit per-file loop since the ported driver takes one
 # target at a time.) Like GATE7 this is a local-only gate: both selfhost trees are
 # gitignored by design until the switchover.
 $g10total = 0; $g10pass = 0; $g10fail = 0
 if (-not (Test-Path -LiteralPath $pklcTest)) { Invoke-BuildDriver "cli\test.pkl" $pklcTest | Out-Null }
-if (-not $rtlibCand) {
+if (-not $placeholder) {
     $g10fail++
-    Write-Output "GATE10 PICKLE RUNTIME SUITE: RUNTIME ARCHIVE MISSING"
+    Write-Output "GATE10 PICKLE RUNTIME SUITE: BUILD PLACEHOLDER MISSING"
 } else {
     $g10dir = "tools\diff\ptest"; New-Item -ItemType Directory -Path $g10dir -Force | Out-Null
-    $rtlibAbs = Abs $rtlibCand
+    $placeholderAbs = Abs $placeholder
     $pklcTestAbs = Abs $pklcTest
     $g10dirAbs = Abs $g10dir
     $g10items = @()
@@ -358,7 +370,7 @@ if (-not $rtlibCand) {
         $g10items += [pscustomobject]@{
             gate = "GATE10"; tag = $f.BaseName
             kind = "result"; exitOnly = $false
-            exe = $pklcTestAbs; argv = @($f.FullName, $rtlibAbs)
+            exe = $pklcTestAbs; argv = @($f.FullName, $placeholderAbs)
             capture = (Join-Path $g10dirAbs ("g10_" + $f.BaseName + ".txt"))
             # Hang check, not a perf gate (see battery_lite.ps1): the 700+ test
             # corpus has modules at >2 minutes under parallel load.
@@ -389,13 +401,13 @@ if (-not $rtlibCand) {
 $g11tests = @(Get-ChildItem "tests\stdlib" -Recurse -Filter *_test.pkl)
 $g11ok = 0; $g11fail = 0; $g11skip = 0; $g11portOnly = 0; $g11dir = "tools\diff\g11"
 New-Item -ItemType Directory -Path $g11dir -Force | Out-Null
-if (-not $rtlibCand) {
+if (-not $placeholder) {
     $g11fail++
-    Write-Output "GATE11 STDLIB BYTE-PARITY: RUNTIME ARCHIVE MISSING"
+    Write-Output "GATE11 STDLIB BYTE-PARITY: BUILD PLACEHOLDER MISSING"
 } else {
     $g11dirAbs = Abs $g11dir
     $goldenAbs = Abs $goldenDir
-    $rtlibAbs = Abs $rtlibCand
+    $placeholderAbs = Abs $placeholder
     $pklcTestAbs = Abs $pklcTest
     $g11items = @()
     foreach ($m in $g11tests) {
@@ -407,7 +419,7 @@ if (-not $rtlibCand) {
             $g11items += [pscustomobject]@{
                 gate = "GATE11"; tag = $m.BaseName
                 kind = "result"; exitOnly = $false
-                exe = $pklcTestAbs; argv = @($target, $rtlibAbs)
+                exe = $pklcTestAbs; argv = @($target, $placeholderAbs)
                 capture = (Join-Path $g11dirAbs ("port_" + $m.BaseName + ".txt"))
                 budget = 180
             }
@@ -419,7 +431,7 @@ if (-not $rtlibCand) {
         $g11items += [pscustomobject]@{
             gate = "GATE11"; tag = $m.BaseName
             kind = "parity"
-            exe = $pklcTestAbs; argv = @($target, $rtlibAbs)
+            exe = $pklcTestAbs; argv = @($target, $placeholderAbs)
             capture = (Join-Path $g11dirAbs ("port_" + $m.BaseName + ".txt"))
             budget = 180
             goldenOut = $goldOut; goldenExit = $goldExit
@@ -431,12 +443,12 @@ if (-not $rtlibCand) {
 }
 
 # ---- GATE 12: ported AOT build — source -> IR -> x64 -> COFF -> PE-link, all in the port ----
-# Deepest build-path proof (PICKLE_AUDIT 17.2): cli/build.pkl is AOT-built to a
+# Deepest build-path proof: cli/build.pkl is AOT-built to a
 # native driver (Rust only bootstraps that link), then with no Rust compiler in the loop it
 # lowers every battery main to a real PE .exe via the ported x64 backend, COFF writer, and
-# ported PE linker (compiler.linklib). It links against the PICKLE runtime archive
-# (tools\diff\rtlib.ar: every runtime member lowered to COFF by cli/rtlib.pkl)
-# — no Rust objects, no cargo, no combined.lib. Each produced exe
+# ported PE linker (compiler.linklib). It lowers the program together with the PICKLE
+# runtime sources, so there are no Rust objects, no cargo, no combined.lib, and no
+# runtime archive. Each produced exe
 # must then run with stdout+exit byte-identical to the frozen `pickle run` golden
 # for the same source (tools\capture_goldens.ps1).
 $pklcBuild = "tools\diff\port\pklc_build.exe"
@@ -445,14 +457,14 @@ if (-not (Invoke-BuildDriver "cli\build.pkl" $pklcBuild)) {
     $g12fail++
     Write-Output "GATE12 PORTED BUILD: DRIVER BUILD FAILED"
 } else {
-    $rtlibCand = Get-RtlibArchive
-    if (-not $rtlibCand) {
+    $placeholder = Get-BuildPlaceholder
+    if (-not $placeholder) {
         $g12fail++
-        Write-Output "GATE12 PORTED BUILD: RUNTIME ARCHIVE MISSING (pickle rtlib driver build failed)"
+        Write-Output "GATE12 PORTED BUILD: BUILD PLACEHOLDER MISSING"
     } else {
         $g12dir = "tools\diff\g12"
         New-Item -ItemType Directory -Path $g12dir -Force | Out-Null
-        $rtlibAbs = Abs $rtlibCand
+        $placeholderAbs = Abs $placeholder
         $goldenAbs = Abs $goldenDir
         $pklcBuildAbs = Abs $pklcBuild
         $g12dirAbs = Abs $g12dir
@@ -474,7 +486,7 @@ if (-not (Invoke-BuildDriver "cli\build.pkl" $pklcBuild)) {
             $g12items += [pscustomobject]@{
                 gate = "GATE12"; tag = $m.BaseName
                 kind = "buildparity"
-                builder = $pklcBuildAbs; source = $target; lib = $rtlibAbs
+                builder = $pklcBuildAbs; source = $target; lib = $placeholderAbs
                 exe = $exe; fresh = ($m.BaseName -eq "gc_observable_main")
                 capture = (Join-Path $g12dirAbs ("port_" + $m.BaseName + ".txt"))
                 budget = 180
@@ -491,8 +503,8 @@ if (-not (Invoke-BuildDriver "cli\build.pkl" $pklcBuild)) {
 # The ported run driver (cli/run.pkl, AOT-built the same way) goes one step
 # further than the build driver: it compiles the source, links the PE, then spawns the
 # exe and propagates its exit code — with zero Rust compiler or irx-run in the loop.
-# It links the PICKLE runtime archive (tools\diff\rtlib.ar, like GATE12) rather than
-# the Rust combined.lib, so no cargo is involved anywhere in this gate.
+# It lowers the program and the PICKLE runtime sources like GATE12 rather than
+# linking the Rust combined.lib, so no cargo is involved anywhere in this gate.
 # It also exercises real argv forwarding: the freestanding exe reads the process
 # command line via GetCommandLineW/CommandLineToArgvW (routed through shell32 by the
 # ported PE linker), so os_args_main runs WITH arguments here, unlike the build block.
@@ -502,14 +514,14 @@ if (-not (Invoke-BuildDriver "cli\run.pkl" $pklcRun)) {
     $g12bfail++
     Write-Output "GATE12b PORTED RUN: DRIVER BUILD FAILED"
 } else {
-    $rtlibCand = Get-RtlibArchive
-    if (-not $rtlibCand) {
+    $placeholder = Get-BuildPlaceholder
+    if (-not $placeholder) {
         $g12bfail++
-        Write-Output "GATE12b PORTED RUN: RUNTIME ARCHIVE MISSING (pickle rtlib driver build failed)"
+        Write-Output "GATE12b PORTED RUN: BUILD PLACEHOLDER MISSING"
     } else {
         $g12bdir = "tools\diff\g12run"
         New-Item -ItemType Directory -Path $g12bdir -Force | Out-Null
-        $rtlibAbs = Abs $rtlibCand
+        $placeholderAbs = Abs $placeholder
         $goldenAbs = Abs $goldenDir
         $pklcRunAbs = Abs $pklcRun
         $g12bdirAbs = Abs $g12bdir
@@ -531,10 +543,10 @@ if (-not (Invoke-BuildDriver "cli\run.pkl" $pklcRun)) {
             $g12bitems += [pscustomobject]@{
                 gate = "GATE12b"; tag = $m.BaseName
                 kind = "runparity"
-                builder = $pklcRunAbs; argv = @($target, $rtlibAbs)
+                builder = $pklcRunAbs; argv = @($target, $placeholderAbs)
                 exe = (Join-Path $g12bdirAbs "$($m.BaseName).exe")
                 stamp = ((Join-Path $g12bdirAbs "$($m.BaseName).exe") + ".hash")
-                want = (Get-ArtifactStamp $target $rtlibCand)
+                want = (Get-ArtifactStamp $target $placeholder)
                 capture = (Join-Path $g12bdirAbs ("port_" + $m.BaseName + ".txt"))
                 budget = 180
                 goldenOut = $goldOut; goldenExit = $goldExit
@@ -545,7 +557,7 @@ if (-not (Invoke-BuildDriver "cli\run.pkl" $pklcRun)) {
         # os_args_main with real arguments: the ported exe must see "2/foo/bar" and
         # exit 7 on a1=="exit", byte-identical to the frozen `pickle run ... -- exit exit`
         # golden.
-        $pa = Invoke-NativeTimeout $pklcRun @("tests\pickle\os_args_main.pkl", $rtlibCand, "exit", "exit") "$g12bdir\port_args.txt" 180
+        $pa = Invoke-NativeTimeout $pklcRun @("tests\pickle\os_args_main.pkl", $placeholder, "exit", "exit") "$g12bdir\port_args.txt" 180
         $ra = [int](Get-Content -LiteralPath "$goldenDir\run\os_args_main.args.exit" -Raw)
         if ($ra -eq $pa -and (ByteEq "$g12bdir\port_args.txt" "$goldenDir\run\os_args_main.args.out")) { $g12bok++ }
         else { $g12bfail++; Write-Output "GATE12b os_args_main(-- exit exit): exit=$ra/$pa stdout_match=$(ByteEq "$g12bdir\port_args.txt" "$goldenDir\run\os_args_main.args.out")" }
@@ -605,8 +617,8 @@ $g15fails = @($g15out | Select-String -Pattern "^FAIL ").Count
 Write-Output "SOVEREIGN SELFLINK (zero-Rust exe, steps=$($g15pass + $g15fails)): PASS=$g15pass FAIL=$g15fails"
 if ($g15fail -ne 0) { Write-Output "sovereign_selflink.ps1 failed (exit $g15fail)" }
 
-# ---- Sovereign build+run: the PRODUCT path with no Rust archive. GATE12/12b
-# link the PICKLE runtime archive; this gate builds a representative set of mains
+# ---- Sovereign build+run: the PRODUCT path with no Rust objects. GATE12/12b
+# lower the PICKLE runtime sources; this gate builds a representative set of mains
 # with the pickle selfhost linker against the PICKLE runtime dir and byte-compares
 # each produced exe to the FROZEN `pickle run` golden �?" the same build+run
 # semantics with zero Rust objects in the loop. Runs with NO Rust. Pass -All is the
@@ -623,20 +635,20 @@ if ($g16fail -ne 0) { Write-Output "sovereign_buildrun.ps1 failed (exit $g16fail
 # ---- Self-host: the pickle toolchain reproduces itself (Rust is a seed only).
 # With a pickle seed present (tools\selfhost.ps1 -SeedOnly), every driver above is
 # built by the seed instead of the Rust cli, and this gate proves the seed rebuilds
-# the build driver byte-identically and reproduces the runtime archive. Without a
+# the build driver byte-identically. Without a
 # seed the toolchain is on the Rust provider; the gate reports that and passes. ----
 $g17out = & (Join-Path $PSScriptRoot "selfhost_gate.ps1") 2>&1
 $g17fail = $LASTEXITCODE
 $g17out | ForEach-Object { Write-Output $_ }
 $g17pass = @($g17out | Select-String -Pattern "^PASS ").Count
 $g17fails = @($g17out | Select-String -Pattern "^FAIL ").Count
-Write-Output "SELFHOST (pickle seed fixed-point + rt-archive, steps=$($g17pass + $g17fails)): PASS=$g17pass FAIL=$g17fails"
+Write-Output "SELFHOST (pickle seed fixed-point, steps=$($g17pass + $g17fails)): PASS=$g17pass FAIL=$g17fails"
 if ($g17fail -ne 0) { Write-Output "selfhost_gate.ps1 failed (exit $g17fail)" }
 
 $batterySw.Stop()
 Write-Output "===== BATTERY COMPLETE ($([math]::Round($batterySw.Elapsed.TotalMinutes, 2)) min) ====="
 
-# A missing driver or runtime archive prints a line and leaves the gate at zero
+# A missing driver or build placeholder prints a line and leaves the gate at zero
 # failures unless it is counted here. Sum every gate, including the nested
 # scripts' FAIL lines, so the process exit code is the battery result and a
 # skipped pillar cannot look green.

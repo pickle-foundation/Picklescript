@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux x86-64 self-hosted toolchain on the 0.2 line: a freestanding ELF
   writer and linker, SysV x86-64 lowering, POSIX runtime backends over raw
   syscalls, and cross-building from Windows. Verified on Ubuntu 26.04 with no
-  C toolchain or libc: the cross-built compiler is 10,228,624 bytes, SHA-256
-  `FB5343AD17C5BE5C8A3A4BAEB28FB737D741213AAFACEB36443AA7888BD8402F`, and
+  C toolchain or libc: the cross-built compiler is 10,335,168 bytes, SHA-256
+  `B89CAECEF021A6D1F5974C259B31790846666C90094C87BD95096C6E031D2237`, and
   its self-rebuild is byte-identical. Not yet released or tagged.
 
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
@@ -22,9 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux AArch64 (ARM64) self-hosted toolchain: an AArch64 backend over the
   same IR, an AArch64 ELF writer and linker with native stubs, and
   `build --target linux-arm64` in both drivers. The cross-built compiler and
-  the compiler it builds from its own source are byte-identical (6,022,032
+  the compiler it builds from its own source are byte-identical (6,124,480
   bytes, SHA-256
-  `DD375CF35E43DFF35C905DB558245C35CD21A56176C12846D18CD385C162CFD1`),
+  `C81E948B3F2922DDDE04B56C23F3632CDBF8683C15DB059CAED5785D1FA4C27C`),
   so ARM64 reaches its own fixed point. Verified under `qemu-aarch64` only.
 
 - `runtime.abi_sysno` now owns every Linux syscall number, argument shape and
@@ -38,8 +38,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `compiler/version.pkl` and follows Semantic Versioning. Development builds
   carry a `-dev.N` pre-release identifier; only releases are tagged.
 
-- The runtime archive is being retired. Programs are lowered with their import
-  closure into one object, so `pklc build` links a program itself.
+- The runtime archive is retired. Programs are lowered with their import
+  closure into one object, so `pklc build` links a program itself. The
+  committed `tools/diff/rtlib.ar` is removed, and the seed's middle argument is
+  a historical placeholder that callers fill with `picklescript.toml` and the
+  driver ignores.
+
+- `build.ps1` reports elapsed time and a progress bar while the seed compiles,
+  and reads both output pipes asynchronously so a chatty child cannot deadlock
+  the build.
 
 ### Fixed
 
@@ -76,6 +83,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AArch64 `sdiv` does not trap: a zero divisor returned zero and
   `INT64_MIN / -1` returned `INT64_MIN`, where x86-64 raises `SIGFPE`. Both
   cases now trap, matching the IR optimizer's assumption that they do.
+
+- A source-built `pklc.exe` trusted the source cache whenever the hardcoded
+  bundle stamp matched, so an older release's cached runtime and stdlib could
+  shadow the checkout. The running executable's footer is now the authority: a
+  CLI built from source ignores the cache and reads this checkout.
+
+- The same source-built CLI left its workspace root at `dist\`, so a program
+  outside the checkout could not resolve the always-imported runtime prelude.
+  With no embedded footer it now uses the nearest checkout root above the
+  executable (the directory holding `picklescript.toml`, `runtime` and
+  `stdlib`).
+
+- The committed seed emits inline map gets that read a map's `entries` pointer
+  at word 6, while the current compiler emits word 5, so a compiler built by
+  the seed and one built by the current compiler disagreed about the same
+  object. Map objects keep the 48-byte size word and allocate one extra word
+  that mirrors `entries` on creation and growth; the collector does not trace
+  the mirror.
+
+- A standalone program that called `expect(...)` failed to link because the
+  runtime prelude did not import `runtime.abi_expect`. The test harness added
+  that import separately; the prelude now provides it for every program.
+
+- The `expect` failure body called the Win32 exit builtin directly, so every
+  program lowered for Linux linked `ExitProcess` and failed with an unresolved
+  symbol once the prelude imported that module. It now exits through the
+  platform seam, which is `ExitProcess` on Windows and `exit_group` on Linux.
+
+- A name used only inside a string interpolation was not import-canonicalized,
+  so its module was never resolved. Interpolation expressions now run the same
+  import pass as any other expression.
+
+- The self-host linker read a member's phase-A class count one slot past the
+  end of the count list, so linking a program whose selected member was last
+  in the member list read past the end while re-lowering it. Counts are now
+  indexed per member, a class count is persisted beside the object cache, and
+  a class-bearing member is never served from the salt-free phase-B cache.
 
 ### Security
 

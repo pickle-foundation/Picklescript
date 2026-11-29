@@ -4,16 +4,16 @@
 # build the toolchain. Model:
 #
 #   stage0 (genesis, Rust)   pickle-cli build  ->  a single "seed" build driver
-#   seed  (pickle-runtime)   seed <src> <lib> <out>  ->  every other ported driver
+#   seed  (pickle-runtime)   seed <src> <placeholder> <out>  ->  every other ported driver
 #
-# The seed is a `cli\build.pkl` driver that runs on the PICKLE runtime
-# (tools\diff\rtlib.ar), not the Rust runtime. Once it exists, every driver below
-# is compiled by the seed from pickle source against the pickle runtime archive -
-# no rustc, no cargo, no combined.lib, no Rust compiler in the loop.
+# The seed is a `cli\build.pkl` driver that runs on the PICKLE runtime, not the
+# Rust runtime. Once it exists, every driver below is compiled by the seed from
+# pickle source - no rustc, no cargo, no combined.lib, no Rust compiler in the
+# loop. The build driver lowers each program's whole import closure into one
+# object, so no runtime archive is involved.
 #
-# Two properties are asserted (unless -NoVerify):
-#   * RT_ARCHIVE  the pickle-built rtlib driver regenerates rtlib.ar byte-identically
-#   * FIXED POINT the pickle-built build driver rebuilds itself byte-identically
+# The fixed-point property is asserted unless -NoVerify: the pickle-built build
+# driver rebuilds itself byte-identically.
 #
 # Genesis is only needed once. On a tree that already ships a seed (a committed
 # tools\diff\selfhost\seed.exe, or the output of a previous run), pass
@@ -26,7 +26,10 @@
 
 param(
     [string]$Seed,
-    [string]$SeedLib = "tools\diff\rtlib.ar",
+    # Historical name for the build driver's ignored middle argument. It stays
+    # as an alias so existing -SeedLib invocations keep working.
+    [Alias("SeedLib")]
+    [string]$Placeholder = "picklescript.toml",
     [string]$OutDir  = "tools\diff\port",
     [string]$WorkDir = "tools\diff\selfhost",
     [string[]]$Only,
@@ -70,8 +73,8 @@ function Invoke-Quiet([string]$exe, [string[]]$argv, [string]$log) {
 }
 
 # Hash of every input a driver build depends on: the ported source tree, the seed
-# binary, and the runtime archive it links against.
-function Get-SelfHostHash([string]$seed, [string]$lib) {
+# binary, and the ignored middle-argument placeholder.
+function Get-SelfHostHash([string]$seed, [string]$placeholder) {
     $dirs = @("compiler", "cli", "runtime", "stdlib")
     $files = @()
     foreach ($d in $dirs) {
@@ -84,7 +87,7 @@ function Get-SelfHostHash([string]$seed, [string]$lib) {
         $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
         $null = $hasher.TransformBlock($bytes, 0, $bytes.Length, $null, 0)
     }
-    foreach ($p in @($seed, $lib)) {
+    foreach ($p in @($seed, $placeholder)) {
         if (Test-Path -LiteralPath $p) {
             $b = [System.IO.File]::ReadAllBytes($p)
             $null = $hasher.TransformBlock($b, 0, $b.Length, $null, 0)
@@ -115,28 +118,17 @@ if ($Seed -and (Test-Path -LiteralPath $Seed)) {
     if (-not (Test-Path -LiteralPath $stage0Build)) { throw "selfhost: genesis stage0 build failed; see $WorkDir\stage0_build.log" }
     Write-Output ("SELFHOST: stage0 build driver ready t={0}s" -f [math]::Round(((Get-Date) - $t0).TotalSeconds, 1))
 
-    # The seed links against a runtime archive. Prefer the shipped one; otherwise
-    # produce it once with a Rust-built rtlib driver (the last Rust build in the chain).
-    if (-not (Test-Path -LiteralPath $SeedLib)) {
-        $stage0Rtlib = Join-Path $WorkDir "stage0_rtlib.exe"
-        Invoke-Quiet $RustCli @("build", "cli\rtlib.pkl", "-o", $stage0Rtlib) (Join-Path $WorkDir "stage0_rtlib.log") | Out-Null
-        if (-not (Test-Path -LiteralPath $stage0Rtlib)) { throw "selfhost: genesis stage0 rtlib driver build failed" }
-        Invoke-Quiet $stage0Rtlib @("runtime", $SeedLib) (Join-Path $WorkDir "stage0_rtlib_run.log") | Out-Null
-        if (-not (Test-Path -LiteralPath $SeedLib)) { throw "selfhost: genesis runtime archive write failed" }
-        Write-Output "SELFHOST: genesis runtime archive $SeedLib"
-    }
-
     $Seed = Join-Path $WorkDir "seed.exe"
     $t0 = Get-Date
-    Invoke-Quiet $stage0Build @("cli\build.pkl", $SeedLib, $Seed) (Join-Path $WorkDir "seed_build.log") | Out-Null
+    Invoke-Quiet $stage0Build @("cli\build.pkl", $Placeholder, $Seed) (Join-Path $WorkDir "seed_build.log") | Out-Null
     if (-not (Test-Path -LiteralPath $Seed)) { throw "selfhost: seed build failed; see $WorkDir\seed_build.log" }
     Write-Output ("SELFHOST: pickle seed ready t={0}s" -f [math]::Round(((Get-Date) - $t0).TotalSeconds, 1))
 }
 
-if (-not (Test-Path -LiteralPath $SeedLib)) {
-    throw "selfhost: runtime archive '$SeedLib' missing (pass -SeedLib, or run genesis with the Rust cli present)"
+if (-not (Test-Path -LiteralPath $Placeholder)) {
+    throw "selfhost: build placeholder '$Placeholder' missing (pass -Placeholder)"
 }
-Write-Output "SELFHOST: seed=$Seed lib=$SeedLib out=$OutDir"
+Write-Output "SELFHOST: seed=$Seed placeholder=$Placeholder out=$OutDir"
 
 # ---- Pin the seed before it is trusted -----------------------------------------
 # The pin lives next to the seed as `<seed>.sha256` and is committed with it. A
@@ -160,7 +152,6 @@ if ($SeedOnly) { Write-Output "SELFHOST: DONE (seed only)"; exit 0 }
 
 # ---- Driver map: every ported driver the battery/sovereign gates build ----------
 $drivers = @(
-    @{ src = "cli\rtlib.pkl";         out = "pklc_rtlib.exe"    },
     @{ src = "cli\build.pkl";         out = "pklc_build.exe"    },
     @{ src = "cli\run.pkl";           out = "pklc_run.exe"      },
     @{ src = "cli\main.pkl";          out = "pklc_main.exe"     },
@@ -178,7 +169,7 @@ if ($Only) {
 
 # Stamp gate: if the seed + lib + sources are unchanged since a previous
 # selfhost run, the existing drivers are byte-stable and the rebuild is skipped.
-$want = Get-SelfHostHash $Seed $SeedLib
+$want = Get-SelfHostHash $Seed $Placeholder
 $stamp = Join-Path $OutDir "selfhost.hash"
 $allPresent = $true
 foreach ($d in $drivers) { if (-not (Test-Path -LiteralPath (Join-Path $OutDir $d.out))) { $allPresent = $false } }
@@ -186,12 +177,11 @@ if ($allPresent -and (Test-Path -LiteralPath $stamp) -and ((Get-Content -Literal
     Write-Output "SELFHOST: DRIVERS UP TO DATE (stamp matches) - nothing to rebuild"
 } else {
     # Parallel shard build: every driver build is an independent process with a
-    # private log, so the 10 builds run on K workers (battery_shard.ps1, kind
+    # private log, so the builds run on K workers (battery_shard.ps1, kind
     # "plain": run, capture all traffic, require exit 0). Byte-reproducibility of
     # each driver is unaffected - same seed, same source spellings, same
     # working directory as the serial loop had.
     $seedAbs = (Resolve-Path -LiteralPath $Seed).Path
-    if (-not [System.IO.Path]::IsPathRooted($SeedLib)) { $SeedLibAbs = Join-Path (Get-Location).Path $SeedLib } else { $SeedLibAbs = $SeedLib }
     $workers = 6
     if ($env:BATTERY_WORKERS -match '^\d+$' -and [int]$env:BATTERY_WORKERS -gt 0) { $workers = [int]$env:BATTERY_WORKERS }
     $specAbs = Join-Path $WorkDir "selfhost.spec"
@@ -200,7 +190,7 @@ if ($allPresent -and (Test-Path -LiteralPath $stamp) -and ((Get-Content -Literal
         [pscustomobject]@{
             gate = "SELFHOST"; tag = $_.out
             kind = "plain"
-            exe = $seedAbs; argv = @($_.src, $SeedLib, (Join-Path $OutDir $_.out))
+            exe = $seedAbs; argv = @($_.src, $Placeholder, (Join-Path $OutDir $_.out))
             capture = (Join-Path $WorkDir "$($_.out).log")
             budget = 3600
         }
@@ -235,24 +225,11 @@ if ($allPresent -and (Test-Path -LiteralPath $stamp) -and ((Get-Content -Literal
 
 if ($NoVerify) { Write-Output "SELFHOST: DONE (verification skipped)"; exit 0 }
 
-# ---- Verify: the pickle driver regenerates the runtime archive byte-identically --
-$rtDriveOut = Join-Path $OutDir "pklc_rtlib.exe"
-$regen = Join-Path $WorkDir "rtlib_regen.ar"
-if (Test-Path -LiteralPath $rtDriveOut) {
-    $t0 = Get-Date
-    Invoke-Quiet $rtDriveOut @("runtime", $regen) (Join-Path $WorkDir "rtlib_regen.log") | Out-Null
-    $same = ByteEq $regen $SeedLib
-    Write-Output ("SELFHOST: RT_ARCHIVE byte_identical={0} t={1}s" -f $same, [math]::Round(((Get-Date) - $t0).TotalSeconds, 1))
-    if (-not $same) { Write-Output "SELFHOST: FAIL - pickle-built rtlib driver does not reproduce $SeedLib" }
-} else {
-    Write-Output "SELFHOST: RT_ARCHIVE skipped (no $rtDriveOut)"
-}
-
 # ---- Verify: the pickle build driver rebuilds itself (fixed point) --------------
 $buildOut = Join-Path $OutDir "pklc_build.exe"
 $build2 = Join-Path $WorkDir "pklc_build_v2.exe"
 if (Test-Path -LiteralPath $buildOut) {
-    Invoke-Quiet $buildOut @("cli\build.pkl", $SeedLib, $build2) (Join-Path $WorkDir "build_v2.log") | Out-Null
+    Invoke-Quiet $buildOut @("cli\build.pkl", $Placeholder, $build2) (Join-Path $WorkDir "build_v2.log") | Out-Null
     $fp = ByteEq $build2 $buildOut
     Write-Output ("SELFHOST: FIXED POINT byte_identical={0}" -f $fp)
     if (-not $fp) { Write-Output "SELFHOST: FAIL - pklc_build.exe does not reproduce itself" }

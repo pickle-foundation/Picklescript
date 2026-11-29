@@ -24,13 +24,13 @@
 #   ... -SelfhostLink    link the fixture with cli\selflink.pkl instead
 #
 # No Rust toolchain is required: the builder is the ported pklc_build (or the
-# committed seed) and the archive is the committed tools\diff\rtlib.ar.
+# committed seed), which lowers the whole import closure.
 
 param(
     [switch]$SelfhostLink,
     [int]$TimeoutMs = 120000,
     # Selflink lowers every runtime/*.pkl member, so it needs minutes where a
-    # plain archive build needs seconds.
+    # plain build needs seconds.
     [int]$SelfLinkTimeoutMs = 1200000
 )
 
@@ -67,20 +67,19 @@ function Assert-Channels([string]$tag, $r) {
 
 $fail = 0
 
-# ---- ported AOT build against the nostd archive ----
+# ---- ported AOT build ----------------------------------------------------------
 #
 # Builders are chosen in Rust-free order:
 #   default       - tools\diff\port\pklc_build.exe (built by tools\selfhost.ps1),
-#                   else the committed seed, whose `<src> <archive> <out>`
-#                   contract is exactly build.pkl's.
+#                   else the committed seed, whose `<src> <placeholder> <out>`
+#                   contract is exactly build.pkl's. The middle argument is
+#                   ignored: the compiler lowers the whole import closure.
 #   -SelfhostLink - tools\diff\port\pklc_selflink.exe, else a seed-built copy of
 #                   cli\selflink.pkl. It links against runtime/*.pkl through
-#                   compiler\linker.pkl instead of prebuilt archive members.
-#
-# The runtime library is the committed rtlib.ar when present (the Rust-free
-# path), falling back to a legacy combined.lib only on a Rust-enabled checkout.
+#                   compiler\linker.pkl.
 $portedExe = Join-Path $work "ported.exe"
 $seed = "$Root\tools\diff\selfhost\seed.exe"
+$placeholder = "$Root\picklescript.toml"
 $builder = $null
 $buildArgs = $null
 $buildTimeoutMs = $TimeoutMs
@@ -92,12 +91,8 @@ if ($SelfhostLink) {
             Write-Output "STDERR-PARITY: FAIL (no pklc_selflink.exe and no committed seed)"
             exit 1
         }
-        if (-not (Test-Path -LiteralPath "$Root\tools\diff\rtlib.ar")) {
-            Write-Output "STDERR-PARITY: SKIP (cannot build selflink driver without rtlib.ar)"
-            exit 0
-        }
         $builder = Join-Path $work "pklc_selflink.exe"
-        $db = Invoke-RawCapture -Exe $seed -Arguments "cli\selflink.pkl `"$Root\tools\diff\rtlib.ar`" `"$builder`"" -TimeoutMs $TimeoutMs
+        $db = Invoke-RawCapture -Exe $seed -Arguments "cli\selflink.pkl `"$placeholder`" `"$builder`"" -TimeoutMs $TimeoutMs
         if ($db.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $builder)) {
             Write-Output "STDERR-PARITY: FAIL (seed could not build cli\selflink.pkl: $($db.StdErrText))"
             exit 1
@@ -106,23 +101,13 @@ if ($SelfhostLink) {
     $buildArgs = "`"$fixture`" `"$portedExe`""
     $buildTimeoutMs = $SelfLinkTimeoutMs
 } else {
-    $lib = $null
-    if (Test-Path -LiteralPath "$Root\tools\diff\rtlib.ar") {
-        $lib = "$Root\tools\diff\rtlib.ar"
-    } elseif (Test-Path -LiteralPath "$env:TEMP\opencode\rarc\combined.lib") {
-        $lib = "$env:TEMP\opencode\rarc\combined.lib"
-    }
-    if (-not $lib) {
-        Write-Output "STDERR-PARITY: SKIP (no rtlib.ar and no combined.lib)"
-        exit 0
-    }
     $builder = "$Root\tools\diff\port\pklc_build.exe"
     if (-not (Test-Path -LiteralPath $builder)) { $builder = $seed }
     if (-not (Test-Path -LiteralPath $builder)) {
         Write-Output "STDERR-PARITY: FAIL (no pklc_build.exe and no committed seed)"
         exit 1
     }
-    $buildArgs = "`"$fixture`" `"$lib`" `"$portedExe`""
+    $buildArgs = "`"$fixture`" `"$placeholder`" `"$portedExe`""
 }
 
 $b = Invoke-RawCapture -Exe $builder -Arguments $buildArgs -TimeoutMs $buildTimeoutMs
