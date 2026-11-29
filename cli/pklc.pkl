@@ -15,6 +15,7 @@ import { catalogue, explainById, normalizeId } from compiler.error
 import { splitLines, subStr } from compiler.front
 import { renderHistory, renderBuilds, renderExplainHistory, gitRoot, historyFor } from cli.history
 import { currentDir } from std.process
+import { sha256 } from std.crypto
 import { newObjs, lowerProgram, linkExe } from cli.buildlib
 import { parseBuildOptions } from cli.buildcmd
 import { buildLinuxArch } from cli.linuxbuild
@@ -42,7 +43,7 @@ import { abiTupleNew, abiTupleLen, abiTupleSetField, abiTupleField } from runtim
 import { abiClassAddInterface } from runtime.abi_classpred
 import { abiStreamOpenAppend } from runtime.abi_stream
 import { resolve } from compiler.resolvecore
-import { runPackageCommand } from cli.package
+import { runPackageCommand, removeTree, replaceText } from cli.package
 import { runTestFile } from cli.testlib
 
 fn lex(src: string) -> List<LexedToken> {
@@ -501,7 +502,11 @@ fn runIrCmd(argv: List<string>) {
             let diags = DiagnosticSink()
             if (let some(out) = frontendChecked(f, src, diags)) {
                 if (let some(m) = emitIr(out.program, out.resolved, diags)) {
-                    print(irModuleStr(m))
+                    // `irModuleStr` ends with a blank line; the Rust CLI adds
+                    // one more newline. The frozen IR oracle and the port's
+                    // run-one writer both carry that byte, so `print` alone
+                    // makes the seed-derived oracle one byte short.
+                    print(irModuleStr(m) + "\n")
                     return
                 }
             }
@@ -876,11 +881,80 @@ fn pklcEnsureDir(full: string) -> bool {
     abiFileExists(full)
 }
 
+/// A bundle path component that Win32 would reinterpret as a device or as a
+/// different name. `CON`, `con.txt`, `NUL.`, and `COM1` all reach devices, and
+/// trailing dots or spaces are stripped before the filesystem sees them.
+fn pklcReservedName(part: string) -> bool {
+    let t = lowerText(part)
+    var stem = t
+    let dot = indexOfText(t, ".")
+    if (dot >= 0) {
+        stem = t.substring(0, dot)
+    }
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") {
+        return true
+    }
+    if (stem == "conin$" || stem == "conout$" || stem == "clock$") {
+        return true
+    }
+    if (len(stem) == 4 && (startsWithText(stem, "com") || startsWithText(stem, "lpt"))) {
+        let d = stem[3] as int
+        if (d >= 49 && d <= 57) {
+            return true
+        }
+    }
+    endsWithText(part, ".") || endsWithText(part, " ")
+}
+
+/// A bundle-relative source path that stays beneath the extraction root. The
+/// format uses backslashes, but both separators are accepted and every
+/// component is checked: no empty, `.`, or `..` component, no drive letter,
+/// colon (NTFS stream), control byte, or reserved device name. Rejecting the
+/// separators' edge cases also rejects absolute and UNC forms.
+fn pklcSafeSourcePath(rel: string) -> bool {
+    if (rel == "") {
+        return false
+    }
+    let bs = bytes(rel)
+    var start = 0
+    var i = 0
+    while (i <= len(bs)) {
+        let atEnd = i == len(bs)
+        var c = 47
+        if (!atEnd) {
+            c = bs[i] as int
+        }
+        if (atEnd || c == 47 || c == 92) {
+            if (i == start) {
+                return false
+            }
+            let part = subStr(rel, start, i - start)
+            if (part == "." || part == ".." || pklcReservedName(part)) {
+                return false
+            }
+            start = i + 1
+        } else if (c < 32 || c == 127 || c == 58) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
 /// Unpack `PKLSRCB1`: a 12-byte header (`magic`, u32 entry count) followed by
 /// `[u32 pathLen][u32 dataLen][path][data]` entries. Paths are relative and use
 /// backslashes.
+///
+/// The payload is hashed before the first write and must match the hash the
+/// executable was built with; the footer's own hash field is not trusted. Each
+/// path is then checked against `pklcSafeSourcePath`, and a repeated path is
+/// refused rather than silently overwritten, so a repacked executable cannot
+/// write outside the extraction root or smuggle in a second version of a file.
 fn pklcUnpackSources(blob: string, root: string) -> bool {
     let bb = bytes(blob)
+    if (pklcHex(sha256(bb), 0, 32) != SRC_BUNDLE_SHA) {
+        return false
+    }
     if (len(bb) < 12) {
         return false
     }
@@ -888,6 +962,10 @@ fn pklcUnpackSources(blob: string, root: string) -> bool {
         return false
     }
     let count = pklcU32(bb, 8)
+    if (count > len(bb) / 9) {
+        return false
+    }
+    var seen = Map<string, bool>()
     var pos = 12
     var i = 0
     while (i < count) {
@@ -904,6 +982,14 @@ fn pklcUnpackSources(blob: string, root: string) -> bool {
         pos = pos + pathLen
         let data = subStr(blob, pos, dataLen)
         pos = pos + dataLen
+        if (!pklcSafeSourcePath(rel)) {
+            return false
+        }
+        let key = lowerText(replaceText(rel, "\\", "/"))
+        if (seen.has(key)) {
+            return false
+        }
+        seen[key] = true
         let full = pklcJoin(root, rel)
         if (!pklcEnsureDir(pklcDirOf(full))) {
             return false
@@ -973,7 +1059,14 @@ fn pklcExtractSources() -> string? {
     }
     let stamp = pklcJoin(root, ".complete")
     if (abiFileExists(stamp)) {
-        return root
+        // The stamp names the bundle the cache was extracted from. A missing or
+        // different stamp means a partial, stale, or planted tree; fall through
+        // to the remove-and-recreate path below.
+        if (let some(t) = read_file(stamp)) {
+            if (t == SRC_BUNDLE_SHA) {
+                return root
+            }
+        }
     }
     let exePath = pklcExePath()
     if (exePath == "") {
@@ -999,6 +1092,15 @@ fn pklcExtractSources() -> string? {
                         return none
                     }
                     let blob = subStr(exe, blobStart, srcLen)
+                    // A root without `.complete` is a partial or planted tree.
+                    // Remove it first so extraction starts from a directory
+                    // this process created, never through pre-existing links.
+                    if (abiFileExists(root)) {
+                        if (!removeTree(root)) {
+                            println("pklc: cannot clear source cache " + root)
+                            return none
+                        }
+                    }
                     if (!abiFileExists(root)) {
                         mkdir(root)
                     }
@@ -1010,6 +1112,7 @@ fn pklcExtractSources() -> string? {
                         let _ = write_file(stamp, SRC_BUNDLE_SHA)
                         return root
                     }
+                    let _ = removeTree(root)
                     println("pklc: cannot extract the bundled sources")
                     return none
                 }

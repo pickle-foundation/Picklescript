@@ -450,16 +450,21 @@ class CB {
 
     fn rbpMem(reg: int, k: int) -> List<int> {
         let d: List<int> = []
-        if (k <= 128) {
+        // `k` is positive for a home below rbp and negative for an incoming
+        // stack argument above it. The encoded displacement is always `-k`;
+        // disp8 is signed, so `+128` (a 15-argument Win64 callee or a
+        // 23-argument SysV callee) needs the disp32 form.
+        let disp = 0 - k
+        if (disp >= 0 - 128 && disp <= 127) {
             d.push(0x45 | ((reg & 7) << 3))
-            d.push((0 - k) & 0xFF)
+            d.push(disp & 0xFF)
         } else {
             d.push(0x85 | ((reg & 7) << 3))
-            let neg = (0 - k) & 0xFFFFFFFF
-            d.push(neg & 0xFF)
-            d.push((neg >> 8) & 0xFF)
-            d.push((neg >> 16) & 0xFF)
-            d.push((neg >> 24) & 0xFF)
+            let enc = disp & 0xFFFFFFFF
+            d.push(enc & 0xFF)
+            d.push((enc >> 8) & 0xFF)
+            d.push((enc >> 16) & 0xFF)
+            d.push((enc >> 24) & 0xFF)
         }
         d
     }
@@ -581,7 +586,9 @@ class CB {
 
     fn ssePre(reg: int) {
         this.u8(0xF2)
-        if (reg >= 4) {
+        // XMM8-15 need REX.R; XMM4-7 are encodable without it. Setting REX.R
+        // for 4-7 silently renamed them to XMM12-15.
+        if (reg >= 8) {
             this.u8(0x44)
         }
     }
@@ -640,6 +647,16 @@ class CB {
     /// registers without a memory round trip.
     fn movsdRR(dst: int, src: int) {
         this.u8(0xF2)
+        var rex = 0x40
+        if (dst >= 8) {
+            rex = rex | 0x04
+        }
+        if (src >= 8) {
+            rex = rex | 0x01
+        }
+        if (rex != 0x40) {
+            this.u8(rex)
+        }
         this.u8(0x0F)
         this.u8(0x10)
         this.u8(0xC0 | ((dst & 7) << 3) | (src & 7))
@@ -763,18 +780,31 @@ class CB {
         } else {
             this.u8(0x89)
         }
-        this.u8(0x44 | ((reg & 7) << 3))
-        this.u8(0x24)
-        this.u8(disp)
+        if (disp <= 127) {
+            this.u8(0x44 | ((reg & 7) << 3))
+            this.u8(0x24)
+            this.u8(disp)
+        } else {
+            // disp8 is signed; slot 16 under SysV is +128 and must use disp32.
+            this.u8(0x84 | ((reg & 7) << 3))
+            this.u8(0x24)
+            this.u32le(disp)
+        }
     }
 
     fn stsdRsp(reg: int, disp: int) {
         this.ssePre(reg)
         this.u8(0x0F)
         this.u8(0x11)
-        this.u8(0x44 | ((reg & 7) << 3))
-        this.u8(0x24)
-        this.u8(disp)
+        if (disp <= 127) {
+            this.u8(0x44 | ((reg & 7) << 3))
+            this.u8(0x24)
+            this.u8(disp)
+        } else {
+            this.u8(0x84 | ((reg & 7) << 3))
+            this.u8(0x24)
+            this.u32le(disp)
+        }
     }
 
     fn setcc(cc: int) {
@@ -4144,12 +4174,19 @@ class X64Emitter {
     }
 
     /// `pickle_list_get(list, index)` inlined: signed bounds check, then the
-    /// element load. Mirrors `abiListGet` exactly - including a negative index
-    /// reading below `data`, which the compiler's static bounds checks make
-    /// unreachable but the runtime body would do.
+    /// element load. Mirrors `abiListGet` exactly: a negative index is rejected
+    /// before the element address is formed. Static bounds checks cover literal
+    /// indexes, but a runtime-computed `0 - 1` reaches this path.
     fn emitInlineListGet(d: int, listT: int, indexT: int) {
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, indexT)
+        // test rdx, rdx; js null - a negative index would read below `data`
+        // (and `data[-1]` aliases the capacity word).
+        this.cb.u8(0x48)
+        this.cb.u8(0x85)
+        this.cb.u8(0xD2)
+        this.cb.u8(0x78)
+        this.cb.u8(0x13)
         // rax = list[LEN_WORD] (24); if (index >= len) -> null.
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
@@ -4177,15 +4214,21 @@ class X64Emitter {
         this.putRes(d, 64, this.kOfTemp(d))
     }
 
-    /// `pickle_list_set(list, index, value)` inlined. The runtime only rejects
-    /// indexes at or above the list length; retain its signed comparison so a
-    /// negative index has the same compiler-guarded behavior as the ABI call.
+    /// `pickle_list_set(list, index, value)` inlined. The runtime rejects
+    /// indexes outside `[0, len)`; retain the same signed lower-bound guard so
+    /// a negative index cannot write the capacity word below `data`.
     /// The store cannot allocate or collect, so publishing the already-rooted
     /// value directly into the existing element span is safe.
     fn emitInlineListSet(listT: int, indexT: int, valT: int) {
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, indexT)
         this.loadTmp(8, 64, valT)
+        // test rdx, rdx; js done - reject a negative index.
+        this.cb.u8(0x48)
+        this.cb.u8(0x85)
+        this.cb.u8(0xD2)
+        this.cb.u8(0x78)
+        this.cb.u8(0x11)
         // rax = list[LEN_WORD] (24); if (index >= len), return.
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
@@ -6151,8 +6194,13 @@ class X64Emitter {
                     let t = ptys[i]
                     let disp = shadow + 8 * s
                     if (isFloatTy(t)) {
-                        this.loadTmpFloat(4, args[i])
-                        this.cb.stsdRsp(4, disp)
+                        // Scratch must be volatile and outside the argument
+                        // registers: XMM15 under SysV (XMM0-7 are args) and
+                        // XMM5 under Win64 (XMM0-3 are args, XMM4-5 volatile;
+                        // float pins never live across a call).
+                        let scratch = if (this.sysv) { 15 } else { 5 }
+                        this.loadTmpFloat(scratch, args[i])
+                        this.cb.stsdRsp(scratch, disp)
                     } else {
                         this.loadTmp(0, tyWidth(t), args[i])
                         this.cb.stRsp(0, tyWidth(t), disp)
@@ -6392,8 +6440,10 @@ class X64Emitter {
                             let t = ptys[i]
                             let disp = shadow + 8 * s
                             if (isFloatTy(t)) {
-                                this.loadTmpFloat(4, args[i])
-                                this.cb.stsdRsp(4, disp)
+                                // Same per-ABI scratch rule as the direct path.
+                                let scratch = if (this.sysv) { 15 } else { 5 }
+                                this.loadTmpFloat(scratch, args[i])
+                                this.cb.stsdRsp(scratch, disp)
                             } else {
                                 this.loadTmp(0, tyWidth(t), args[i])
                                 this.cb.stRsp(0, tyWidth(t), disp)

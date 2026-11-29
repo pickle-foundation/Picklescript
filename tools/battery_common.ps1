@@ -17,12 +17,60 @@ if (Test-Path -LiteralPath $batteryCommonCli) { $batteryCommonCli = (Resolve-Pat
 # driver loop. Create the seed once with `tools\selfhost.ps1` (genesis); delete
 # it to fall back to the Rust cli. Absence of the seed keeps the old behaviour.
 $selfhostSeed = "tools\diff\selfhost\seed.exe"
+# The seed is a checked-in executable that the battery runs. A swapped seed would
+# silently become the compiler for every driver, so its SHA-256 is pinned in a
+# tracked file beside it and checked before the first use. `PKL_STRICT_TRUST=1`
+# (set by battery_full.ps1) turns a missing seed or pin into a failure; without
+# it a missing seed still selects the Rust provider, but a seed that is present
+# must match its pin.
+$selfhostSeedPin = [System.IO.Path]::ChangeExtension($selfhostSeed, ".sha256")
+$script:TrustStrict = ($env:PKL_STRICT_TRUST -eq "1")
 # The drivers keep the historical second argv slot for the gate scripts, but
 # the runtime prelude is embedded now, so the value is never read.
 $ignoredRuntimeArg = "none"
 
+function Get-FileSha256([string]$path) {
+    if (Test-Path -LiteralPath $path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() } else { "" }
+}
+
+# Verify a pinned executable before it is run. Returns $false only when the file
+# exists and the pin is present but the bytes differ (or the pin is malformed);
+# a missing file is the caller's policy decision, signalled as $true.
+function Test-PinnedInput([string]$path, [string]$pin, [string]$label) {
+    if (-not (Test-Path -LiteralPath $path)) { return $true }
+    if (-not (Test-Path -LiteralPath $pin)) {
+        if ($script:TrustStrict) {
+            Write-Host "FAIL trust: no pin for $label ($pin); strict mode refuses unpinned executables"
+            return $false
+        }
+        Write-Host "WARN trust: no pin for $label; run tools\selfhost.ps1 -PinSeed to record one"
+        return $true
+    }
+    $want = ((Get-Content -LiteralPath $pin -Raw) -replace '\s', '').ToLowerInvariant()
+    if ($want -notmatch '^[0-9a-f]{64}$') {
+        Write-Host "FAIL trust: malformed pin for $label ($pin)"
+        return $false
+    }
+    $got = Get-FileSha256 $path
+    if ($got -ne $want) {
+        Write-Host "FAIL trust: $label hash $got does not match pinned $want"
+        return $false
+    }
+    $true
+}
+
 function Test-SelfHostSeed {
-    Test-Path -LiteralPath $selfhostSeed
+    if (-not (Test-Path -LiteralPath $selfhostSeed)) {
+        if ($script:TrustStrict) {
+            Write-Host "FAIL trust: no self-host seed and strict mode requires one"
+            throw "selfhost seed absent in strict mode"
+        }
+        return $false
+    }
+    if (-not (Test-PinnedInput $selfhostSeed $selfhostSeedPin "self-host seed")) {
+        throw "self-host seed failed its pinned-hash check; refusing to run it"
+    }
+    $true
 }
 
 # Run a native command with its output discarded, leaving the caller's
