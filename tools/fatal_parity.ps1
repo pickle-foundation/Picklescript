@@ -22,10 +22,10 @@ Each pair is (self, oracle):
                                         and compare ported-in-JIT against
                                         ported-in-linked-image)
 
-The self side is Rust-free: it links `tests/tmp/<stem>.pkl` against the
-committed `tools\diff\rtlib.ar` with the ported build driver (pklc_build, or
-the committed seed). It must exit 1 and its stderr must start with the pair's
-marker, so a wrong panic body cannot pass.
+The self side is Rust-free: the ported build driver (pklc_build, or the
+committed seed) lowers `tests/tmp/<stem>.pkl` together with its runtime import
+closure. It must exit 1 and its stderr must start with the pair's marker, so a
+wrong panic body cannot pass.
 
 The oracle side is optional and only runs when a Rust CLI exists at
 `target\debug\pickle-cli.exe`. Then all three channels - stdout, stderr, exit
@@ -85,16 +85,12 @@ function Show([byte[]]$b) {
     return (($b | ForEach-Object { if ($_ -ge 32 -and $_ -lt 127) { [char]$_ } else { "<0x{0:X2}>" -f $_ } }) -join '')
 }
 
-# ---- Rust-free builder + archive selection -------------------------------------
-$lib = $null
-if (Test-Path -LiteralPath "$Root\tools\diff\rtlib.ar") {
-    $lib = "$Root\tools\diff\rtlib.ar"
-} else {
-    $lib = @("$Env:TEMP\opencode\x64real\rarc\combined.lib", "$Env:TEMP\opencode\rarc\combined.lib") |
-        Where-Object { Test-Path $_ } | Select-Object -First 1
-}
-if (-not $lib) {
-    Write-Output "SKIP: no tools\diff\rtlib.ar and no combined.lib"
+# ---- Rust-free builder ---------------------------------------------------------
+# The build driver takes <source> <placeholder> <out>; the middle argument is
+# ignored because the compiler lowers the whole import closure into one image.
+$placeholder = "$Root\picklescript.toml"
+if (-not (Test-Path -LiteralPath $placeholder)) {
+    Write-Output "SKIP: missing build placeholder $placeholder"
     exit 0
 }
 
@@ -147,12 +143,12 @@ foreach ($pr in $pairs) {
         continue
     }
 
-    # ---- self: ported lower + link against the ported runtime archive ----
+    # ---- self: ported lower of the program and its runtime closure ----
     $probe = Join-Path $Work $stem
     New-Item -ItemType Directory -Force -Path $probe | Out-Null
     $exe = Join-Path $probe "probe.exe"
     Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue
-    $build = Invoke-Captured -Exe $builder -ExeArgs @($selfSrc, $lib, $exe) -WorkingDir $Root -Tag "build_$stem"
+    $build = Invoke-Captured -Exe $builder -ExeArgs @($selfSrc, $placeholder, $exe) -WorkingDir $Root -Tag "build_$stem"
     if ($build.Exit -ne 0 -or -not (Test-Path $exe)) {
         Write-Output "FAIL $stem : self-host build failed (exit $($build.Exit))"
         Write-Output (Show $build.StdErr)

@@ -66,7 +66,7 @@ module runtime.abi_map
 import { PICKLE_CLASS_MAP, PICKLE_CLASS_STRING, PICKLE_CLASS_LIST, PICKLE_CLASS_ENUM } from runtime.object
 import { PICKLE_CLASS_TUPLE, PICKLE_CLASS_BOX_INT, PICKLE_CLASS_BOX_FLOAT } from runtime.object
 import { PICKLE_CLASS_BOX_BOOL, PICKLE_CLASS_BOX_CHAR } from runtime.object
-import { HEADER, MAP_LEN_OFF, MAP_CAP_OFF, MAP_OCCUPIED_OFF, MAP_ENTRIES_OFF, MAP_OBJECT_SIZE, MAP_BLOOM_OFF } from runtime.layout
+import { HEADER, MAP_LEN_OFF, MAP_CAP_OFF, MAP_ENTRIES_OFF, MAP_OBJECT_SIZE, MAP_MIRROR_OFF, MAP_ALLOC_SIZE, MAP_BLOOM_OFF } from runtime.layout
 import { LIST_LEN_OFF, LIST_DATA_OFF, ENUM_TAG_OFF, ENUM_FIELDS_OFF, TUPLE_LEN_OFF } from runtime.layout
 import { boxBits } from runtime.abi_box
 import { abiListNew, abiListPush } from runtime.abi_list
@@ -115,8 +115,8 @@ const CMP_CYCLIC: int = 2
 // Word indices: every layout offset above is a BYTE offset, and `*int` indexes words.
 const LEN_WORD: int = MAP_LEN_OFF / 8
 const CAP_WORD: int = MAP_CAP_OFF / 8
-const OCCUPIED_WORD: int = MAP_OCCUPIED_OFF / 8
 const ENTRIES_WORD: int = MAP_ENTRIES_OFF / 8
+const MIRROR_WORD: int = MAP_MIRROR_OFF / 8
 const LIST_LEN_WORD: int = LIST_LEN_OFF / 8
 const LIST_DATA_WORD: int = LIST_DATA_OFF / 8
 const ENUM_TAG_WORD: int = ENUM_TAG_OFF / 8
@@ -887,13 +887,29 @@ fn entriesCount(entries: *int, cap: int) -> int {
     }
 }
 
-/// Does the table need to grow before the next insert? Mirrors `needs_grow`: at
-/// `(occupied + 1) >= cap * MAX_LOAD`, where `occupied` counts live entries AND
-/// tombstones. Tracked incrementally on the map for O(1) checks.
+/// Slots that hold anything, live or tombstone. Mirrors `occupied_count`:
+/// growth must key off this, not the live count, or a table full of tombstones
+/// has no empty slot left and the probe never terminates.
+fn occupiedCount(entries: *int, cap: int) -> int {
+    unsafe {
+        var n = 0
+        var i = 0
+        while (i < cap) {
+            if (entries[i * 2] != KEY_EMPTY) { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+/// Does the table need to grow before the next insert? Mirrors `needs_grow`:
+/// at `(occupied + 1) >= cap * MAX_LOAD`, where `occupied` counts live entries
+/// AND tombstones. The count is derived by scanning the table, so the map
+/// header keeps the reference's three payload words.
 fn needsGrow(map: *int) -> bool {
     unsafe {
-        var occupied = map[OCCUPIED_WORD]
         var cap = map[CAP_WORD]
+        var occupied = occupiedCount(map[ENTRIES_WORD] as *int, cap)
         return (occupied as float + 1.0) >= (cap as float * MAX_LOAD)
     }
 }
@@ -992,14 +1008,14 @@ fn mapNew(cap: int) -> *int {
         var c = cap
         if (c < INITIAL_CAP) { c = INITIAL_CAP }
         c = nextPow2(c)
-        var obj = abiManagedAlloc(MAP_OBJECT_SIZE) as *int
+        var obj = abiManagedAlloc(MAP_ALLOC_SIZE) as *int
         obj[0] = 0
         obj[1] = PICKLE_CLASS_MAP
         obj[2] = MAP_OBJECT_SIZE
         obj[LEN_WORD] = 0
         obj[CAP_WORD] = c
-        obj[OCCUPIED_WORD] = 0
         obj[ENTRIES_WORD] = mapTableNew(c) as int
+        obj[MIRROR_WORD] = obj[ENTRIES_WORD]
         abiRegisterObject(obj as int)
         return obj
     }
@@ -1018,17 +1034,14 @@ fn mapSet(map: *int, key: *int, value: *int) -> *int {
         if (needsGrow(map)) {
             var newCap = map[CAP_WORD] * 2
             map[ENTRIES_WORD] = rehash(map[ENTRIES_WORD] as *int, map[CAP_WORD], newCap) as int
+            map[MIRROR_WORD] = map[ENTRIES_WORD]
             map[CAP_WORD] = newCap
-            map[OCCUPIED_WORD] = map[LEN_WORD]
         }
         var entries = map[ENTRIES_WORD] as *int
         var fr = findSlot(entries, map[CAP_WORD], k as *int, h)
         var found = (fr & 1) != 0
         var slot = fr - (fr & 1)
         var old = entries[slot + 1] as *int
-        if (!found && entries[slot] == KEY_EMPTY) {
-            map[OCCUPIED_WORD] = map[OCCUPIED_WORD] + 1
-        }
         entries[slot] = k
         entries[slot + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1240,10 +1253,9 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
                 h = keyHash(kp)
             }
         }
-        // Inlined `needsGrow`: `(occupied+1) >= cap * 0.7` in exact integer form
-        // (`*10` vs `*7`). `cap` is a power of two, so the float threshold can
-        // never sit on an integer and the two forms agree at every boundary.
-        if ((map[OCCUPIED_WORD] + 1) * 10 >= map[CAP_WORD] * 7) {
+        // `needsGrow` derives occupancy by scanning the table, because the map
+        // header has no occupancy word. The scan is the reference's own cost.
+        if (needsGrow(map)) {
             mapGrowThenSet(map, k as *int, value)
             return
         }
@@ -1305,9 +1317,6 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
                 }
             }
         }
-        if (!found && entries[target] == KEY_EMPTY) {
-            map[OCCUPIED_WORD] = map[OCCUPIED_WORD] + 1
-        }
         entries[target] = k
         entries[target + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1326,8 +1335,8 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
 /// STRING-KEY FAST PATH, the set-side twin of `abiMapGet`. It specialises the
 /// benchmark's shape (`Map<string, int>`, short keys) and delegates every other
 /// key kind, long key, or table-growth boundary to `abiMapSetSlow`. The probe
-/// order, tombstone reuse, `occupied`/`len` updates and FNV arithmetic are
-/// identical; `abi_map_test.pkl` pins the fast and slow tables slot for slot.
+/// order, tombstone reuse, `len` updates and FNV arithmetic are identical;
+/// `abi_map_test.pkl` pins the fast and slow tables slot for slot.
 #[symbol("pickle_map_set")]
 fn abiMapSet(map: *int, key: *int, value: *int) {
     unsafe {
@@ -1356,7 +1365,7 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
             // Empty or tombstone: the get chose this slot as the insertion
             // target. The growth boundary is still checked, and delegates to
             // the ordinary path (which rehashes) when it is reached.
-            if ((map[OCCUPIED_WORD] + 1) * 10 >= map[CAP_WORD] * 7) {
+            if (needsGrow(map)) {
                 mapGrowThenSet(map, key, value)
                 return
             }
@@ -1368,9 +1377,6 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
             cbb[cbit >> 6] = cbb[cbit >> 6] | (1 << (cbit & 63))
             var cbit2 = (ch >> 8) & 255
             cbb[cbit2 >> 6] = cbb[cbit2 >> 6] | (1 << (cbit2 & 63))
-            if (ck == KEY_EMPTY) {
-                map[OCCUPIED_WORD] = map[OCCUPIED_WORD] + 1
-            }
             map[LEN_WORD] = map[LEN_WORD] + 1
             return
         }
@@ -1407,7 +1413,7 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
             }
         }
         // Growth is the cold half: let the general body rehash and re-enter.
-        if ((map[OCCUPIED_WORD] + 1) * 10 >= map[CAP_WORD] * 7) {
+        if (needsGrow(map)) {
             mapGrowThenSet(map, key, value)
             return
         }
@@ -1472,9 +1478,6 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
                 }
             }
         }
-        if (!found && entries[target] == KEY_EMPTY) {
-            map[OCCUPIED_WORD] = map[OCCUPIED_WORD] + 1
-        }
         entries[target] = k
         entries[target + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1495,8 +1498,8 @@ fn mapGrowThenSet(map: *int, key: *int, value: *int) {
     unsafe {
         var newCap = map[CAP_WORD] * 2
         map[ENTRIES_WORD] = rehash(map[ENTRIES_WORD] as *int, map[CAP_WORD], newCap) as int
+        map[MIRROR_WORD] = map[ENTRIES_WORD]
         map[CAP_WORD] = newCap
-        map[OCCUPIED_WORD] = map[LEN_WORD]
     }
     abiMapSet(map, key, value)
 }
@@ -1966,7 +1969,6 @@ fn abiMapClear(map: *int) {
             i = i + 1
         }
         map[LEN_WORD] = 0
-        map[OCCUPIED_WORD] = 0
     }
 }
 

@@ -12,7 +12,7 @@ Each file is a standalone `main` that was compiled ad hoc with the self-host
 seed:
 
 ```
-tools\diff\selfhost\seed.exe tools\attic\cli\<name>.pkl tools\diff\rtlib.ar <out.exe>
+tools\diff\selfhost\seed.exe tools\attic\cli\<name>.pkl picklescript.toml <out.exe>
 ```
 
 | file | module | what it did |
