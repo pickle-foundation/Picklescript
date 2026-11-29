@@ -1,7 +1,7 @@
 module compiler.elflink
 
 import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64 } from compiler.elf
-import { A64Buf, COND_NE } from compiler.a64
+import { A64Buf, COND_NE, branchInRange } from compiler.a64
 
 /// Link one `compiler.elf` relocatable object into a freestanding Linux
 /// executable.
@@ -121,9 +121,9 @@ fn rdU32(b: List<int>, o: int) -> int {
     b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)
 }
 
-/// Read a little-endian 64-bit value. Every value this linker reads is below
-/// 2^63 (file offsets, section sizes, symbol values), so the signed shift is
-/// exact.
+/// Read a little-endian 64-bit value. Legitimate file offsets, section sizes
+/// and symbol values are below 2^63, so the signed shift is exact; callers
+/// that turn a symbol value into an address reject the sign bit first.
 fn rdU64(b: List<int>, o: int) -> int {
     rdU32(b, o) + (rdU32(b, o + 4) << 32)
 }
@@ -159,15 +159,27 @@ fn shSize(obj: List<int>, shoff: int, idx: int) -> int {
     rdU64(obj, shoff + idx * 64 + 32)
 }
 
-/// Read the NUL-terminated name at `base + off` in a string table.
-fn strAt(tab: List<int>, base: int, off: int) -> string {
+/// Read the NUL-terminated name at `base + off` inside `[base, end)`.
+/// Returns none when the offset is outside the table or the name is not
+/// terminated before `end`; a truncated `.strtab` must fail the link instead
+/// of borrowing bytes from the next section.
+fn strAt(tab: List<int>, base: int, end: int, off: int) -> string? {
+    if (base < 0 || end < base || end > len(tab) || off < 0) {
+        return none
+    }
+    if (base + off >= end) {
+        return none
+    }
     var out = ""
     var i = base + off
-    while (i < len(tab) && tab[i] != 0) {
+    while (i < end) {
+        if (tab[i] == 0) {
+            return out
+        }
         out += "{tab[i] as char}"
         i = i + 1
     }
-    out
+    none
 }
 
 fn alignUp(v: int, a: int) -> int {
@@ -188,19 +200,24 @@ fn inRange(total: int, off: int, n: int) -> bool {
     n <= total - off
 }
 
-/// True when section `idx` has a header inside the table and, for a section
-/// with file backing, a payload inside the object. `SHT_NOBITS` (8) has no
-/// payload bytes, so only its header is checked.
-fn sectionOk(obj: List<int>, shoff: int, shnum: int, idx: int) -> bool {
-    if (idx >= shnum) {
+fn rel32Fits(v: int) -> bool {
+    v >= (0 - 0x80000000) && v <= 0x7FFFFFFF
+}
+
+/// True when section `idx` has a header inside the table and its payload has
+/// exactly the type this linker expects. `SHT_NOBITS` (8) is never accepted
+/// for a section the linker reads from the file: a NOBITS `.text`, `.symtab`,
+/// `.strtab` or `.rela.text` would otherwise be read as if it had bytes.
+fn sectionOk(obj: List<int>, shoff: int, shnum: int, idx: int, wantType: int) -> bool {
+    if (idx < 0 || idx >= shnum) {
         return false
     }
     let ent = shoff + idx * 64
     if (!inRange(len(obj), ent, 64)) {
         return false
     }
-    if (rdU32(obj, ent + 4) == 8) {
-        return true
+    if (rdU32(obj, ent + 4) != wantType) {
+        return false
     }
     let off = rdU64(obj, ent + 24)
     let size = rdU64(obj, ent + 32)
@@ -211,6 +228,19 @@ fn sectionOk(obj: List<int>, shoff: int, shnum: int, idx: int) -> bool {
         return true
     }
     inRange(len(obj), off, size)
+}
+
+/// True when a section-relative symbol value lies inside `[0, size]`.
+///
+/// `rdU64` returns a signed int, so a value with bit 63 set arrives negative
+/// and would pass a bare `value > size` check. The address computed from it
+/// would then point below the section. Real section sizes are far below 2^63,
+/// so rejecting the sign bit is exact.
+fn symValueOk(value: int, size: int) -> bool {
+    if (value < 0) {
+        return false
+    }
+    value <= size
 }
 
 fn hasUnresolved(u: List<string>, name: string) -> bool {
@@ -700,6 +730,15 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     if (len(obj) < 64 || obj[0] != 0x7F || obj[1] != 0x45 || obj[2] != 0x4C || obj[3] != 0x46) {
         return LinkOut(List<int>(), "input is not an ELF object", List<string>())
     }
+    if (obj[4] != 2 || obj[5] != 1 || obj[6] != 1) {
+        return LinkOut(List<int>(), "input is not a 64-bit little-endian ELF object", List<string>())
+    }
+    if (rdU16(obj, 16) != 1 || rdU16(obj, 18) != arch.machine || rdU32(obj, 20) != 1) {
+        return LinkOut(List<int>(), "input is not a relocatable object for this architecture", List<string>())
+    }
+    if (rdU16(obj, 58) != 64) {
+        return LinkOut(List<int>(), "section header entry size is not 64", List<string>())
+    }
     let shoff = rdU64(obj, 40)
     let shnum = rdU16(obj, 60)
     if (shoff == 0 || shnum < SEC_COUNT) {
@@ -708,10 +747,13 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     if (shnum > 4096) {
         return LinkOut(List<int>(), "section count is implausible", List<string>())
     }
+    if ((shoff % 8) != 0) {
+        return LinkOut(List<int>(), "section header table is misaligned", List<string>())
+    }
     if (!inRange(len(obj), shoff, shnum * 64)) {
         return LinkOut(List<int>(), "section header table runs past the object", List<string>())
     }
-    if (!sectionOk(obj, shoff, shnum, SEC_TEXT) || !sectionOk(obj, shoff, shnum, SEC_RDATA) || !sectionOk(obj, shoff, shnum, SEC_DATA)) {
+    if (!sectionOk(obj, shoff, shnum, SEC_TEXT, 1) || !sectionOk(obj, shoff, shnum, SEC_RDATA, 1) || !sectionOk(obj, shoff, shnum, SEC_DATA, 1)) {
         return LinkOut(List<int>(), "a loadable section runs past the object", List<string>())
     }
 
@@ -750,7 +792,7 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     // now; undefined entries are filled from the linker stubs. Every table
     // extent is checked before a single entry is read: a malformed object must
     // fail the link, not fault the host compiler (the audit's C-07 class).
-    if (!sectionOk(obj, shoff, shnum, SEC_SYMTAB) || !sectionOk(obj, shoff, shnum, SEC_STRTAB) || !sectionOk(obj, shoff, shnum, SEC_RELA_TEXT)) {
+    if (!sectionOk(obj, shoff, shnum, SEC_SYMTAB, 2) || !sectionOk(obj, shoff, shnum, SEC_STRTAB, 3) || !sectionOk(obj, shoff, shnum, SEC_RELA_TEXT, 4)) {
         return LinkOut(List<int>(), "a table section runs past the object", List<string>())
     }
     let symOff = shOff(obj, shoff, SEC_SYMTAB)
@@ -769,25 +811,46 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
         let base = symOff + spi
         let nameOff = rdU32(obj, base)
         var name = ""
-        if (nameOff < strSize) {
-            name = strAt(obj, strOff, nameOff)
+        if (nameOff != 0) {
+            if (nameOff >= strSize) {
+                return LinkOut(List<int>(), "symbol name runs past .strtab", List<string>())
+            }
+            if (let some(nm) = strAt(obj, strOff, strOff + strSize, nameOff)) {
+                name = nm
+            } else {
+                return LinkOut(List<int>(), "symbol name is not NUL-terminated", List<string>())
+            }
         }
         let shndx = rdU16(obj, base + 6)
         let value = rdU64(obj, base + 8)
         var addr = 0
         var defined = false
         if (shndx == SEC_TEXT) {
+            if (!symValueOk(value, textSize)) {
+                return LinkOut(List<int>(), "text symbol value runs past .text", List<string>())
+            }
             addr = objTextAddr + value
             defined = true
         } else if (shndx == SEC_RDATA) {
+            if (!symValueOk(value, rdataSize)) {
+                return LinkOut(List<int>(), "rdata symbol value runs past .rdata", List<string>())
+            }
             addr = rdataVaddr + value
             defined = true
         } else if (shndx == SEC_DATA) {
+            if (!symValueOk(value, dataSize)) {
+                return LinkOut(List<int>(), "data symbol value runs past .data", List<string>())
+            }
             addr = dataVaddr + value
             defined = true
         } else if (shndx == 0 && stubAddr.has(name)) {
             addr = stubAddr[name]
             defined = true
+        } else if (shndx != 0) {
+            // Only the three loadable sections and the undefined section are
+            // meaningful to this linker. A symbol pointing at `.symtab` or
+            // `.shstrtab` must fail rather than silently resolve to zero.
+            return LinkOut(List<int>(), "symbol names an unsupported section", List<string>())
         }
         if (!defined && shndx == 0 && name != "") {
             if (!hasUnresolved(unresolved, name)) {
@@ -815,14 +878,26 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
         var pi = 0
         while (pi < len(arch.startPatches)) {
             let at = arch.startPatches[pi]
+            if (!inRange(len(prefix), at, 4)) {
+                return LinkOut(List<int>(), "ARM64 startup patch runs past _start", List<string>())
+            }
+            if (!branchInRange(at, targets[pi] - startAddr)) {
+                return LinkOut(List<int>(), "ARM64 startup branch is out of range", List<string>())
+            }
             let imm = ((targets[pi] - startAddr) - at) >> 2
             wrU32(prefix, at, (rdU32(prefix, at) & 0xFC000000) | (imm & 0x3FFFFFF))
             pi = pi + 1
         }
     } else {
-        wrU32(prefix, 7, initAddr - (startAddr + 11))
-        wrU32(prefix, 12, mainAddr - (startAddr + 16))
-        wrU32(prefix, 17, flushAddr - (startAddr + 21))
+        let d1 = initAddr - (startAddr + 11)
+        let d2 = mainAddr - (startAddr + 16)
+        let d3 = flushAddr - (startAddr + 21)
+        if (!rel32Fits(d1) || !rel32Fits(d2) || !rel32Fits(d3)) {
+            return LinkOut(List<int>(), "x86-64 startup branch is out of range", List<string>())
+        }
+        wrU32(prefix, 7, d1)
+        wrU32(prefix, 12, d2)
+        wrU32(prefix, 17, d3)
     }
 
     // Copy the object text after the stubs, then apply `.rela.text`.
@@ -841,20 +916,23 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
         let symIdx = info >> 32
         let typ = info & 0xFFFFFFFF
         let addend = rdI64(obj, base + 16)
-        if (symIdx >= len(syms)) {
+        if (symIdx < 0 || symIdx >= len(syms)) {
             return LinkOut(List<int>(), "relocation names symbol " + str(symIdx) + " outside the table", List<string>())
+        }
+        if (!syms[symIdx].defined) {
+            return LinkOut(List<int>(), "relocation names an undefined symbol", List<string>())
         }
         let s = syms[symIdx].addr
         let field = objTextOff + off
         let p = objTextAddr + off
         if (arch.arm64) {
             if (typ == 257) {
-                if (!inRange(textSize, off, 8)) {
+                if ((off & 7) != 0 || !inRange(textSize, off, 8)) {
                     return LinkOut(List<int>(), "absolute relocation runs past .text", List<string>())
                 }
                 wrU64(text, field, s + addend)
             } else if (typ == 283) {
-                if (!inRange(textSize, off, 4)) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
                     return LinkOut(List<int>(), "call relocation runs past .text", List<string>())
                 }
                 let delta = s + addend - p
@@ -875,7 +953,11 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
             if (!inRange(textSize, off, 4)) {
                 return LinkOut(List<int>(), "PC-relative relocation runs past .text", List<string>())
             }
-            wrU32(text, field, s + addend - p)
+            let delta = s + addend - p
+            if (!rel32Fits(delta)) {
+                return LinkOut(List<int>(), "PC-relative relocation is out of range", List<string>())
+            }
+            wrU32(text, field, delta)
         } else {
             return LinkOut(List<int>(), "unsupported relocation type " + str(typ), List<string>())
         }

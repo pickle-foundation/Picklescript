@@ -3,6 +3,7 @@ module compiler.cache
 import { splitLines, subStr } from compiler.front
 import { parseIntLiteral } from compiler.token
 import { toHex } from std.text.format
+import { currentDir } from std.process
 
 /// A lowering cache for the self-hosted compiler, keyed on the sources the
 /// lowering consumed.
@@ -109,7 +110,7 @@ fn sortStrings(xs: List<string>) {
 fn fingerprint(kind: string, deps: List<string>) -> string? {
     var stamps = List<string>()
     for (d in deps) {
-        if (let some(s) = stampOf(d)) {
+        if (let some(s) = stampOf(canonDepPath(d))) {
             stamps.push(s)
         } else {
             return none
@@ -146,20 +147,175 @@ fn ensureDir(dir: string) -> bool {
     file_exists(dir)
 }
 
+/// Whether `p` names a location from a filesystem root: `/x`, `\x`,
+/// `C:/x`, `C:\x`, or a UNC `//server/share`.
+fn absDepPath(p: string) -> bool {
+    let bs = bytes(p)
+    if (len(bs) == 0) {
+        return false
+    }
+    let c0 = bs[0] as int
+    if (c0 == 47 || c0 == 92) {
+        return true
+    }
+    if (len(bs) >= 3 && bs[1] as int == 58) {
+        let c2 = bs[2] as int
+        if (c2 == 47 || c2 == 92) {
+            return true
+        }
+    }
+    false
+}
+
+/// The stable cache spelling of a dependency path.
+///
+/// The loader preserves the caller's spelling (`./main.pkl`, `..\src\x.pkl`)
+/// because that is what it used to open the file. The cache needs one spelling
+/// per file, so this resolves a relative path against the current directory and
+/// normalizes separators and `.` segments. It deliberately keeps `..`: the
+/// filesystem resolves `link/../x` after following `link`, so when `link` is a
+/// symlink the result is the target's parent, not the lexical parent. The stamp
+/// must name the file the loader actually read, so a traversal is left for the
+/// filesystem to interpret. A path that cannot be made absolute is returned
+/// with the same normalization.
+fn canonDepPath(p: string) -> string {
+    var full = p
+    if (!absDepPath(p)) {
+        if (let some(cwd) = currentDir()) {
+            full = cwd + "/" + p
+        }
+    }
+    let bs = bytes(full)
+    var drive = ""
+    var root = false
+    var unc = false
+    var start = 0
+    if (len(bs) >= 2 && bs[1] as int == 58) {
+        let c0 = bs[0] as int
+        if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+            drive = subStr(full, 0, 2)
+            start = 2
+            if (start < len(bs) && (bs[start] as int == 47 || bs[start] as int == 92)) {
+                root = true
+                start = start + 1
+            }
+        }
+    }
+    if (drive == "" && len(bs) > 0 && (bs[0] as int == 47 || bs[0] as int == 92)) {
+        root = true
+        start = 1
+        if (len(bs) >= 2 && (bs[1] as int == 47 || bs[1] as int == 92)) {
+            unc = true
+            start = 2
+        }
+    }
+    var parts = List<string>()
+    var seg = ""
+    var i = start
+    while (i <= len(bs)) {
+        if (i == len(bs) || bs[i] as int == 47 || bs[i] as int == 92) {
+            if (seg == "..") {
+                // `..` at a root stays at the root. Everywhere else it is kept:
+                // only the filesystem can resolve it correctly through a link.
+                if (len(parts) == 0) {
+                    if (!root && drive == "") {
+                        parts.push("..")
+                    }
+                } else {
+                    parts.push("..")
+                }
+            } else if (seg != "" && seg != ".") {
+                parts.push(seg)
+            }
+            seg = ""
+        } else {
+            seg += "{bs[i] as char}"
+        }
+        i = i + 1
+    }
+    var out = drive
+    if (unc) {
+        out += "//"
+    } else if (root) {
+        out += "/"
+    }
+    var j = 0
+    while (j < len(parts)) {
+        if (j > 0) {
+            out += "/"
+        }
+        out += parts[j]
+        j = j + 1
+    }
+    if (out == "") {
+        out = "."
+    }
+    out
+}
+
+/// The sidecar name for `entry`'s remembered input list.
+///
+/// The key is the canonical entry path, not the spelling from the command line:
+/// two runs in different working directories can pass the same relative name
+/// and share an absolute `--cache-dir`, and a bare-name key would let the second
+/// run read the first run's dependency list. The canonical path carries the
+/// working directory, so the two runs get separate sidecars.
+fn depsKey(entry: string) -> string {
+    hashOf(canonDepPath(entry))
+}
+
+/// A recorded dependency is a plain file path: no NUL, no CR, no `.` segment,
+/// and a sane length. `canonDepPath` resolves the loader's spellings before a
+/// record is written or read, so a `.` segment here means the record was not
+/// produced by this cache. A `..` segment is accepted: the loader can read a
+/// path through a link and back, and only the filesystem can resolve it.
+fn validDepPath(p: string) -> bool {
+    let bs = bytes(p)
+    if (len(bs) == 0 || len(bs) > 32768) {
+        return false
+    }
+    var seg = ""
+    var i = 0
+    while (i <= len(bs)) {
+        if (i == len(bs) || bs[i] as int == 47 || bs[i] as int == 92) {
+            if (seg == ".") {
+                return false
+            }
+            seg = ""
+        } else {
+            let c = bs[i] as int
+            if (c == 0 || c == 13 || c == 10) {
+                return false
+            }
+            seg += "{bs[i] as char}"
+        }
+        i = i + 1
+    }
+    true
+}
+
 /// The remembered input list for `entry`, or `none` when there is none.
 ///
 /// This is what lets a run decide whether it needs the sources at all: the
 /// fingerprint needs the input list, and the input list is a record of the last
-/// run.
+/// run. A record that is oversized, empty, or carries a path shape the loader
+/// never produces is treated as absent.
 fn recordedDeps(dir: string, entry: string) -> List<string>? {
-    if (let some(text) = read_file(dir + "/" + hashOf(entry) + ".deps")) {
+    if (let some(text) = read_file(dir + "/" + depsKey(entry) + ".deps")) {
+        if (len(text) > 4194304) {
+            return none
+        }
         var out = List<string>()
         for (line in splitLines(text)) {
             if (line != "") {
-                out.push(line)
+                let canon = canonDepPath(line)
+                if (!validDepPath(canon)) {
+                    return none
+                }
+                out.push(canon)
             }
         }
-        if (len(out) == 0) {
+        if (len(out) == 0 || len(out) > 65536) {
             return none
         }
         out
@@ -253,9 +409,9 @@ fn store(dir: string, kind: string, entry: string, deps: List<string>, payload: 
         if (write_file(dir + "/" + hashOf(want) + ".txt", body)) {
             var list = ""
             for (d in deps) {
-                list += d + "\n"
+                list += canonDepPath(d) + "\n"
             }
-            write_file(dir + "/" + hashOf(entry) + ".deps", list)
+            write_file(dir + "/" + depsKey(entry) + ".deps", list)
         }
     }
 }

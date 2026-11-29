@@ -1,6 +1,8 @@
 module compiler.pelink_test
 
-import { baseRelocBlob, read64, write64 } from compiler.pelink
+import { baseRelocBlob, read64, write64, buildExe, FailBox } from compiler.pelink
+import { coffRead, arRead, CoffObj } from compiler.objread
+import { mergeAll } from compiler.linklib
 
 test fn read64_reassembles_little_endian() {
     let bs = [0xE0, 0xA9, 0x05, 0x40, 0x01, 0, 0, 0]
@@ -74,4 +76,202 @@ test fn reloc_blob_handles_many_pages() {
 test fn reloc_blob_of_no_sites_is_empty() {
     let blob = baseRelocBlob(List<int>())
     expect(len(blob)).toBe(0)
+}
+
+fn blankHeader() -> List<int> {
+    var b = List<int>()
+    var i = 0
+    while (i < 20) {
+        b.push(0)
+        i = i + 1
+    }
+    b
+}
+
+/// One 60-byte `ar` member header. The reader ignores the metadata fields, so
+/// they are spaces; only the name and decimal size matter here.
+fn arHeader(name: string, size: int) -> List<int> {
+    var out = List<int>()
+    var i = 0
+    while (i < 16) {
+        let c = if (i < len(name)) { name[i] as int } else { 32 }
+        out.push(c)
+        i = i + 1
+    }
+    var meta = 0
+    while (meta < 32) {
+        out.push(32)
+        meta = meta + 1
+    }
+    let sizeText = str(size)
+    var s = 0
+    while (s < 10) {
+        let c = if (s < len(sizeText)) { sizeText[s] as int } else { 32 }
+        out.push(c)
+        s = s + 1
+    }
+    out.push(96)
+    out.push(10)
+    out
+}
+
+test fn coff_read_rejects_a_truncated_header() {
+    let o = coffRead("short.obj", [0, 0, 0])
+    expect(o.valid).toBe(false)
+}
+
+test fn coff_read_rejects_a_truncated_section_table() {
+    let b = blankHeader()
+    b[2] = 2
+    // Two section headers are claimed, none are present.
+    let o = coffRead("short.obj", b)
+    expect(o.valid).toBe(false)
+}
+
+test fn coff_read_rejects_a_truncated_string_table() {
+    let b = blankHeader()
+    // One symbol at offset 20, whose long name points into a string table that
+    // claims more bytes than the file holds.
+    b[8] = 20
+    b[12] = 1
+    while (len(b) < 38) {
+        b.push(0)
+    }
+    // A string-table length that claims 100 bytes, followed by only four.
+    b.push(100)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    let o = coffRead("short.obj", b)
+    expect(o.valid).toBe(false)
+}
+
+test fn coff_read_accepts_an_empty_header() {
+    let o = coffRead("empty.obj", blankHeader())
+    expect(o.valid).toBe(true)
+}
+
+test fn coff_read_rejects_a_long_name_without_a_string_table() {
+    let b = blankHeader()
+    b[8] = 20
+    b[12] = 1
+    // One zeroed symbol at offset 20: its name is a long-name reference, and
+    // the file ends where the string table should start.
+    while (len(b) < 38) {
+        b.push(0)
+    }
+    let o = coffRead("short.obj", b)
+    expect(o.valid).toBe(false)
+}
+
+test fn archive_read_requires_the_gnu_magic() {
+    let a = arRead([0, 0, 0, 0, 0, 0, 0, 0])
+    expect(len(a.members)).toBe(0)
+}
+
+test fn archive_read_rejects_a_non_numeric_member_size() {
+    var b = List<int>()
+    let magic = "!<arch>\n"
+    for (c in bytes(magic)) {
+        b.push(c as int)
+    }
+    var i = 0
+    while (i < 60) {
+        b.push(32)
+        i = i + 1
+    }
+    // A size field of "abc" is not a decimal count.
+    b[48] = 97
+    b[49] = 98
+    b[50] = 99
+    let a = arRead(b)
+    expect(len(a.members)).toBe(0)
+}
+
+test fn archive_read_accepts_gnu_long_name_delimiters() {
+    var b = List<int>()
+    let magic = "!<arch>\n"
+    for (c in bytes(magic)) {
+        b.push(c as int)
+    }
+    // GNU `ar` stores long names in a `//` table as `name/\n`, not NUL.
+    let table = "long_member_name.o/\n"
+    for (c in arHeader("//", len(table))) {
+        b.push(c)
+    }
+    for (c in bytes(table)) {
+        b.push(c as int)
+    }
+    for (c in arHeader("/0", 4)) {
+        b.push(c)
+    }
+    b.push(100)
+    b.push(97)
+    b.push(116)
+    b.push(97)
+    let a = arRead(b)
+    expect(len(a.members)).toBe(1)
+    if (len(a.members) == 1) {
+        expect(a.members[0].name).toBe("long_member_name.o")
+        expect(len(a.members[0].data)).toBe(4)
+    }
+}
+
+test fn archive_read_rejects_an_unterminated_long_name() {
+    var b = List<int>()
+    let magic = "!<arch>\n"
+    for (c in bytes(magic)) {
+        b.push(c as int)
+    }
+    // The table entry never reaches `/\n` or a NUL.
+    let table = "long_member_name.o"
+    for (c in arHeader("//", len(table))) {
+        b.push(c)
+    }
+    for (c in bytes(table)) {
+        b.push(c as int)
+    }
+    for (c in arHeader("/0", 4)) {
+        b.push(c)
+    }
+    b.push(100)
+    b.push(97)
+    b.push(116)
+    b.push(97)
+    let a = arRead(b)
+    expect(len(a.members)).toBe(0)
+}
+
+test fn merge_all_ignores_unselected_invalid_members() {
+    let prog = CoffObj("prog.obj")
+    let unused = CoffObj("unused.obj")
+    unused.valid = false
+    var input = List<CoffObj>()
+    input.push(prog)
+    input.push(unused)
+    let chosen = List<int>()
+    if (let some(merged) = mergeAll(input, chosen, "merged.obj", List<string>())) {
+        expect(merged.valid).toBe(true)
+    } else {
+        expect(false).toBe(true)
+    }
+}
+
+test fn merge_all_rejects_a_chosen_invalid_member() {
+    let prog = CoffObj("prog.obj")
+    let used = CoffObj("used.obj")
+    used.valid = false
+    var input = List<CoffObj>()
+    input.push(prog)
+    input.push(used)
+    let chosen = [0]
+    expect(mergeAll(input, chosen, "merged.obj", List<string>())).not().toExist()
+}
+
+test fn build_exe_rejects_an_invalid_object() {
+    let fb = FailBox()
+    let o = CoffObj("bad.obj")
+    o.valid = false
+    expect(buildExe(o, "pickle_main", fb)).not().toExist()
+    expect(fb.text).toBe("malformed COFF object")
 }
