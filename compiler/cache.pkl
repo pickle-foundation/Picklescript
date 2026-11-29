@@ -3,6 +3,7 @@ module compiler.cache
 import { splitLines, subStr } from compiler.front
 import { parseIntLiteral } from compiler.token
 import { toHex } from std.text.format
+import { currentDir } from std.process
 
 /// A lowering cache for the self-hosted compiler, keyed on the sources the
 /// lowering consumed.
@@ -109,7 +110,7 @@ fn sortStrings(xs: List<string>) {
 fn fingerprint(kind: string, deps: List<string>) -> string? {
     var stamps = List<string>()
     for (d in deps) {
-        if (let some(s) = stampOf(d)) {
+        if (let some(s) = stampOf(canonDepPath(d))) {
             stamps.push(s)
         } else {
             return none
@@ -146,10 +147,111 @@ fn ensureDir(dir: string) -> bool {
     file_exists(dir)
 }
 
+/// Whether `p` names a location from a filesystem root: `/x`, `\x`,
+/// `C:/x`, `C:\x`, or a UNC `//server/share`.
+fn absDepPath(p: string) -> bool {
+    let bs = bytes(p)
+    if (len(bs) == 0) {
+        return false
+    }
+    let c0 = bs[0] as int
+    if (c0 == 47 || c0 == 92) {
+        return true
+    }
+    if (len(bs) >= 3 && bs[1] as int == 58) {
+        let c2 = bs[2] as int
+        if (c2 == 47 || c2 == 92) {
+            return true
+        }
+    }
+    false
+}
+
+/// The stable cache spelling of a dependency path.
+///
+/// The loader preserves the caller's spelling (`./main.pkl`, `..\src\x.pkl`)
+/// because that is what it used to open the file. The cache needs one spelling
+/// per file, and `validDepPath` must not have to accept traversal segments, so
+/// this resolves the path against the current directory and collapses `.` and
+/// `..` without touching the filesystem. A path that cannot be made absolute is
+/// returned lexically normalized; the reader treats a surviving traversal
+/// segment as a poisoned record.
+fn canonDepPath(p: string) -> string {
+    var full = p
+    if (!absDepPath(p)) {
+        if (let some(cwd) = currentDir()) {
+            full = cwd + "/" + p
+        }
+    }
+    let bs = bytes(full)
+    var drive = ""
+    var root = false
+    var unc = false
+    var start = 0
+    if (len(bs) >= 2 && bs[1] as int == 58) {
+        let c0 = bs[0] as int
+        if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+            drive = subStr(full, 0, 2)
+            start = 2
+            if (start < len(bs) && (bs[start] as int == 47 || bs[start] as int == 92)) {
+                root = true
+                start = start + 1
+            }
+        }
+    }
+    if (drive == "" && len(bs) > 0 && (bs[0] as int == 47 || bs[0] as int == 92)) {
+        root = true
+        start = 1
+        if (len(bs) >= 2 && (bs[1] as int == 47 || bs[1] as int == 92)) {
+            unc = true
+            start = 2
+        }
+    }
+    var parts = List<string>()
+    var seg = ""
+    var i = start
+    while (i <= len(bs)) {
+        if (i == len(bs) || bs[i] as int == 47 || bs[i] as int == 92) {
+            if (seg == "..") {
+                if (len(parts) > 0 && parts[len(parts) - 1] != "..") {
+                    parts.pop()
+                } else if (!root && drive == "") {
+                    parts.push("..")
+                }
+            } else if (seg != "" && seg != ".") {
+                parts.push(seg)
+            }
+            seg = ""
+        } else {
+            seg += "{bs[i] as char}"
+        }
+        i = i + 1
+    }
+    var out = drive
+    if (unc) {
+        out += "//"
+    } else if (root) {
+        out += "/"
+    }
+    var j = 0
+    while (j < len(parts)) {
+        if (j > 0) {
+            out += "/"
+        }
+        out += parts[j]
+        j = j + 1
+    }
+    if (out == "") {
+        out = "."
+    }
+    out
+}
+
 /// A recorded dependency is a plain file path: no NUL, no CR, no `.` or `..`
-/// segment, and a sane length. The loader never records those shapes, so
-/// rejecting them cannot lose a legitimate hit. It does keep a poisoned
-/// `.deps` record from steering the next run at an unrelated file.
+/// segment, and a sane length. `canonDepPath` resolves the loader's spellings
+/// before a record is written or read, so a traversal segment here means the
+/// record was not produced by this cache. Rejecting it keeps a poisoned `.deps`
+/// record from steering the next run at an unrelated file.
 fn validDepPath(p: string) -> bool {
     let bs = bytes(p)
     if (len(bs) == 0 || len(bs) > 32768) {
@@ -189,10 +291,11 @@ fn recordedDeps(dir: string, entry: string) -> List<string>? {
         var out = List<string>()
         for (line in splitLines(text)) {
             if (line != "") {
-                if (!validDepPath(line)) {
+                let canon = canonDepPath(line)
+                if (!validDepPath(canon)) {
                     return none
                 }
-                out.push(line)
+                out.push(canon)
             }
         }
         if (len(out) == 0 || len(out) > 65536) {
@@ -289,7 +392,7 @@ fn store(dir: string, kind: string, entry: string, deps: List<string>, payload: 
         if (write_file(dir + "/" + hashOf(want) + ".txt", body)) {
             var list = ""
             for (d in deps) {
-                list += d + "\n"
+                list += canonDepPath(d) + "\n"
             }
             write_file(dir + "/" + hashOf(entry) + ".deps", list)
         }
