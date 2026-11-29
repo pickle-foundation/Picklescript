@@ -1,0 +1,730 @@
+module runtime.abi_net
+
+/// POSIX body of `runtime.abi_net`: raw Linux sockets, no libc.
+///
+/// The Windows body is `abi_net.pkl` (Winsock). Both keep the same contract:
+/// a socket is an `int` handle, failures are negative error codes, and
+/// `netErrorKind` maps a code to the portable `KIND_*` numbers `std.net`
+/// reports. Here the codes are Linux `errno` values, returned directly by the
+/// syscall, so no thread-local error slot is needed.
+///
+/// Deliberate limits of this body:
+///   - `netResolve` answers `localhost` and numeric literals only. A real
+///     resolver needs `/etc/resolv.conf`, `/etc/hosts`, UDP queries and name
+///     decompression, which is a separate piece of work.
+///   - `netReverse` reports not-found for the same reason.
+///   - TLS remains the Windows body; `std.tls` does not build for Linux yet.
+
+import { worldAcquire, worldRelease } from runtime.abi_world
+import { cryptoRandom } from runtime.abi_crypto
+import { sysnoClose, sysnoSocket, sysnoConnect, sysnoAccept, sysnoSendto, sysnoRecvfrom, sysnoShutdown, sysnoBind, sysnoListen, sysnoGetsockname, sysnoGetpeername, sysnoSetsockopt, sysnoGetsockopt, sysnoIoctl, sysnoPoll, sysnoFcntl } from runtime.abi_sysno
+
+const AF_INET: int = 2
+const AF_INET6: int = 10
+const SOCK_STREAM: int = 1
+const SOCK_DGRAM: int = 2
+const IPPROTO_TCP: int = 6
+const IPPROTO_UDP: int = 17
+const IPPROTO_IPV6: int = 41
+const SOL_SOCKET: int = 1
+const SO_REUSEADDR: int = 2
+const SO_ERROR: int = 4
+const SO_BROADCAST: int = 6
+const SO_SNDBUF: int = 7
+const SO_RCVBUF: int = 8
+const SO_KEEPALIVE: int = 9
+const SO_RCVTIMEO: int = 20
+const SO_SNDTIMEO: int = 21
+const TCP_NODELAY: int = 1
+const IPV6_V6ONLY: int = 26
+const SOMAXCONN: int = 128
+
+const F_GETFL: int = 3
+const F_SETFL: int = 4
+const O_NONBLOCK: int = 2048
+const FIONREAD: int = 21531
+
+/// Suppresses `SIGPIPE` for this send. Without it, writing to a stream whose
+/// peer closed its receive side kills the process before the `EPIPE` can be
+/// returned to the caller.
+const MSG_NOSIGNAL: int = 16384
+
+const POLLIN: int = 1
+const POLLOUT: int = 4
+const POLLERR: int = 8
+const POLLHUP: int = 16
+const POLLNVAL: int = 32
+
+const ENOENT: int = 2
+const EINTR: int = 4
+const EBADF: int = 9
+const EAGAIN: int = 11
+const EFAULT: int = 14
+const EINVAL: int = 22
+const EPIPE: int = 32
+const ENOTSOCK: int = 88
+const EMSGSIZE: int = 90
+const EAFNOSUPPORT: int = 97
+const EADDRINUSE: int = 98
+const EADDRNOTAVAIL: int = 99
+const ENETUNREACH: int = 101
+const ECONNABORTED: int = 103
+const ECONNRESET: int = 104
+const ENOTCONN: int = 107
+const ETIMEDOUT: int = 110
+const ECONNREFUSED: int = 111
+const EHOSTDOWN: int = 112
+const EHOSTUNREACH: int = 113
+const EINPROGRESS: int = 115
+
+/// Resolver failures reuse the portable Windows resolver numbers so
+/// `netErrorKind` has one vocabulary on both platforms.
+const RESOLVE_NOT_FOUND: int = 11001
+const RESOLVE_TRY_AGAIN: int = 11002
+const RESOLVE_NO_DATA: int = 11004
+
+/// Portable error kinds. Keep in step with `std.net` (`ERR_*`).
+const KIND_OTHER: int = 1
+const KIND_TIMEOUT: int = 2
+const KIND_REFUSED: int = 3
+const KIND_RESET: int = 4
+const KIND_ABORTED: int = 5
+const KIND_NOT_CONNECTED: int = 6
+const KIND_ADDR_IN_USE: int = 7
+const KIND_ADDR_NOT_AVAILABLE: int = 8
+const KIND_UNREACHABLE: int = 9
+const KIND_INTERRUPTED: int = 10
+const KIND_WOULD_BLOCK: int = 11
+const KIND_INVALID_INPUT: int = 12
+const KIND_NOT_FOUND: int = 13
+const KIND_MESSAGE_SIZE: int = 18
+
+fn rawByteAtBuf(p: *int, i: int) -> int {
+    unsafe {
+        return (p[i >> 3] >> ((i & 7) * 8)) & 255
+    }
+}
+
+fn zeroBuf(buf: *int, words: int) {
+    unsafe {
+        var i = 0
+        while (i < words) {
+            buf[i] = 0
+            i = i + 1
+        }
+    }
+}
+
+/// Byte-swapped 16-bit port as it sits in a little-endian u16 load.
+fn portBE(port: int) -> int {
+    return ((port & 255) << 8) | ((port >> 8) & 255)
+}
+
+/// Build a sockaddr for (fam, w0, w1, port) in `sa` (>= 4 words). Returns its
+/// byte length, or -1 for an unknown family.
+///
+/// The Linux `sockaddr_in` and `sockaddr_in6` layouts match the packed words
+/// the Windows body already uses, so the wire form is shared.
+fn fillSockaddr(sa: *int, fam: int, w0: int, w1: int, port: int) -> int {
+    unsafe {
+        zeroBuf(sa, 4)
+        if (fam == 4) {
+            sa[0] = AF_INET | (portBE(port) << 16) | ((w0 & 4294967295) << 32)
+            return 16
+        }
+        if (fam == 6) {
+            sa[0] = AF_INET6 | (portBE(port) << 16)
+            sa[1] = w0
+            sa[2] = w1
+            sa[3] = 0
+            return 28
+        }
+        return -1
+    }
+}
+
+/// Decode a sockaddr into meta[0..3] = family(4|6), w0, w1, port.
+fn readSockaddr(sa: *int, meta: *int) -> int {
+    unsafe {
+        let fam = sa[0] & 65535
+        let pbe = (sa[0] >> 16) & 65535
+        let port = ((pbe & 255) << 8) | ((pbe >> 8) & 255)
+        if (fam == AF_INET) {
+            meta[0] = 4
+            meta[1] = (sa[0] >> 32) & 4294967295
+            meta[2] = 0
+            meta[3] = port
+            return 0
+        }
+        if (fam == AF_INET6) {
+            meta[0] = 6
+            meta[1] = sa[1]
+            meta[2] = sa[2]
+            meta[3] = port
+            return 0
+        }
+        return -1
+    }
+}
+
+fn netSocket(fam: int, kind: int) -> int {
+    var af = AF_INET
+    if (fam == 6) {
+        af = AF_INET6
+    } else if (fam != 4) {
+        return 0 - EAFNOSUPPORT
+    }
+    if (kind == 1) {
+        return sysnoSocket(af, SOCK_STREAM, IPPROTO_TCP)
+    }
+    return sysnoSocket(af, SOCK_DGRAM, IPPROTO_UDP)
+}
+
+fn netClose(s: int) -> int {
+    if (s < 0) {
+        return 0
+    }
+    return sysnoClose(s)
+}
+
+fn netShutdown(s: int, how: int) -> int {
+    return sysnoShutdown(s, how)
+}
+
+fn netBind(s: int, fam: int, w0: int, w1: int, port: int) -> int {
+    unsafe {
+        let sa = alloc(int, 4)
+        let n = fillSockaddr(sa, fam, w0, w1, port)
+        var rc = 0 - EAFNOSUPPORT
+        if (n > 0) {
+            rc = sysnoBind(s, sa as int, n)
+        }
+        free(sa)
+        return rc
+    }
+}
+
+fn netListen(s: int, backlog: int) -> int {
+    var b = backlog
+    if (b <= 0) {
+        b = SOMAXCONN
+    }
+    return sysnoListen(s, b)
+}
+
+fn netSetNonBlocking(s: int, on: int) -> int {
+    let fl = sysnoFcntl(s, F_GETFL, 0)
+    if (fl < 0) {
+        return fl
+    }
+    var nf = fl | O_NONBLOCK
+    if (on == 0) {
+        nf = fl & (0 - 1 - O_NONBLOCK)
+    }
+    return sysnoFcntl(s, F_SETFL, nf)
+}
+
+/// Wait until `s` is readable (events & 1) and/or writable (events & 2).
+/// Returns a readiness mask (1 readable, 2 writable, 4 error/hangup), 0 on
+/// timeout, or -code. `ms < 0` waits forever.
+fn netPoll(s: int, events: int, ms: int) -> int {
+    unsafe {
+        let pfd = alloc(int, 1)
+        var ev = 0
+        if ((events & 1) != 0) {
+            ev = ev | POLLIN
+        }
+        if ((events & 2) != 0) {
+            ev = ev | POLLOUT
+        }
+        pfd[0] = (s & 4294967295) | (ev << 32)
+        var t = ms
+        if (t < 0) {
+            t = -1
+        }
+        // A poll is a blocking wait: leave the native section so a peer thread
+        // can run and make the socket ready.
+        worldRelease()
+        let rc = sysnoPoll(pfd as int, 1, t)
+        worldAcquire()
+        var out = 0
+        if (rc < 0) {
+            out = rc
+        } else if (rc > 0) {
+            let rev = (pfd[0] >> 48) & 65535
+            if ((rev & POLLIN) != 0) {
+                out = out | 1
+            }
+            if ((rev & POLLOUT) != 0) {
+                out = out | 2
+            }
+            if ((rev & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                out = out | 4
+            }
+        }
+        free(pfd)
+        return out
+    }
+}
+
+/// The pending `SO_ERROR` as a positive errno, or 0.
+fn netSockError(s: int) -> int {
+    unsafe {
+        let v = alloc(int, 1)
+        v[0] = 0
+        let lp = alloc(int, 1)
+        lp[0] = 4
+        let rc = sysnoGetsockopt(s, SOL_SOCKET, SO_ERROR, v as int, lp as int)
+        var e = v[0] & 4294967295
+        if (rc < 0) {
+            e = 0 - rc
+        }
+        free(lp)
+        free(v)
+        return e
+    }
+}
+
+/// Connect, optionally bounded by `timeoutMs` (> 0). Returns 0 or -code.
+fn netConnect(s: int, fam: int, w0: int, w1: int, port: int, timeoutMs: int) -> int {
+    unsafe {
+        let sa = alloc(int, 4)
+        let n = fillSockaddr(sa, fam, w0, w1, port)
+        if (n < 0) {
+            free(sa)
+            return 0 - EAFNOSUPPORT
+        }
+        if (timeoutMs <= 0) {
+            worldRelease()
+            let rc0 = sysnoConnect(s, sa as int, n)
+            worldAcquire()
+            free(sa)
+            return rc0
+        }
+        let fl = sysnoFcntl(s, F_GETFL, 0)
+        if (fl < 0) {
+            free(sa)
+            return fl
+        }
+        let sf = sysnoFcntl(s, F_SETFL, fl | O_NONBLOCK)
+        if (sf < 0) {
+            free(sa)
+            return sf
+        }
+        worldRelease()
+        let cr = sysnoConnect(s, sa as int, n)
+        worldAcquire()
+        var rc = 0
+        if (cr < 0) {
+            if (cr == 0 - EINPROGRESS || cr == 0 - EAGAIN) {
+                let pr = netPoll(s, 2, timeoutMs)
+                if (pr < 0) {
+                    rc = pr
+                } else if (pr == 0) {
+                    rc = 0 - ETIMEDOUT
+                } else {
+                    let se = netSockError(s)
+                    if (se != 0) {
+                        rc = 0 - se
+                    }
+                }
+            } else {
+                rc = cr
+            }
+        }
+        let _r = sysnoFcntl(s, F_SETFL, fl)
+        free(sa)
+        return rc
+    }
+}
+
+/// Accept one connection; writes the peer address to meta[0..3].
+fn netAccept(s: int, meta: int) -> int {
+    unsafe {
+        let sa = alloc(int, 16)
+        zeroBuf(sa, 16)
+        let lp = alloc(int, 1)
+        lp[0] = 128
+        worldRelease()
+        let c = sysnoAccept(s, sa as int, lp as int)
+        worldAcquire()
+        var out = c
+        if (c >= 0) {
+            let _m = readSockaddr(sa, meta as *int)
+        }
+        free(lp)
+        free(sa)
+        return out
+    }
+}
+
+fn netSend(s: int, buf: int, n: int) -> int {
+    worldRelease()
+    let rc = sysnoSendto(s, buf, n, MSG_NOSIGNAL, 0, 0)
+    worldAcquire()
+    if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_SNDTIMEO)) {
+        return 0 - ETIMEDOUT
+    }
+    return rc
+}
+
+/// Receive up to n bytes. 0 = orderly shutdown by the peer.
+fn netRecv(s: int, buf: int, n: int) -> int {
+    worldRelease()
+    let rc = sysnoRecvfrom(s, buf, n, 0, 0, 0)
+    worldAcquire()
+    if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_RCVTIMEO)) {
+        return 0 - ETIMEDOUT
+    }
+    return rc
+}
+
+fn netSendTo(s: int, buf: int, n: int, fam: int, w0: int, w1: int, port: int) -> int {
+    unsafe {
+        let sa = alloc(int, 4)
+        let sl = fillSockaddr(sa, fam, w0, w1, port)
+        var rc = 0 - EAFNOSUPPORT
+        if (sl > 0) {
+            worldRelease()
+            rc = sysnoSendto(s, buf, n, 0, sa as int, sl)
+            worldAcquire()
+            if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_SNDTIMEO)) {
+                rc = 0 - ETIMEDOUT
+            }
+        }
+        free(sa)
+        return rc
+    }
+}
+
+fn netRecvFrom(s: int, buf: int, n: int, meta: int) -> int {
+    unsafe {
+        let sa = alloc(int, 16)
+        zeroBuf(sa, 16)
+        let lp = alloc(int, 1)
+        lp[0] = 128
+        worldRelease()
+        var rc = sysnoRecvfrom(s, buf, n, 0, sa as int, lp as int)
+        worldAcquire()
+        if (rc == 0 - EAGAIN && !sockNonBlocking(s) && optTimevalSet(s, SO_RCVTIMEO)) {
+            rc = 0 - ETIMEDOUT
+        }
+        if (rc >= 0) {
+            let _m = readSockaddr(sa, meta as *int)
+        }
+        free(lp)
+        free(sa)
+        return rc
+    }
+}
+
+fn netEndpoint(s: int, meta: int, peer: bool) -> int {
+    unsafe {
+        let sa = alloc(int, 16)
+        zeroBuf(sa, 16)
+        let lp = alloc(int, 1)
+        lp[0] = 128
+        var rc = 0
+        if (peer) {
+            rc = sysnoGetpeername(s, sa as int, lp as int)
+        } else {
+            rc = sysnoGetsockname(s, sa as int, lp as int)
+        }
+        var out = rc
+        if (rc == 0) {
+            if (readSockaddr(sa, meta as *int) != 0) {
+                out = 0 - EAFNOSUPPORT
+            }
+        }
+        free(lp)
+        free(sa)
+        return out
+    }
+}
+
+fn netSockName(s: int, meta: int) -> int {
+    return netEndpoint(s, meta, false)
+}
+
+fn netPeerName(s: int, meta: int) -> int {
+    return netEndpoint(s, meta, true)
+}
+
+/// Bytes readable without blocking, or -code.
+fn netAvailable(s: int) -> int {
+    unsafe {
+        let p = alloc(int, 1)
+        p[0] = 0
+        let rc = sysnoIoctl(s, FIONREAD, p as int)
+        let v = p[0] & 4294967295
+        free(p)
+        if (rc < 0) {
+            return rc
+        }
+        return v
+    }
+}
+
+fn setOptInt(s: int, level: int, opt: int, val: int) -> int {
+    unsafe {
+        let p = alloc(int, 1)
+        p[0] = val
+        let rc = sysnoSetsockopt(s, level, opt, p as int, 4)
+        free(p)
+        return rc
+    }
+}
+
+fn setOptTimeval(s: int, opt: int, ms: int) -> int {
+    unsafe {
+        let tv = alloc(int, 2)
+        tv[0] = ms / 1000
+        tv[1] = (ms % 1000) * 1000
+        let rc = sysnoSetsockopt(s, SOL_SOCKET, opt, tv as int, 16)
+        free(tv)
+        return rc
+    }
+}
+
+/// True when `s` is in non-blocking mode. Linux returns `EAGAIN` immediately
+/// for such a socket and never waits for a configured timeout, so a timeout
+/// value alone must not reclassify the miss as a timeout.
+fn sockNonBlocking(s: int) -> bool {
+    let fl = sysnoFcntl(s, F_GETFL, 0)
+    if (fl < 0) {
+        return false
+    }
+    return (fl & O_NONBLOCK) != 0
+}
+
+/// True when `opt` (a `SO_*TIMEO`) holds a nonzero timeout. Linux reports a
+/// timed-out blocking call as `EAGAIN`, the same code as a non-blocking miss;
+/// the timeout value and the file status flags together tell the two apart.
+fn optTimevalSet(s: int, opt: int) -> bool {
+    unsafe {
+        let tv = alloc(int, 2)
+        tv[0] = 0
+        tv[1] = 0
+        let lp = alloc(int, 1)
+        lp[0] = 16
+        let rc = sysnoGetsockopt(s, SOL_SOCKET, opt, tv as int, lp as int)
+        var on = false
+        if (rc == 0) {
+            if (tv[0] != 0 || tv[1] != 0) {
+                on = true
+            }
+        }
+        free(lp)
+        free(tv)
+        return on
+    }
+}
+
+/// Portable socket options: 1 reuseaddr, 2 nodelay, 3 keepalive, 4 broadcast,
+/// 5 recv timeout ms, 6 send timeout ms, 7 IPv6-only, 8 recv buffer, 9 send
+/// buffer. Returns 0 or -code.
+fn netSetOpt(s: int, which: int, val: int) -> int {
+    var v = val
+    if (which == 5) {
+        if (v < 0) {
+            v = 0
+        }
+        return setOptTimeval(s, SO_RCVTIMEO, v)
+    }
+    if (which == 6) {
+        if (v < 0) {
+            v = 0
+        }
+        return setOptTimeval(s, SO_SNDTIMEO, v)
+    }
+    if (which == 1) {
+        return setOptInt(s, SOL_SOCKET, SO_REUSEADDR, v)
+    }
+    if (which == 2) {
+        return setOptInt(s, IPPROTO_TCP, TCP_NODELAY, v)
+    }
+    if (which == 3) {
+        return setOptInt(s, SOL_SOCKET, SO_KEEPALIVE, v)
+    }
+    if (which == 4) {
+        return setOptInt(s, SOL_SOCKET, SO_BROADCAST, v)
+    }
+    if (which == 7) {
+        return setOptInt(s, IPPROTO_IPV6, IPV6_V6ONLY, v)
+    }
+    if (which == 8) {
+        return setOptInt(s, SOL_SOCKET, SO_RCVBUF, v)
+    }
+    if (which == 9) {
+        return setOptInt(s, SOL_SOCKET, SO_SNDBUF, v)
+    }
+    return 0 - EINVAL
+}
+
+/// True when the host is exactly `localhost`.
+fn isLocalhost(host: *int, hostLen: int) -> bool {
+    if (hostLen != 9) {
+        return false
+    }
+    return rawByteAtBuf(host, 0) == 108 && rawByteAtBuf(host, 1) == 111 && rawByteAtBuf(host, 2) == 99 && rawByteAtBuf(host, 3) == 97 && rawByteAtBuf(host, 4) == 108 && rawByteAtBuf(host, 5) == 104 && rawByteAtBuf(host, 6) == 111 && rawByteAtBuf(host, 7) == 115 && rawByteAtBuf(host, 8) == 116
+}
+
+/// Parse "localhost" or a dotted quad into meta[0..3] = a, b, c, d.
+/// Returns 0 or -1.
+fn parseLocal4(meta: *int, host: *int, hostLen: int) -> int {
+    unsafe {
+        if (isLocalhost(host, hostLen)) {
+            meta[0] = 127
+            meta[1] = 0
+            meta[2] = 0
+            meta[3] = 1
+            return 0
+        }
+        var oct = 0
+        var digits = 0
+        var val = 0
+        var a = -1
+        var b = -1
+        var c = -1
+        var d = -1
+        var i = 0
+        while (i < hostLen) {
+            let ch = rawByteAtBuf(host, i)
+            if (ch == 46) {
+                if (digits == 0 || oct >= 3) { return -1 }
+                if (oct == 0) { a = val }
+                if (oct == 1) { b = val }
+                if (oct == 2) { c = val }
+                oct = oct + 1
+                digits = 0
+                val = 0
+            } else {
+                if (ch < 48 || ch > 57) { return -1 }
+                if (digits >= 3) { return -1 }
+                val = val * 10 + (ch - 48)
+                if (val > 255) { return -1 }
+                digits = digits + 1
+            }
+            i = i + 1
+        }
+        if (oct != 3 || digits == 0) { return -1 }
+        d = val
+        if (a < 0 || b < 0 || c < 0) { return -1 }
+        meta[0] = a
+        meta[1] = b
+        meta[2] = c
+        meta[3] = d
+        return 0
+    }
+}
+
+/// Deterministic local forms only: `localhost` and a dotted quad. Returns 0
+/// and meta[0..3] = a, b, c, d, or -1.
+fn net_resolve_local4(hostBuf: int, hostLen: int, meta: int) -> int {
+    return parseLocal4(meta as *int, hostBuf as *int, hostLen)
+}
+
+/// Resolve `hostBuf` to at most `max` entries of 3 words (family, w0, w1).
+///
+/// There is no resolver library in this image, so only deterministic local
+/// forms are answered: a dotted quad, or `localhost` (which also has an IPv6
+/// form). Numeric IPv6 never reaches here because `std.net` parses it first.
+fn netResolve(hostBuf: int, fam: int, out: int, max: int) -> int {
+    if (max <= 0) {
+        return 0
+    }
+    unsafe {
+        let hp = hostBuf as *int
+        var hl = 0
+        while (hl < 254 && rawByteAtBuf(hp, hl) != 0) {
+            hl = hl + 1
+        }
+        let meta = alloc(int, 4)
+        let local = isLocalhost(hp, hl)
+        let rc = parseLocal4(meta, hp, hl)
+        var count = 0
+        if (rc == 0) {
+            let o = out as *int
+            if (fam == 0 || fam == 4) {
+                o[0] = 4
+                o[1] = (meta[0] & 255) | ((meta[1] & 255) << 8) | ((meta[2] & 255) << 16) | ((meta[3] & 255) << 24)
+                o[2] = 0
+                count = 1
+            }
+            // `localhost` has both forms. An any-family lookup returns both,
+            // matching the Windows resolver, so a service listening only on
+            // `::1` is still reachable through the default family.
+            if (local && (fam == 0 || fam == 6) && count < max) {
+                o[count * 3] = 6
+                o[count * 3 + 1] = 0
+                o[count * 3 + 2] = 1 << 56
+                count = count + 1
+            }
+        }
+        free(meta)
+        if (count == 0) {
+            return 0 - RESOLVE_NOT_FOUND
+        }
+        return count
+    }
+}
+
+/// Reverse lookup needs the same missing resolver, so report not-found.
+fn netReverse(fam: int, w0: int, w1: int, out: int, cap: int) -> int {
+    return 0 - RESOLVE_NOT_FOUND
+}
+
+/// Fill `n` bytes at `buf` from the OS CSPRNG. Returns 0 or -status.
+fn netRandom(buf: int, n: int) -> int {
+    return cryptoRandom(buf, n)
+}
+
+/// Classify a POSIX errno (or a resolver pseudo-code) into a portable kind.
+fn netErrorKind(code: int) -> int {
+    if (code == ETIMEDOUT || code == RESOLVE_TRY_AGAIN) {
+        return KIND_TIMEOUT
+    }
+    if (code == ECONNREFUSED) {
+        return KIND_REFUSED
+    }
+    if (code == ECONNRESET) {
+        return KIND_RESET
+    }
+    if (code == ECONNABORTED || code == EPIPE) {
+        return KIND_ABORTED
+    }
+    if (code == ENOTCONN) {
+        return KIND_NOT_CONNECTED
+    }
+    if (code == EADDRINUSE) {
+        return KIND_ADDR_IN_USE
+    }
+    if (code == EADDRNOTAVAIL) {
+        return KIND_ADDR_NOT_AVAILABLE
+    }
+    if (code == ENETUNREACH || code == EHOSTDOWN || code == EHOSTUNREACH) {
+        return KIND_UNREACHABLE
+    }
+    if (code == EINTR) {
+        return KIND_INTERRUPTED
+    }
+    if (code == EAGAIN || code == EINPROGRESS) {
+        return KIND_WOULD_BLOCK
+    }
+    if (code == EINVAL || code == EFAULT || code == EBADF || code == ENOTSOCK || code == EAFNOSUPPORT) {
+        return KIND_INVALID_INPUT
+    }
+    if (code == ENOENT || code == RESOLVE_NOT_FOUND || code == RESOLVE_NO_DATA) {
+        return KIND_NOT_FOUND
+    }
+    if (code == EMSGSIZE) {
+        return KIND_MESSAGE_SIZE
+    }
+    return KIND_OTHER
+}
+
+/// POSIX calls report the error in their return value, so there is no
+/// thread-local slot to read. Kept for ABI parity with the Windows body.
+fn net_last_error() -> int {
+    return 0
+}
