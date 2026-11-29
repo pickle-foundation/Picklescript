@@ -85,8 +85,7 @@ module runtime.abi_exception
 import { byteAt } from runtime.abi_string
 import { writeStderr } from runtime.abi_stdio
 import { STR_BYTES_OFF } from runtime.layout
-import { rawLockAcquire, rawLockRelease } from runtime.abi_lock
-import { sysTlsAlloc, sysTlsGet, sysTlsSet } from runtime.abi_sys
+import { abiShadowSelf, abiShadowSelfIfRegistered, abiShadowSetExcPayload, abiShadowExcPayload, abiShadowSetExcPending, abiShadowExcPending } from runtime.abi_shadow
 
 /// Word holding a string object's byte length. The header is
 /// [class_id, size, len, bytes...], so the length sits at word 3 and the
@@ -149,34 +148,15 @@ fn writeErrObj(obj: *int) {
 /// PENDING`/`PAYLOAD`). They used to be process globals, which is only
 /// tolerable while the world lock serializes Pickle: a throw raised while a
 /// peer thread ran (inside a runtime helper that released the lock) could be
-/// clobbered before its own handler saw it. Two Win32 TLS slots carry the pair;
-/// no heap block and no collector interaction. `-1` is `TLS_OUT_OF_INDEXES`,
-/// the same unset sentinel `abi_shadow` uses.
+/// clobbered before its own handler saw it.
 ///
-/// The slots are allocated on first use. That first use is now a parallel
-/// window (two tasks can throw before either has initialized the pair), so a
-/// short lock makes the pair publish atomically. The fast path is still two
-/// word compares; only the very first throw on a process pays the lock.
-var excPendingSlot: int = -1
-var excPayloadSlot: int = -1
-var excSlotLock: int = 0
-
-fn excEnsureSlots() {
-    if (excPendingSlot != -1 && excPayloadSlot != -1) {
-        return
-    }
-    unsafe {
-        rawLockAcquire((&excSlotLock) as int)
-        if (excPendingSlot == -1) {
-            excPendingSlot = sysTlsAlloc()
-        }
-        if (excPayloadSlot == -1) {
-            excPayloadSlot = sysTlsAlloc()
-        }
-        rawLockRelease((&excSlotLock) as int)
-    }
-}
-
+/// The pair lives on the thread's shadow node. That is the only per-thread
+/// storage the collector already walks, so the payload is a real GC root: a
+/// throw that hands a large string to a handler cannot lose it to a collection
+/// between `pickle_exc_throw` and `pickle_exc_take`. A node is created on the
+/// first throw if the thread has not allocated yet; every thrown payload is a
+/// managed object, so in practice the node already exists.
+///
 /// ABI: publish `payload` and raise the pending flag.
 ///
 /// Returns normally rather than branching away: the emitter places this on a
@@ -187,22 +167,16 @@ fn excEnsureSlots() {
 /// native ABI - the newer exception is the one that reaches the handler.
 #[symbol("pickle_exc_throw")]
 fn abiExcThrow(payload: *int) {
-    excEnsureSlots()
-    unsafe {
-        let _ = sysTlsSet(excPayloadSlot, payload as int)
-        let _ = sysTlsSet(excPendingSlot, 1)
-    }
+    let node = abiShadowSelf()
+    abiShadowSetExcPayload(node, payload as int)
+    abiShadowSetExcPending(node, 1)
 }
 
 /// ABI: is a throw in flight on this thread?
 #[symbol("pickle_exc_pending")]
 fn abiExcPending() -> bool {
-    if (excPendingSlot == -1) {
-        return false
-    }
-    unsafe {
-        return sysTlsGet(excPendingSlot) == 1
-    }
+    let node = abiShadowSelfIfRegistered()
+    return abiShadowExcPending(node) == 1
 }
 
 /// ABI: consume this thread's in-flight throw, returning its payload and
@@ -217,17 +191,15 @@ fn abiExcPending() -> bool {
 /// `:12618`, with no null test on the result, so `pending` alone is the validity
 /// gate. The cost is that the last payload stays reachable from the channel
 /// instead of being unrooted, which over-retains one real GC object rather than
-/// leaking one.
+/// leaking one. Keeping it rooted until the next throw is also what makes the
+/// return value safe: the pointer is not yet in a handler slot when a
+/// collection triggered inside the call could otherwise reclaim it.
 #[symbol("pickle_exc_take")]
 fn abiExcTake() -> *int {
-    if (excPayloadSlot == -1) {
-        return 0 as *int
-    }
-    unsafe {
-        let payload = sysTlsGet(excPayloadSlot)
-        let _ = sysTlsSet(excPendingSlot, 0)
-        return payload as *int
-    }
+    let node = abiShadowSelfIfRegistered()
+    let payload = abiShadowExcPayload(node)
+    abiShadowSetExcPending(node, 0)
+    return payload as *int
 }
 
 /// ABI: report a throw that escaped the program and exit 1, or return normally
@@ -236,7 +208,7 @@ fn abiExcTake() -> *int {
 /// The backend emits `call pickle_exc_uncaught` on every return out of the
 /// linked entry point (`x64.pkl:852-860`), placed before the frame teardown and
 /// before the return value is loaded, so this runs on the way out of every
-/// ported program. A program that threw nothing pays one TLS lookup.
+/// ported program. A program that threw nothing pays one node lookup.
 ///
 /// The three writes mirror `exception.rs::report_escaped` exactly, and they must:
 /// `tools/uncaught_parity.ps1:215` compares stderr BYTE-FOR-BYTE against the

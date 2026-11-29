@@ -109,7 +109,7 @@ module runtime.abi_shadow
 // platform backend. The collector imports this layer directly because the
 // GC-aware `abi_world` depends on the collector.
 import { rawLockAcquire, rawLockRelease } from runtime.abi_lock
-import { sysTlsAlloc, sysTlsGet, sysTlsSet, sysHeapAlloc, sysExit } from runtime.abi_sys
+import { sysTlsAlloc, sysTlsGet, sysTlsSet, sysTlsThreadExit, sysHeapAlloc, sysExit } from runtime.abi_sys
 
 /// The Win32 TLS index holding this thread's `GcThread` node pointer, or
 /// `-1` (`TLS_OUT_OF_INDEXES`) before the first push/registration.
@@ -132,7 +132,7 @@ var shadowTlsSlot: int = -1
 ///  20 tempCap
 ///  21 allocCount  22 regBytes    23 linked       24 prev
 ///  25 boxTab      26 shortTab    27 shortCap     28 shortCount
-///  29 intTab
+///  29 intTab      30 excPayload  31 excPending
 ///
 /// `boxTab`/`shortTab`/`intTab` are this thread's private caches for the
 /// small-int box table, the short-string intern table and the small-`str(int)`
@@ -206,8 +206,14 @@ const SHADOW_W_SHORT_TAB: int = 26
 const SHADOW_W_SHORT_CAP: int = 27
 const SHADOW_W_SHORT_COUNT: int = 28
 const SHADOW_W_INT_TAB: int = 29
-const SHADOW_NODE_WORDS: int = 30
-const SHADOW_NODE_BYTES: int = 240
+/// The thread's pending exception channel. The payload is a managed object, so
+/// it must be reachable from the collector's root walk; keeping it in the node
+/// rather than a TLS slot is what makes that possible. `pending` is a plain
+/// flag and does not need a root.
+const SHADOW_W_EXC_PAYLOAD: int = 30
+const SHADOW_W_EXC_PENDING: int = 31
+const SHADOW_NODE_WORDS: int = 32
+const SHADOW_NODE_BYTES: int = 256
 
 /// Safepoint states.
 const SHADOW_STATE_RUNNING: int = 0
@@ -236,6 +242,74 @@ fn abiShadowSelfIfRegistered() -> int {
             return 0
         }
         return sysTlsGet(shadowTlsSlot)
+    }
+}
+
+/// Mark `node` as belonging to a thread that is leaving. The row cannot be
+/// retired here: the entry lambda's own epilogue still has to pop its shadow
+/// frame, and that pop reads the node through TLS. The final pop sees the
+/// empty frame list and this flag, then clears the row.
+fn abiShadowMarkExiting(node: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_FLAGS] = 1
+    }
+}
+
+/// Publish this thread's pending exception payload. The collector scans the
+/// node's payload word as a root, so the object survives until the next throw
+/// replaces it or the thread exits.
+fn abiShadowSetExcPayload(node: int, obj: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_EXC_PAYLOAD] = obj
+    }
+}
+
+/// This thread's pending exception payload, or 0.
+fn abiShadowExcPayload(node: int) -> int {
+    if (node == 0) {
+        return 0
+    }
+    unsafe {
+        return (node as *int)[SHADOW_W_EXC_PAYLOAD]
+    }
+}
+
+/// Set or clear this thread's pending flag.
+fn abiShadowSetExcPending(node: int, pending: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_EXC_PENDING] = pending
+    }
+}
+
+/// This thread's pending flag.
+fn abiShadowExcPending(node: int) -> int {
+    if (node == 0) {
+        return 0
+    }
+    unsafe {
+        return (node as *int)[SHADOW_W_EXC_PENDING]
+    }
+}
+
+/// Drop a departing thread's exception channel. The payload is no longer
+/// reachable by any handler, so keeping it rooted would retain it until the
+/// node is recycled.
+fn abiShadowClearExc(node: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_EXC_PAYLOAD] = 0
+        (node as *int)[SHADOW_W_EXC_PENDING] = 0
     }
 }
 
@@ -355,6 +429,8 @@ fn shadowInitNode(node: int) -> int {
         (node as *int)[SHADOW_W_SHORT_CAP] = 0
         (node as *int)[SHADOW_W_SHORT_COUNT] = 0
         (node as *int)[SHADOW_W_INT_TAB] = 0
+        (node as *int)[SHADOW_W_EXC_PAYLOAD] = 0
+        (node as *int)[SHADOW_W_EXC_PENDING] = 0
         (node as *int)[SHADOW_W_ID] = shadowNextId
         shadowNextId = shadowNextId + 1
         (node as *int)[SHADOW_W_NEXT] = shadowRegHead
@@ -483,6 +559,13 @@ fn abiShadowPop(frame: *int) {
                 }
                 (fast as *int)[0] = frame[0]
                 frame[0] = 0
+                // The thread is leaving and this was its last frame. Retire
+                // the TLS row only now: `abiThreadRun` returns before the
+                // entry lambda's epilogue, so clearing it there would make
+                // this pop see a fresh, empty node and exit 1.
+                if ((fast as *int)[0] == 0 && (fast as *int)[SHADOW_W_FLAGS] != 0) {
+                    sysTlsThreadExit()
+                }
                 return
             }
         }
@@ -504,7 +587,11 @@ fn abiShadowPop(frame: *int) {
             }
             (node as *int)[0] = frame[0]
             frame[0] = 0
+            let retire = ((node as *int)[0] == 0 && (node as *int)[SHADOW_W_FLAGS] != 0)
             rawLockRelease(lockAddr)
+            if (retire) {
+                sysTlsThreadExit()
+            }
         }
     }
 }

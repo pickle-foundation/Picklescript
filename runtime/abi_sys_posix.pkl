@@ -32,11 +32,12 @@ const SYS_ARCH: string = SYSNO_ARCH
 ///
 /// WHY TLS IS A TABLE AND NOT AN FS BASE. `sysTlsGet` runs on every managed
 /// call (the shadow stack head is a TLS word), so it must not take a lock or a
-/// syscall. The table is append-only: a thread writes its own tid and its own
-/// value words, and the count is published after them. A reader scans the live
-/// prefix - one comparison for the single-threaded compiler - and indexes a
-/// dense value block. No destructor runs on thread exit, which matches the
-/// contract (slots are process-lifetime ids, not OS keys).
+/// syscall. The table is a high-water prefix: a thread writes its own tid and
+/// its own value words, and the count is published after them. A reader scans
+/// the prefix - one comparison for the single-threaded compiler - and indexes
+/// a dense value block. Slots are process-lifetime ids, but a thread *row* is
+/// recycled by `sysTlsThreadExit` when the OS thread exits, so a long-lived
+/// process cannot exhaust the table by spawning tasks sequentially.
 ///
 /// WHY THE LOCK IS A FUTEX WORD. The portable lock cell is one zero-initialized
 /// machine word. The three-state futex mutex (0 free, 1 held, 2 held with
@@ -417,6 +418,41 @@ fn tlsInitLockAddr() -> int {
     a
 }
 
+/// Publish the table pointer with release semantics. `sys_cas` is the
+/// linker's acquire/release primitive: on AArch64 a successful compare is a
+/// `stlxr` (release), and on x86-64 `lock cmpxchg` is a full barrier. The
+/// compare is against zero, so only the first initializer can install a
+/// pointer; a loser frees its own tables instead of overwriting the winner.
+fn tlsTablePublish(v: int) -> int {
+    var a = 0
+    unsafe {
+        a = (&tlsValues) as int
+    }
+    return sys_cas(a, 0, v)
+}
+
+/// Read the table pointer with acquire semantics. The compare is against the
+/// value just loaded and writes that same value back, so it never changes the
+/// word; it only supplies the barrier a plain load lacks on AArch64. A zero
+/// answer means the publisher's store has not become visible yet, and the
+/// caller retries.
+fn tlsTableAcquire() -> int {
+    var a = 0
+    unsafe {
+        a = (&tlsValues) as int
+    }
+    while (true) {
+        let v = tlsValues
+        if (v == 0) {
+            return 0
+        }
+        let seen = sys_cas(a, v, v)
+        if (seen != 0) {
+            return seen
+        }
+    }
+}
+
 /// Install both tables. Called before `tlsLock` is taken, so a failed
 /// allocation leaves the module in the "no TLS" state rather than half-built.
 fn tlsInit() {
@@ -442,8 +478,21 @@ fn tlsInit() {
                 }
                 i = i + 1
             }
-            tlsTids = t
-            tlsValues = v
+            // Publish the values pointer first, then the tid table. A reader
+            // that sees a non-zero tid table has also acquired the pointer.
+            if (tlsTablePublish(v) == 0) {
+                tlsTids = t
+            } else {
+                sysHeapFree(t)
+                sysHeapFree(v)
+            }
+        } else {
+            if (t != 0) {
+                sysHeapFree(t)
+            }
+            if (v != 0) {
+                sysHeapFree(v)
+            }
         }
     }
     sysUnlockWord(tlsInitLockAddr())
@@ -488,12 +537,16 @@ fn sysTlsGet(slot: int) -> int {
     if (tlsTids == 0) {
         return 0
     }
+    let values = tlsTableAcquire()
+    if (values == 0) {
+        return 0
+    }
     let idx = tlsIndex(sysThreadId())
     if (idx < 0) {
         return 0
     }
     unsafe {
-        return (tlsValues as *int)[idx * TLS_SLOTS + slot]
+        return (values as *int)[idx * TLS_SLOTS + slot]
     }
 }
 
@@ -506,25 +559,89 @@ fn sysTlsSet(slot: int, v: int) -> int {
     if (tlsTids == 0) {
         return 0
     }
+    let values = tlsTableAcquire()
+    if (values == 0) {
+        return 0
+    }
     let tid = sysThreadId()
     sysLockWord(tlsLockAddr())
     var idx = tlsIndex(tid)
     if (idx < 0) {
-        idx = tlsCount
-        if (idx >= TLS_MAX_THREADS) {
-            sysUnlockWord(tlsLockAddr())
-            return 0
+        // Reuse a row whose thread has exited. `tlsCount` is a high-water
+        // mark, so a zero tid anywhere in the prefix is a free row; sequential
+        // tasks therefore keep the table at the maximum concurrent width.
+        var free = -1
+        var i = 0
+        while (i < tlsCount) {
+            unsafe {
+                if ((tlsTids as *int)[i] == 0) {
+                    free = i
+                    break
+                }
+            }
+            i = i + 1
+        }
+        if (free >= 0) {
+            idx = free
+        } else {
+            idx = tlsCount
+            if (idx >= TLS_MAX_THREADS) {
+                sysUnlockWord(tlsLockAddr())
+                // A thread that cannot publish its row cannot participate in
+                // the shadow stack or the exception channel. Silently
+                // returning 0 corrupts both, so exhaustion is fatal.
+                sysExit(1)
+                return 0
+            }
+            tlsCount = idx + 1
         }
         unsafe {
             (tlsTids as *int)[idx] = tid
         }
-        tlsCount = idx + 1
+        // A recycled row must never inherit the previous thread's values.
+        var s = 0
+        while (s < TLS_SLOTS) {
+            unsafe {
+                (values as *int)[idx * TLS_SLOTS + s] = 0
+            }
+            s = s + 1
+        }
     }
     unsafe {
-        (tlsValues as *int)[idx * TLS_SLOTS + slot] = v
+        (values as *int)[idx * TLS_SLOTS + slot] = v
     }
     sysUnlockWord(tlsLockAddr())
     return 1
+}
+
+/// Retire this thread's TLS row. Called by the task wrapper immediately before
+/// the OS thread exits, after the exit accounting that still reads the shadow
+/// head through TLS. Values are zeroed and the tid is cleared; `tlsCount` stays
+/// a high-water mark so the lock-free scan in `sysTlsGet` is unchanged.
+fn sysTlsThreadExit() {
+    if (tlsTids == 0) {
+        return
+    }
+    let values = tlsTableAcquire()
+    if (values == 0) {
+        return
+    }
+    let tid = sysThreadId()
+    sysLockWord(tlsLockAddr())
+    let idx = tlsIndex(tid)
+    if (idx >= 0) {
+        var s = 0
+        while (s < TLS_SLOTS) {
+            unsafe {
+                (values as *int)[idx * TLS_SLOTS + s] = 0
+            }
+            s = s + 1
+        }
+        unsafe {
+            (tlsTids as *int)[idx] = 0
+        }
+    }
+    sysUnlockWord(tlsLockAddr())
 }
 
 // ------------------------------------------------------------- process

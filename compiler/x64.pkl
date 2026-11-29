@@ -1373,6 +1373,56 @@ fn computeMayGC(m: IrModule) -> Map<string, bool> {
     mgc
 }
 
+/// Symbols of every function reachable from `pickle_gc_poll` by a direct call.
+/// The poll protocol runs inside them, so none of their loop headers may carry
+/// a safepoint: `abiGcPoll` parks through `rawParkOn`, which reacquires its
+/// lock through `sysLockWord`, and the TLS read that precedes the park walks
+/// the TLS table. A poll in any of those loops re-enters the poll while it is
+/// already parking, and the re-entry recurses through the same loops until the
+/// stack is exhausted. This is a forward closure: a callee is poll-free when a
+/// poll-free function calls it.
+fn computePollFree(m: IrModule) -> Map<string, bool> {
+    var pf: Map<string, bool> = {"": false}
+    pf.remove("")
+    var i = 0
+    while (i < len(m.funcs)) {
+        if (m.funcs[i].symbol == "pickle_gc_poll") {
+            pf[m.funcs[i].symbol] = true
+        }
+        i = i + 1
+    }
+    var changed = true
+    while (changed) {
+        changed = false
+        var a = 0
+        while (a < len(m.funcs)) {
+            let f = m.funcs[a]
+            if (pf.has(f.symbol)) {
+                for (b in f.blocks) {
+                    for (ins in b.instrs) {
+                        match (ins) {
+                            case IrInstr.Call(d, callee, args) -> {
+                                match (callee) {
+                                    case Callee.Func(id) -> {
+                                        if (!pf.has(m.funcs[id].symbol)) {
+                                            pf[m.funcs[id].symbol] = true
+                                            changed = true
+                                        }
+                                    }
+                                    case Callee.Extern(id) -> {}
+                                }
+                            }
+                            case _ -> {}
+                        }
+                    }
+                }
+            }
+            a = a + 1
+        }
+    }
+    pf
+}
+
 /// True when the callee is the global `pickle_str_concat` entry point. Runtime
 /// modules call `abiStrConcat` directly (`Callee.Func`), which is deliberately
 /// excluded: only the user-facing ABI call has the assignment shape.
@@ -2147,6 +2197,8 @@ class X64Emitter {
     var diags: DiagnosticSink
     var fun: IrFunc
     var mayGC: Map<string, bool>
+    /// Functions reachable from `pickle_gc_poll`; see `computePollFree`.
+    var pollFree: Map<string, bool>
     var plan: FnPlan
     var failed: bool
     var cb: CB
@@ -2226,13 +2278,14 @@ class X64Emitter {
     /// `pickle_str_append_two` call with both pieces.
     var appendFuse: Map<int, List<int>>
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, sysv: bool) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, sysv: bool) {
         this.m = m
         this.sysv = sysv
         this.fun = fun
         this.diags = diags
         this.failed = false
         this.mayGC = mayGC
+        this.pollFree = pollFree
         this.plan = analyze(m, fun, mayGC, sysv)
         let ap = analyzeAppendOwned(m, fun, this.plan.types, this.plan.tempUses)
         this.appendOwned = ap.owned
@@ -3133,12 +3186,13 @@ class X64Emitter {
         if (!this.moduleMaySpawn()) {
             return false
         }
-        // The safepoint function itself must never carry a poll. Its own wait
-        // loop is already inside the park protocol; a poll at that header would
-        // re-enter the protocol, decrement `gcRunningCount` a second time, and
-        // deadlock the collector. It is also the recursion edge that turned a
-        // dead-block back edge into an infinite `pickle_gc_poll -> poll` chain.
-        if (this.fun.symbol == "pickle_gc_poll") {
+        // The whole park protocol must never carry a poll: `abiGcPoll` parks
+        // through `rawParkOn`, which reacquires its lock through `sysLockWord`,
+        // and the TLS read it performs first walks the TLS table. A poll at
+        // any of those loop headers re-enters the protocol while it is already
+        // parking and recurses until the stack is gone. `computePollFree`
+        // closes the direct-call graph from `pickle_gc_poll` once per module.
+        if (this.pollFree.has(this.fun.symbol)) {
             return false
         }
         if (!this.loopHeadsComputed) {
@@ -6690,9 +6744,10 @@ fn x64LowerModule(m: IrModule, diags: DiagnosticSink, sysv: bool) -> X64Out? {
     let om = optimizeModule(m)
     var funcs = List<X64Func>()
     let mayGC = computeMayGC(om)
+    let pollFree = computePollFree(om)
     var i = 0
     while (i < len(om.funcs)) {
-        let e = X64Emitter(om, om.funcs[i], diags, mayGC, sysv)
+        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, sysv)
         let f = e.emitFunc()
         var failed = false
         match (f) {
