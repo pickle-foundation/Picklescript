@@ -368,8 +368,16 @@ fn secHdr(hd: List<int>, off: int, nm: string, virtSz: int, virtAddr: int, sizeR
 fn buildExe(ob: CoffObj, mainName: string, fb: FailBox) -> List<int>? {
     let imageBase = 0x140000000
     let textRva = 0x1000
+    if (!ob.valid) {
+        fb.text = "malformed COFF object"
+        return none
+    }
     if (len(ob.secs) < 1 || ob.secs[0].name != ".text") {
         fb.text = "merged sections missing .text first"
+        return none
+    }
+    if (ob.secs[0].isBss || len(ob.secs[0].raw) == 0) {
+        fb.text = "text section has no file bytes"
         return none
     }
     var pre = startupBytes()
@@ -412,6 +420,12 @@ fn buildExe(ob: CoffObj, mainName: string, fb: FailBox) -> List<int>? {
             sectionCount = sectionCount + 1
         }
         ri = ri + 1
+    }
+    // PE images are limited to 96 sections. Rejecting an oversized table here
+    // also keeps `sectionCount` inside the u16 header field.
+    if (sectionCount > 96) {
+        fb.text = "too many PE sections"
+        return none
     }
 
     var secRva = zerosInts(len(ob.secs))
@@ -647,6 +661,18 @@ fn buildExe(ob: CoffObj, mainName: string, fb: FailBox) -> List<int>? {
         fb.text = "missing startup symbol"
         return none
     }
+    // The startup stubs take an absolute address into `.text`; a symbol in
+    // another section, or one whose value runs past the section payload, would
+    // make `_start` jump into unrelated bytes.
+    if (ob.syms[initIdx].sec != 1 || ob.syms[mainIdx].sec != 1 || ob.syms[flushIdx].sec != 1) {
+        fb.text = "startup symbol is not in .text"
+        return none
+    }
+    let textLen = len(ob.secs[0].raw)
+    if (ob.syms[initIdx].value >= textLen || ob.syms[mainIdx].value >= textLen || ob.syms[flushIdx].value >= textLen) {
+        fb.text = "startup symbol value is outside .text"
+        return none
+    }
     let initVa = imageBase + secRva[0] + preText + ob.syms[initIdx].value
     let mainVa = imageBase + secRva[0] + preText + ob.syms[mainIdx].value
     let flushVa = imageBase + secRva[0] + preText + ob.syms[flushIdx].value
@@ -678,13 +704,40 @@ fn buildExe(ob: CoffObj, mainName: string, fb: FailBox) -> List<int>? {
                 if (ri == 0) {
                     textPad = preText
                 }
+                if (cs.isBss) {
+                    fb.text = "relocation in BSS section"
+                    return none
+                }
+                var width = 4
+                if (rl.type == 1) {
+                    width = 8
+                } else if (rl.type != 3 && rl.type != 4) {
+                    fb.text = "unsupported reloc type " + str(rl.type)
+                    return none
+                }
+                // The relocation names a field inside this section's file
+                // bytes. Without this check a malformed `va` moves the write
+                // into the headers or into an unrelated section.
+                if (rl.va > len(cs.raw) || width > (len(cs.raw) - rl.va)) {
+                    fb.text = "relocation site runs past its section"
+                    return none
+                }
                 let site = secOff[ri] + textPad + rl.va
+                if (site < 0 || site > len(body) || width > (len(body) - site)) {
+                    fb.text = "relocation site runs past the image"
+                    return none
+                }
                 let siteAbs = imageBase + secRva[ri] + textPad + rl.va
                 var tgt = 0
                 var ok = false
                 if (let some(sy) = symByIdx(ob, rl.symIdx)) {
                     if (sy.sec >= 1 && sy.sec <= len(ob.secs)) {
-                        if (secRva[sy.sec - 1] != 0) {
+                        let tsec = ob.secs[sy.sec - 1]
+                        var limit = len(tsec.raw)
+                        if (tsec.isBss) {
+                            limit = tsec.sizeVirt
+                        }
+                        if (sy.value <= limit && secRva[sy.sec - 1] != 0) {
                             var tw = sy.value
                             if (sy.sec - 1 == 0) {
                                 tw = tw + preText
@@ -698,8 +751,18 @@ fn buildExe(ob: CoffObj, mainName: string, fb: FailBox) -> List<int>? {
                             if (isCrtImp(imp)) {
                                 if (let some(to2) = thunkOff.get(sy.name)) {
                                     if (let some(sl) = iatSlot.get(imp)) {
+                                        let textLen2 = len(ob.secs[0].raw)
+                                        if (to2 > textLen2 || 6 > (textLen2 - to2)) {
+                                            fb.text = "import thunk runs past .text"
+                                            return none
+                                        }
+                                        let thunkSite = secOff[0] + preText + to2
+                                        if (thunkSite > len(body) || 6 > (len(body) - thunkSite)) {
+                                            fb.text = "import thunk runs past the image"
+                                            return none
+                                        }
                                         let ta = imageBase + secRva[0] + preText + to2
-                                        write32(body, secOff[0] + preText + to2 + 2, (imageBase + importsRva + sl) - (ta + 6))
+                                        write32(body, thunkSite + 2, (imageBase + importsRva + sl) - (ta + 6))
                                         tgt = ta
                                         ok = true
                                     }
@@ -726,13 +789,10 @@ fn buildExe(ob: CoffObj, mainName: string, fb: FailBox) -> List<int>? {
                 } else if (rl.type == 4) {
                     // IMAGE_REL_AMD64_REL32 is S + A - P; P is the field end.
                     write32(body, site, tgt + read32s(body, site) - (siteAbs + 4))
-                } else if (rl.type == 3) {
+                } else {
                     // IMAGE_REL_AMD64_ADDR32NB is S + A - ImageBase.
                     let addend = read32s(body, site)
                     u32wBlob(body, site, tgt - imageBase + addend)
-                } else {
-                    fb.text = "unsupported reloc type " + str(rl.type)
-                    return none
                 }
                 rr = rr + 1
             }
