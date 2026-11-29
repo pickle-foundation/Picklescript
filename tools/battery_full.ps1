@@ -184,7 +184,7 @@ Write-Output "GATE3 GEN2_DRIVER PARITY (2): ir=$g3ir irx=$g3irx"
 
 # ---- GATE 4: AOT driver runtime independence (Stage 4) ----
 # AOT-compile the ported battery driver to a native exe (no JIT run/irx-run),
-# feed it the whole battery via argv, and byte-verify its .lex/.parse/.resolve/.check
+# feed each battery target via argv, and byte-verify its .lex/.parse/.resolve/.check
 # against the Rust oracles. Rust becomes bootstrap-only here: the compiled driver
 # runs the full pipeline standalone and produces Rust-identical artifacts.
 $pklc = "tools\diff\port\pklc_main.exe"
@@ -198,8 +198,12 @@ if (-not (Invoke-BuildDriver "cli\main.pkl" $pklc)) {
     # The driver read_file()s each argv entry verbatim (it only falls back to
     # list_dir("tests/pickle") when argv is empty), so it needs real paths. Passing
     # basenames makes every target fail with "cannot read" and no .lex is produced.
-    $aotPaths = @($battery | ForEach-Object { "tests\pickle\$($_.Name)" })
-    & $pklc $aotPaths 2>&1 | Out-Null
+    # One target per process: a single driver process slows sharply after a few
+    # files (about one target every ten minutes by the sixth), while a fresh
+    # process handles one target in about five seconds. The lex check is unchanged.
+    foreach ($item in $battery) {
+        & $pklc "tests\pickle\$($item.Name)" 2>&1 | Out-Null
+    }
     foreach ($n in $aotNames) {
         $portLex = "tools\diff\port\$n.pkl.lex"
         $oracleLex = "tools\diff\oracle\$n.pkl.lex"
