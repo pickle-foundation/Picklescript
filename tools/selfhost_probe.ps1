@@ -9,10 +9,9 @@ oracle happens to exist at `target\debug\pickle-cli.exe` - byte-compares
 stdout, stderr, and exit code against `pickle-cli run $Target`.
 
 The build itself is Rust-free: it uses the ported `pklc_build` driver (or the
-committed seed) with the committed `tools\diff\rtlib.ar`. On a fresh checkout
-with no Rust toolchain the probe still builds and runs the target and reports
-PASS on a clean exit; pass `-RequireOracle` to demand a real parity comparison
-instead.
+committed seed). On a fresh checkout with no Rust toolchain the probe still
+builds and runs the target and reports PASS on a clean exit; pass
+`-RequireOracle` to demand a real parity comparison instead.
 
 .PARAMETER Target
 Program to build and run (repo-relative or absolute path).
@@ -34,18 +33,10 @@ $Stem  = [System.IO.Path]::GetFileNameWithoutExtension($Target)
 $Probe = Join-Path $env:TEMP "opencode\selfhostprobe\$Stem"
 New-Item -ItemType Directory -Force -Path $Probe | Out-Null
 
-# ---- runtime archive: committed rtlib.ar first, legacy combined.lib second ----
-$archive = $null
-if (Test-Path -LiteralPath "$Root\tools\diff\rtlib.ar") {
-    $archive = "$Root\tools\diff\rtlib.ar"
-} else {
-    $archive = @(
-        "$env:TEMP\opencode\x64real\rarc\combined.lib",
-        "$env:TEMP\opencode\rarc\combined.lib"
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-}
-if (-not $archive) {
-    Write-Output "NO RUNTIME ARCHIVE: expected $Root\tools\diff\rtlib.ar"
+# ---- build placeholder: the driver's ignored middle argument -------------------
+$placeholder = "$Root\picklescript.toml"
+if (-not (Test-Path -LiteralPath $placeholder)) {
+    Write-Output "NO BUILD PLACEHOLDER: expected $placeholder"
     exit 1
 }
 
@@ -59,7 +50,7 @@ if (-not (Test-Path -LiteralPath $builder)) {
 
 $exe = Join-Path $Probe "probe.exe"
 Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue
-$b = Invoke-RawCapture -Exe $builder -Arguments "`"$Target`" `"$archive`" `"$exe`"" -TimeoutMs 600000
+$b = Invoke-RawCapture -Exe $builder -Arguments "`"$Target`" `"$placeholder`" `"$exe`"" -TimeoutMs 600000
 if ($b.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
     Write-Output "BUILD FAIL exit=$($b.ExitCode)"
     Write-Output $b.StdErrText

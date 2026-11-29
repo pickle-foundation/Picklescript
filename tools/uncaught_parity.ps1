@@ -111,7 +111,7 @@ function Read-Bytes([string]$p) {
 $slDriver = $null; $rtdir = $null; $rtRlib = $null
 if ($SelfhostLink) {
     # Port selfhost linker: AOT-built by the pickle seed, links against the PICKLE
-    # runtime DIRECTORY. No Rust cli, no rtlib.ar, no cargo.
+    # runtime DIRECTORY. No Rust cli, no cargo.
     $slDriver = "tools\diff\port\pklc_selflink.exe"
     New-Item -ItemType Directory -Force -Path "tools\diff\port" | Out-Null
     if (-not (Invoke-BuildDriver "cli\selflink.pkl" $slDriver)) {

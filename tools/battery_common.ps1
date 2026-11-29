@@ -311,6 +311,6 @@ function Invoke-Artifact([string]$builder, [string]$source, [string]$lib, [strin
 # gate scripts, but it is never read. Returning an existing file keeps the
 # battery's `Abs` calls and artifact stamps working without inventing a
 # zero-byte artefact.
-function Get-RtlibArchive([string]$Platform = "win") {
+function Get-BuildPlaceholder([string]$Platform = "win") {
     "picklescript.toml"
 }

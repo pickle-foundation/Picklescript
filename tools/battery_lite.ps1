@@ -76,13 +76,13 @@ $failed = $false
 
 Write-Output "===== BATTERY LITE (behavior lane, workers=$script:LiteWorkers) ====="
 
-# PREP: runtime archive + ported test driver. A fresh checkout has no
+# PREP: build placeholder + ported test driver. A fresh checkout has no
 # tools\diff\port directory (git does not track empty dirs) - the seed's
 # linker needs it to exist before it can write a driver exe.
 New-Item -ItemType Directory -Force -Path "tools\diff\port" | Out-Null
-$rtlibCand = Get-RtlibArchive
-if (-not $rtlibCand) {
-    Write-Output "LITE PREP RUNTIME ARCHIVE: MISSING"
+$placeholder = Get-BuildPlaceholder
+if (-not $placeholder) {
+    Write-Output "LITE PREP BUILD PLACEHOLDER: MISSING"
     exit 1
 }
 $pklcTest = "tools\diff\port\pklc_test.exe"
@@ -94,7 +94,7 @@ if (-not (Invoke-BuildDriver "cli\test.pkl" $pklcTest)) {
     Write-Output "LITE PREP TEST DRIVER: BUILD FAILED"
     exit 1
 }
-$rtlibAbs = Abs $rtlibCand
+$placeholderAbs = Abs $placeholder
 $pklcTestAbs = Abs $pklcTest
 New-Item -ItemType Directory -Force -Path "tools\diff\ptest" | Out-Null
 $gdir = Abs "tools\diff\ptest"
@@ -105,7 +105,7 @@ foreach ($pt in @(Get-ChildItem "tests\compiler\*_test.pkl")) {
     $g7items += [pscustomobject]@{
         gate = "LITE-GATE7"; tag = $pt.BaseName
         kind = "result"; exitOnly = $true
-        exe = $pklcTestAbs; argv = @($pt.FullName, $rtlibAbs)
+        exe = $pklcTestAbs; argv = @($pt.FullName, $placeholderAbs)
         capture = (Join-Path $gdir ("lite_g7_" + $pt.BaseName + ".txt"))
         budget = 600
     }
@@ -126,7 +126,7 @@ if ($SkipRuntime) {
         $g10items += [pscustomobject]@{
             gate = "LITE-GATE10"; tag = $f.BaseName
             kind = "result"; exitOnly = $false
-            exe = $pklcTestAbs; argv = @($f.FullName, $rtlibAbs)
+            exe = $pklcTestAbs; argv = @($f.FullName, $placeholderAbs)
             capture = (Join-Path $gdir ("lite_g10_" + $f.BaseName + ".txt"))
             # Hang check, not a perf gate. The runtime corpus has grown past 700
             # tests and `abi_threads_test` already measures 127s under 8 workers;

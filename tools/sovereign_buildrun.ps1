@@ -1,8 +1,7 @@
 # SOVEREIGN BUILDRUN GATE — the product build path without Rust.
 #
-# GATE12/12b build + run every battery main against the PICKLE runtime archive
-# (tools\diff\rtlib.ar, built by cli/rtlib.pkl), so the battery needs no
-# cargo and no combined.lib. This gate goes still deeper: each main is lowered and
+# GATE12/12b build + run every battery main against the PICKLE runtime sources, so
+# the battery needs no cargo and no Rust runtime. This gate goes still deeper: each main is lowered and
 # linked by the pickle selfhost linker (cli/selflink.pkl) directly against
 # the PICKLE runtime DIRECTORY (runtime) — members are themselves pickle
 # `#[symbol]` bodies, and no archive step happens at all. The producted exe is then
