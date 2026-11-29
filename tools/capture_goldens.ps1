@@ -93,6 +93,10 @@ $testFiles = @(Get-ChildItem "tests\pickle\*_test.pkl")
 foreach ($f in $testFiles) {
     $target = "tests\pickle\$($f.Name)"
     $key = Get-GoldenKey $target
+    if ($portOnlyPickleKeys -contains $key) {
+        Write-Output "CAPTURE SKIP $($f.BaseName) (port-only; Rust oracle cannot compile it)"
+        continue
+    }
     Save-Exit "$goldenDir\test\$key" (Invoke-Cap "$goldenDir\test\$key.out" $cli @("test", $target))
 }
 $stdlibTests = @(Get-ChildItem "tests\stdlib" -Recurse -Filter *_test.pkl)

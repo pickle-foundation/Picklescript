@@ -305,7 +305,7 @@ Write-Output "GATE8 TESTRUNNER BYTE-PARITY (stdout byte-eq vs goldens, native): 
 # + ported std.test runner + describe/hook decoding — with no Rust in the loop. ----
 $g9tests = @(Get-ChildItem "tests\pickle\*_test.pkl")
 $g9dir = "tools\diff\g9"; New-Item -ItemType Directory -Path $g9dir -Force | Out-Null
-$g9ok = 0; $g9fail = 0; $g9skip = 0
+$g9ok = 0; $g9fail = 0; $g9skip = 0; $g9portOnly = 0
 if (-not (Test-Path -LiteralPath $pklcTest)) { Invoke-BuildDriver "cli\test.pkl" $pklcTest | Out-Null }
 if (-not $placeholder) {
     Write-Output "GATE9 TEST BYTE-PARITY: BUILD PLACEHOLDER MISSING"
@@ -319,6 +319,17 @@ if (-not $placeholder) {
         $target = "tests\pickle\$($m.Name)"
         $key = Get-GoldenKey $target
         if ($threadGoldenKeys -contains $key) { $g9skip++; Write-Output "GATE9 SKIP $($m.BaseName) (std-runtime-only OS-thread test; ported runtime is the nostd contract)"; continue }
+        if ($portOnlyPickleKeys -contains $key) {
+            $g9portOnly++
+            $g9items += [pscustomobject]@{
+                gate = "GATE9"; tag = $m.BaseName
+                kind = "result"; exitOnly = $false
+                exe = $pklcTestAbs; argv = @($target, $placeholderAbs)
+                capture = (Join-Path $g9dirAbs ("port_" + $m.BaseName + ".txt"))
+                budget = 180
+            }
+            continue
+        }
         $goldOut = "$goldenAbs\test\$key.out"
         $goldExit = "$goldenAbs\test\$key.exit"
         if (-not (Test-Path -LiteralPath $goldOut)) { $g9fail++; Write-Output "GATE9 $($m.BaseName): golden missing ($key)"; continue }
@@ -333,7 +344,7 @@ if (-not $placeholder) {
     }
     $g9r = Invoke-GateShards $g9items (Join-Path $g9dirAbs "g9.spec") (Join-Path $g9dirAbs "g9res")
     $g9ok = $g9r.ok; $g9fail += $g9r.fail
-    Write-Output "GATE9 TEST BYTE-PARITY (stdout+exit, $($g9tests.Count) files, native vs golden, skip=$g9skip): PASS=$g9ok FAIL=$g9fail"
+    Write-Output "GATE9 TEST BYTE-PARITY (stdout+exit, $($g9tests.Count) files, native vs golden, skip=$g9skip port-only=$g9portOnly): PASS=$g9ok FAIL=$g9fail"
 }
 
 # ---- GATE 10: runtime unit suite — the ported runtime tested in Pickle ----

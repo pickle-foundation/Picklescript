@@ -242,6 +242,53 @@ $portOnlyStdlibKeys = @(
     "tests_stdlib_net_websocket_test"
 )
 
+# Battery tests the Rust 0.1.0 oracle cannot compile: they exercise language
+# features the port has added since the oracle was frozen (default arguments,
+# list/string/option methods, spread and tuple writes). GATE9 runs these as
+# behavior checks (exit 0 and zero failures) instead of byte parity, and
+# capture_goldens.ps1 leaves them out.
+$portOnlyPickleKeys = @(
+    "tests_pickle_default_args_test",
+    "tests_pickle_empty_literal_test",
+    "tests_pickle_fs_paths_test",
+    "tests_pickle_generic_property_test",
+    "tests_pickle_iface_property_test",
+    "tests_pickle_iteration_wildcard_test",
+    "tests_pickle_len_borrow_test",
+    "tests_pickle_list_access_test",
+    "tests_pickle_list_aggregate_test",
+    "tests_pickle_list_contains_test",
+    "tests_pickle_list_enumerate_zip_test",
+    "tests_pickle_list_find_index_partition_test",
+    "tests_pickle_list_fold_test",
+    "tests_pickle_list_intersperse_dedup_test",
+    "tests_pickle_list_join_test",
+    "tests_pickle_list_map_filter_test",
+    "tests_pickle_list_produce_test",
+    "tests_pickle_list_query_test",
+    "tests_pickle_list_reduce_test",
+    "tests_pickle_list_slice_test",
+    "tests_pickle_list_transform_test",
+    "tests_pickle_list_while_test",
+    "tests_pickle_map_clear_test",
+    "tests_pickle_map_merge_test",
+    "tests_pickle_option_expect_test",
+    "tests_pickle_option_filter_tolist_test",
+    "tests_pickle_option_map_or_test",
+    "tests_pickle_option_methods_test",
+    "tests_pickle_spread_ctor_test",
+    "tests_pickle_spread_more_test",
+    "tests_pickle_string_compare_test",
+    "tests_pickle_string_format_test",
+    "tests_pickle_string_methods_test",
+    "tests_pickle_string_replace_first_test",
+    "tests_pickle_string_split_whitespace_test",
+    "tests_pickle_string_strip_test",
+    "tests_pickle_string_trim_lines_test",
+    "tests_pickle_tuple_index_test",
+    "tests_pickle_tuple_write_test"
+)
+
 # Build an AOT driver unless a stamp next to it proves the embedded sources are
 # unchanged since it was last built. Returns $true when the exe exists afterwards.
 # The stamp folds in the build provider (self-host seed vs Rust cli), so switching
