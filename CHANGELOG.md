@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
   symbols, so `std.fs` append/read works on Linux.
 
+- A POSIX DNS resolver in `abi_net_posix`: `std.net.resolveHost` reads
+  `/etc/hosts`, applies the `search`/`domain` and `ndots` settings from
+  `/etc/resolv.conf`, sends A and AAAA queries over UDP to IPv4 or IPv6
+  nameservers, decompresses the answer section, retries a truncated reply over
+  TCP, and caches positive answers for their TTL. `std.net.reverseLookup`
+  answers from `/etc/hosts` and falls back to a PTR query.
+
 - Linux AArch64 (ARM64) self-hosted toolchain: an AArch64 backend over the
   same IR, an AArch64 ELF writer and linker with native stubs, and
   `build --target linux-arm64` in both drivers. The cross-built compiler and
