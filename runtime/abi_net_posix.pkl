@@ -9,14 +9,19 @@ module runtime.abi_net
 /// syscall, so no thread-local error slot is needed.
 ///
 /// Deliberate limits of this body:
-///   - `netResolve` answers `localhost` and numeric literals only. A real
-///     resolver needs `/etc/resolv.conf`, `/etc/hosts`, UDP queries and name
-///     decompression, which is a separate piece of work.
-///   - `netReverse` reports not-found for the same reason.
+///   - `netResolve` consults `/etc/hosts`, then the `search`/`domain` and
+///     `ndots` settings in `/etc/resolv.conf`, then asks the nameservers over
+///     UDP with a TCP retry when the reply is truncated. Positive answers are
+///     cached for their DNS TTL. EDNS0 is not sent.
+///   - `netReverse` answers from `/etc/hosts`, then asks the nameservers for
+///     the PTR record.
 ///   - TLS remains the Windows body; `std.tls` does not build for Linux yet.
 
-import { worldAcquire, worldRelease } from runtime.abi_world
+import { worldAcquire, worldRelease, lockAcquire, lockRelease } from runtime.abi_world
 import { cryptoRandom } from runtime.abi_crypto
+import { abiReadFile } from runtime.abi_fs
+import { putRawByte } from runtime.abi_cstr
+import { abiTimeMonotonicNs } from runtime.abi_time
 import { sysnoClose, sysnoSocket, sysnoConnect, sysnoAccept, sysnoSendto, sysnoRecvfrom, sysnoShutdown, sysnoBind, sysnoListen, sysnoGetsockname, sysnoGetpeername, sysnoSetsockopt, sysnoGetsockopt, sysnoIoctl, sysnoPoll, sysnoFcntl } from runtime.abi_sysno
 
 const AF_INET: int = 2
@@ -82,6 +87,35 @@ const EINPROGRESS: int = 115
 const RESOLVE_NOT_FOUND: int = 11001
 const RESOLVE_TRY_AGAIN: int = 11002
 const RESOLVE_NO_DATA: int = 11004
+
+/// The stub resolver: one UDP query per address family, retried on a second
+/// attempt and then against the next nameserver. A truncated reply is retried
+/// over TCP. The packet buffers are sized for the classic 512-byte UDP limit
+/// and for a larger TCP reply.
+const DNS_PORT: int = 53
+const DNS_MAX_SERVERS: int = 3
+const DNS_UDP_BYTES: int = 512
+const DNS_TCP_BYTES: int = 4096
+const DNS_TIMEOUT_MS: int = 2000
+const DNS_QTYPE_A: int = 1
+const DNS_QTYPE_PTR: int = 12
+const DNS_QTYPE_AAAA: int = 28
+const DNS_FAMILY4: int = 4
+const DNS_FAMILY6: int = 6
+
+/// Positive-answer cache. Sixteen entries, each 512 bytes: a five-word
+/// header, a 256-byte key, and eight 3-word address slots. Entries live for
+/// the TTL of the reply that filled them.
+const DNS_CACHE_SLOTS: int = 16
+const DNS_CACHE_WORDS: int = 64
+const DNS_CACHE_TOTAL: int = 1024
+const DNS_CACHE_MAX_ADDRS: int = 8
+
+/// The cache is allocated on first use and kept for the process lifetime.
+/// `dnsCacheLock` serializes lookup and store, including first allocation.
+var dnsCacheBase: int = 0
+var dnsCacheNext: int = 0
+var dnsCacheLock: int = 0
 
 /// Portable error kinds. Keep in step with `std.net` (`ERR_*`).
 const KIND_OTHER: int = 1
@@ -624,11 +658,1471 @@ fn net_resolve_local4(hostBuf: int, hostLen: int, meta: int) -> int {
     return parseLocal4(meta as *int, hostBuf as *int, hostLen)
 }
 
+// ---------------------------------------------------------------------------
+// DNS stub resolver
+// ---------------------------------------------------------------------------
+
+/// True for the ASCII whitespace resolv.conf uses between fields and lines.
+fn dnsIsSpace(c: int) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+/// Whether `bs[start..end)` is exactly `lit`.
+fn dnsTokenIs(bs: List<byte>, start: int, end: int, lit: string) -> bool {
+    let lb = bytes(lit)
+    if (end - start != len(lb)) {
+        return false
+    }
+    var i = 0
+    while (i < len(lb)) {
+        if ((bs[start + i] as int) != (lb[i] as int)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Parse a dotted quad in `bs[start..end)` into the packed little-endian word
+/// the rest of this module uses, or -1.
+fn dnsParseQuad(bs: List<byte>, start: int, end: int) -> int {
+    var a = 0
+    var b = 0
+    var c = 0
+    var d = 0
+    var oct = 0
+    var val = 0
+    var digits = 0
+    var i = start
+    while (i <= end) {
+        if (i == end || (bs[i] as int) == 46) {
+            if (digits == 0 || oct >= 4) {
+                return -1
+            }
+            if (oct == 0) {
+                a = val
+            } else if (oct == 1) {
+                b = val
+            } else if (oct == 2) {
+                c = val
+            } else {
+                d = val
+            }
+            oct = oct + 1
+            val = 0
+            digits = 0
+        } else {
+            let ch = bs[i] as int
+            if (ch < 48 || ch > 57 || digits >= 3) {
+                return -1
+            }
+            val = val * 10 + (ch - 48)
+            if (val > 255) {
+                return -1
+            }
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if (oct != 4) {
+        return -1
+    }
+    return a | (b << 8) | (c << 16) | (d << 24)
+}
+
+fn dnsHexVal(c: int) -> int {
+    if (c >= 48 && c <= 57) {
+        return c - 48
+    }
+    if (c >= 97 && c <= 102) {
+        return c - 87
+    }
+    if (c >= 65 && c <= 70) {
+        return c - 55
+    }
+    return -1
+}
+
+fn dnsLower(c: int) -> int {
+    if (c >= 65 && c <= 90) {
+        return c + 32
+    }
+    return c
+}
+
+/// Parse an IPv6 literal in `bs[start..end)` into `out[0..3]` =
+/// (family, w0, w1). Returns 0 or -1. A zone id is rejected.
+fn dnsParseIpv6(bs: List<byte>, start: int, end: int, out: *int) -> int {
+    let n = end - start
+    if (n < 2 || n > 45) {
+        return -1
+    }
+    var head = List<int>()
+    var tail = List<int>()
+    var seenGap = false
+    var i = start
+    if ((bs[i] as int) == 58) {
+        if (n < 2 || (bs[i + 1] as int) != 58) {
+            return -1
+        }
+        seenGap = true
+        i = i + 2
+    }
+    while (i < end) {
+        var j = i
+        var hasDot = false
+        while (j < end && (bs[j] as int) != 58) {
+            if ((bs[j] as int) == 46) {
+                hasDot = true
+            }
+            j = j + 1
+        }
+        if (j == i) {
+            return -1
+        }
+        if (hasDot) {
+            if (j != end) {
+                return -1
+            }
+            let q = dnsParseQuad(bs, i, j)
+            if (q < 0) {
+                return -1
+            }
+            let hi = ((q & 255) << 8) | ((q >> 8) & 255)
+            let lo = (((q >> 16) & 255) << 8) | ((q >> 24) & 255)
+            if (seenGap) {
+                tail.push(hi)
+                tail.push(lo)
+            } else {
+                head.push(hi)
+                head.push(lo)
+            }
+            i = j
+            break
+        }
+        if (j - i > 4) {
+            return -1
+        }
+        var v = 0
+        var k = i
+        while (k < j) {
+            let hv = dnsHexVal(bs[k] as int)
+            if (hv < 0) {
+                return -1
+            }
+            v = v * 16 + hv
+            k = k + 1
+        }
+        if (seenGap) {
+            tail.push(v)
+        } else {
+            head.push(v)
+        }
+        if (j >= end) {
+            i = j
+            break
+        }
+        if (j + 1 < end && (bs[j + 1] as int) == 58) {
+            if (seenGap) {
+                return -1
+            }
+            seenGap = true
+            i = j + 2
+            if (i >= end) {
+                break
+            }
+        } else {
+            if (j + 1 >= end) {
+                return -1
+            }
+            i = j + 1
+        }
+    }
+    let total = len(head) + len(tail)
+    if (seenGap) {
+        if (total > 7) {
+            return -1
+        }
+    } else if (total != 8) {
+        return -1
+    }
+    var groups = List<int>()
+    for (h in head) {
+        groups.push(h)
+    }
+    var z = 0
+    while (z < 8 - total) {
+        groups.push(0)
+        z = z + 1
+    }
+    for (t in tail) {
+        groups.push(t)
+    }
+    var w0 = 0
+    var w1 = 0
+    var gi = 0
+    for (gv in groups) {
+        let b0 = (gv >> 8) & 255
+        let b1 = gv & 255
+        if (gi < 4) {
+            w0 = w0 | (b0 << (gi * 16)) | (b1 << (gi * 16 + 8))
+        } else {
+            let sh = (gi - 4) * 16
+            w1 = w1 | (b0 << sh) | (b1 << (sh + 8))
+        }
+        gi = gi + 1
+    }
+    unsafe {
+        out[0] = DNS_FAMILY6
+        out[1] = w0
+        out[2] = w1
+    }
+    return 0
+}
+
+/// Read `/etc/resolv.conf` text into `servers`, three words per entry
+/// (family, w0, w1), and return `(nameserver count, search list, ndots)`.
+/// The last `search` or `domain` line wins, as in libc. The count is capped at
+/// `DNS_MAX_SERVERS`.
+fn dnsParseConfig(text: string, servers: *int) -> (int, string, int) {
+    unsafe {
+        let bs = bytes(text)
+        var search = ""
+        var ndots = 1
+        var count = 0
+        var i = 0
+        while (i < len(bs)) {
+            let ls = i
+            while (i < len(bs) && (bs[i] as int) != 10) {
+                i = i + 1
+            }
+            let le = i
+            if (i < len(bs)) {
+                i = i + 1
+            }
+            var s = ls
+            while (s < le && dnsIsSpace(bs[s] as int)) {
+                s = s + 1
+            }
+            var e = le
+            while (e > s && dnsIsSpace(bs[e - 1] as int)) {
+                e = e - 1
+            }
+            if (s >= e || (bs[s] as int) == 35 || (bs[s] as int) == 59) {
+                continue
+            }
+            var ts = s
+            while (ts < e && !dnsIsSpace(bs[ts] as int) && (bs[ts] as int) != 35 && (bs[ts] as int) != 59) {
+                ts = ts + 1
+            }
+            if (dnsTokenIs(bs, s, ts, "nameserver")) {
+                var ns0 = ts
+                while (ns0 < e && dnsIsSpace(bs[ns0] as int)) {
+                    ns0 = ns0 + 1
+                }
+                var ae = ns0
+                while (ae < e && !dnsIsSpace(bs[ae] as int) && (bs[ae] as int) != 35 && (bs[ae] as int) != 59) {
+                    ae = ae + 1
+                }
+                if (ae > ns0 && count < DNS_MAX_SERVERS) {
+                    let base = count * 3
+                    let q = dnsParseQuad(bs, ns0, ae)
+                    if (q >= 0) {
+                        servers[base] = DNS_FAMILY4
+                        servers[base + 1] = q
+                        servers[base + 2] = 0
+                        count = count + 1
+                    } else {
+                        let v6 = alloc(int, 3)
+                        if (dnsParseIpv6(bs, ns0, ae, v6) == 0) {
+                            servers[base] = v6[0]
+                            servers[base + 1] = v6[1]
+                            servers[base + 2] = v6[2]
+                            count = count + 1
+                        }
+                        free(v6)
+                    }
+                }
+            } else if (dnsTokenIs(bs, s, ts, "search") || dnsTokenIs(bs, s, ts, "domain")) {
+                let onlyOne = dnsTokenIs(bs, s, ts, "domain")
+                var sb = List<byte>()
+                var p = ts
+                var first = true
+                while (p < e) {
+                    while (p < e && dnsIsSpace(bs[p] as int)) {
+                        p = p + 1
+                    }
+                    if (p >= e || (bs[p] as int) == 35 || (bs[p] as int) == 59) {
+                        break
+                    }
+                    var qe = p
+                    while (qe < e && !dnsIsSpace(bs[qe] as int) && (bs[qe] as int) != 35 && (bs[qe] as int) != 59) {
+                        qe = qe + 1
+                    }
+                    if (qe > p) {
+                        if (!first) {
+                            sb.push(10 as byte)
+                        }
+                        var k = p
+                        while (k < qe) {
+                            sb.push(bs[k])
+                            k = k + 1
+                        }
+                        first = false
+                    }
+                    p = qe
+                    if (onlyOne) {
+                        break
+                    }
+                }
+                search = str(sb)
+            } else if (dnsTokenIs(bs, s, ts, "options")) {
+                var p = ts
+                while (p < e) {
+                    while (p < e && dnsIsSpace(bs[p] as int)) {
+                        p = p + 1
+                    }
+                    var qe = p
+                    while (qe < e && !dnsIsSpace(bs[qe] as int)) {
+                        qe = qe + 1
+                    }
+                    if (qe - p > 6 && dnsTokenIs(bs, p, p + 6, "ndots:")) {
+                        var v = 0
+                        var ok = true
+                        var k = p + 6
+                        while (k < qe) {
+                            let ch = bs[k] as int
+                            if (ch < 48 || ch > 57) {
+                                ok = false
+                                break
+                            }
+                            v = v * 10 + (ch - 48)
+                            k = k + 1
+                        }
+                        if (ok) {
+                            if (v > 15) {
+                                v = 15
+                            }
+                            ndots = v
+                        }
+                    }
+                    p = qe
+                }
+            }
+        }
+        return (count, search, ndots)
+    }
+}
+
+/// Nameservers from `/etc/resolv.conf`, or `(0, "", 1)` when it cannot be read.
+fn dnsReadConfig(servers: *int) -> (int, string, int) {
+    if (let some(text) = abiReadFile("/etc/resolv.conf")) {
+        return dnsParseConfig(text, servers)
+    }
+    return (0, "", 1)
+}
+
+/// Parse one hosts-file address into `out[0..3]` = (family, w0, w1).
+fn dnsParseHostAddr(bs: List<byte>, start: int, end: int, out: *int) -> int {
+    let q = dnsParseQuad(bs, start, end)
+    if (q >= 0) {
+        unsafe {
+            out[0] = DNS_FAMILY4
+            out[1] = q
+            out[2] = 0
+        }
+        return 0
+    }
+    return dnsParseIpv6(bs, start, end, out)
+}
+
+/// ASCII case-insensitive comparison of a hosts-file name with `host`.
+fn dnsNameEq(bs: List<byte>, start: int, end: int, host: *int, hl: int) -> bool {
+    if (end - start != hl) {
+        return false
+    }
+    var i = 0
+    while (i < hl) {
+        if (dnsLower(bs[start + i] as int) != dnsLower(rawByteAtBuf(host, i))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Copy `bs[start..end)` into `out` as a NUL-terminated string.
+fn dnsCopyName(bs: List<byte>, start: int, end: int, out: *int, cap: int) -> int {
+    let n = end - start
+    if (n <= 0 || n >= cap) {
+        return -1
+    }
+    var i = 0
+    while (i < n) {
+        putRawByte(out, i, bs[start + i] as int)
+        i = i + 1
+    }
+    putRawByte(out, n, 0)
+    return n
+}
+
+/// Look `host` up in `/etc/hosts` and append every matching address of the
+/// requested family. Returns the number written, 0 when the name is absent, or
+/// -1 when the name is present but has no address of that family.
+fn dnsHostsLookup(host: *int, hl: int, fam: int, out: *int, max: int) -> int {
+    unsafe {
+        if (hl > 0 && rawByteAtBuf(host, hl - 1) == 46) {
+            hl = hl - 1
+        }
+        if (hl <= 0) {
+            return 0
+        }
+        if (let some(text) = abiReadFile("/etc/hosts")) {
+            let bs = bytes(text)
+            let meta = alloc(int, 3)
+            var count = 0
+            var found = false
+            var i = 0
+            while (i < len(bs) && count < max) {
+                let ls = i
+                while (i < len(bs) && (bs[i] as int) != 10) {
+                    i = i + 1
+                }
+                let le = i
+                if (i < len(bs)) {
+                    i = i + 1
+                }
+                var s = ls
+                while (s < le && dnsIsSpace(bs[s] as int)) {
+                    s = s + 1
+                }
+                var e = le
+                while (e > s && dnsIsSpace(bs[e - 1] as int)) {
+                    e = e - 1
+                }
+                if (s < e && (bs[s] as int) != 35 && (bs[s] as int) != 59) {
+                    var ts = s
+                    while (ts < e && !dnsIsSpace(bs[ts] as int)) {
+                        ts = ts + 1
+                    }
+                    if (dnsParseHostAddr(bs, s, ts, meta) == 0) {
+                        var p = ts
+                        var matched = false
+                        while (p < e && !matched) {
+                            while (p < e && dnsIsSpace(bs[p] as int)) {
+                                p = p + 1
+                            }
+                            if (p >= e || (bs[p] as int) == 35 || (bs[p] as int) == 59) {
+                                break
+                            }
+                            var qe = p
+                            while (qe < e && !dnsIsSpace(bs[qe] as int)) {
+                                qe = qe + 1
+                            }
+                            if (dnsNameEq(bs, p, qe, host, hl)) {
+                                found = true
+                                matched = true
+                                if (fam == 0 || meta[0] == fam) {
+                                    let slot = count
+                                    out[slot * 3] = meta[0]
+                                    out[slot * 3 + 1] = meta[1]
+                                    out[slot * 3 + 2] = meta[2]
+                                    count = count + 1
+                                }
+                            }
+                            p = qe
+                        }
+                    }
+                }
+            }
+            free(meta)
+            if (count > 0) {
+                return count
+            }
+            if (found) {
+                return -1
+            }
+        }
+        return 0
+    }
+}
+
+/// Reverse-look the address up in `/etc/hosts`. Returns the first name for the
+/// address, or -1.
+fn dnsHostsReverse(fam: int, w0: int, w1: int, out: *int, cap: int) -> int {
+    unsafe {
+        if (let some(text) = abiReadFile("/etc/hosts")) {
+            let bs = bytes(text)
+            let meta = alloc(int, 3)
+            var i = 0
+            while (i < len(bs)) {
+                let ls = i
+                while (i < len(bs) && (bs[i] as int) != 10) {
+                    i = i + 1
+                }
+                let le = i
+                if (i < len(bs)) {
+                    i = i + 1
+                }
+                var s = ls
+                while (s < le && dnsIsSpace(bs[s] as int)) {
+                    s = s + 1
+                }
+                var e = le
+                while (e > s && dnsIsSpace(bs[e - 1] as int)) {
+                    e = e - 1
+                }
+                if (s < e && (bs[s] as int) != 35 && (bs[s] as int) != 59) {
+                    var ts = s
+                    while (ts < e && !dnsIsSpace(bs[ts] as int)) {
+                        ts = ts + 1
+                    }
+                    if (dnsParseHostAddr(bs, s, ts, meta) == 0 && meta[0] == fam && meta[1] == w0 && meta[2] == w1) {
+                        var p = ts
+                        while (p < e && dnsIsSpace(bs[p] as int)) {
+                            p = p + 1
+                        }
+                        if (p < e && (bs[p] as int) != 35 && (bs[p] as int) != 59) {
+                            var qe = p
+                            while (qe < e && !dnsIsSpace(bs[qe] as int)) {
+                                qe = qe + 1
+                            }
+                            let n = dnsCopyName(bs, p, qe, out, cap)
+                            free(meta)
+                            return n
+                        }
+                    }
+                }
+            }
+            free(meta)
+        }
+        return -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Positive-answer cache
+// ---------------------------------------------------------------------------
+
+fn dnsCacheKeyEq(slot: int, host: *int, hl: int) -> bool {
+    unsafe {
+        let cp = dnsCacheBase as *int
+        let w = slot * DNS_CACHE_WORDS
+        if (cp[w + 1] != hl) {
+            return false
+        }
+        var k = 0
+        while (k < hl) {
+            let kb = rawByteAtBuf(dnsCacheBase as *int, slot * 512 + 40 + k)
+            if (kb != dnsLower(rawByteAtBuf(host, k))) {
+                return false
+            }
+            k = k + 1
+        }
+        return true
+    }
+}
+
+/// Copy cached addresses for `host` into `out`. Returns the count, or -1 on a
+/// miss or an expired entry.
+fn dnsCacheLookup(host: *int, hl: int, fam: int, out: *int, max: int) -> int {
+    unsafe {
+        if (hl <= 0 || hl > 255) {
+            return -1
+        }
+        lockAcquire((&dnsCacheLock) as int)
+        if (dnsCacheBase == 0) {
+            lockRelease((&dnsCacheLock) as int)
+            return -1
+        }
+        let now = abiTimeMonotonicNs() / 1000000
+        let cp = dnsCacheBase as *int
+        var slot = 0
+        while (slot < DNS_CACHE_SLOTS) {
+            let w = slot * DNS_CACHE_WORDS
+            if (cp[w] == 1 && cp[w + 4] > now) {
+                let efam = cp[w + 2]
+                if (efam == fam || (efam == 0 && fam != 0)) {
+                    if (dnsCacheKeyEq(slot, host, hl)) {
+                        let cnt = cp[w + 3]
+                        var n = 0
+                        var j = 0
+                        while (j < cnt && n < max) {
+                            let ef = cp[w + 37 + j * 3]
+                            if (fam == 0 || ef == fam) {
+                                out[n * 3] = ef
+                                out[n * 3 + 1] = cp[w + 38 + j * 3]
+                                out[n * 3 + 2] = cp[w + 39 + j * 3]
+                                n = n + 1
+                            }
+                            j = j + 1
+                        }
+                        if (n > 0) {
+                            lockRelease((&dnsCacheLock) as int)
+                            return n
+                        }
+                        // A family-0 entry may hold only the other family.
+                        // Keep scanning for a narrower entry that fits.
+                    }
+                }
+            }
+            slot = slot + 1
+        }
+        lockRelease((&dnsCacheLock) as int)
+        return -1
+    }
+}
+
+/// Store an answer under `host` for `ttlSec` seconds. A family-0 answer covers
+/// both families and replaces a narrower entry. A family-4/6 answer is skipped
+/// when an existing family-0 entry already holds that family, and otherwise
+/// goes in its own slot.
+fn dnsCacheStore(host: *int, hl: int, fam: int, out: *int, count: int, ttlSec: int) {
+    unsafe {
+        if (ttlSec <= 0 || hl <= 0 || hl > 255 || count <= 0) {
+            return
+        }
+        lockAcquire((&dnsCacheLock) as int)
+        if (dnsCacheBase == 0) {
+            dnsCacheBase = alloc(int, DNS_CACHE_TOTAL) as int
+            // `alloc` hands back uninitialised words; a garbage `used` word
+            // would look like a live entry, so start from all-zero slots.
+            zeroBuf(dnsCacheBase as *int, DNS_CACHE_TOTAL)
+        }
+        let cp = dnsCacheBase as *int
+        var found = -1
+        var freeSlot = -1
+        var slot = 0
+        while (slot < DNS_CACHE_SLOTS) {
+            let w = slot * DNS_CACHE_WORDS
+            if (cp[w] == 1) {
+                if (dnsCacheKeyEq(slot, host, hl)) {
+                    let efam = cp[w + 2]
+                    if (efam == fam) {
+                        found = slot
+                        break
+                    }
+                    if (efam == 0 && fam != 0) {
+                        var covered = false
+                        var cj = 0
+                        while (cj < cp[w + 3]) {
+                            if (cp[w + 37 + cj * 3] == fam) {
+                                covered = true
+                                break
+                            }
+                            cj = cj + 1
+                        }
+                        if (covered) {
+                            lockRelease((&dnsCacheLock) as int)
+                            return
+                        }
+                    }
+                    if (fam == 0) {
+                        found = slot
+                        break
+                    }
+                }
+            } else if (freeSlot < 0) {
+                freeSlot = slot
+            }
+            slot = slot + 1
+        }
+        if (found < 0) {
+            if (freeSlot >= 0) {
+                found = freeSlot
+            } else {
+                found = dnsCacheNext
+                dnsCacheNext = (dnsCacheNext + 1) % DNS_CACHE_SLOTS
+            }
+        }
+        let w = found * DNS_CACHE_WORDS
+        // Fill the slot before marking it used, so an entry that is still
+        // being written is not treated as a cache hit.
+        cp[w] = 0
+        cp[w + 1] = hl
+        cp[w + 2] = fam
+        cp[w + 3] = count
+        let now = abiTimeMonotonicNs() / 1000000
+        cp[w + 4] = now + ttlSec * 1000
+        var k = 0
+        while (k < hl) {
+            putRawByte(dnsCacheBase as *int, found * 512 + 40 + k, dnsLower(rawByteAtBuf(host, k)))
+            k = k + 1
+        }
+        var j = 0
+        while (j < count && j < DNS_CACHE_MAX_ADDRS) {
+            cp[w + 37 + j * 3] = out[j * 3]
+            cp[w + 38 + j * 3] = out[j * 3 + 1]
+            cp[w + 39 + j * 3] = out[j * 3 + 2]
+            j = j + 1
+        }
+        cp[w + 3] = j
+        cp[w] = 1
+        lockRelease((&dnsCacheLock) as int)
+    }
+}
+
+/// Skip a possibly compressed DNS name and return the offset after it, or -1.
+fn dnsSkipName(p: *int, off: int, n: int) -> int {
+    var i = off
+    var labels = 0
+    while (i < n && labels < 128) {
+        let b = rawByteAtBuf(p, i)
+        if (b == 0) {
+            return i + 1
+        }
+        if ((b & 192) == 192) {
+            if (i + 1 >= n) {
+                return -1
+            }
+            return i + 2
+        }
+        if ((b & 192) != 0) {
+            return -1
+        }
+        i = i + 1 + b
+        labels = labels + 1
+    }
+    return -1
+}
+
+/// Eight network-order bytes at `off` as one 64-bit word, low byte first.
+fn dnsLe64(p: *int, off: int) -> int {
+    var v = 0
+    var i = 0
+    while (i < 8) {
+        v = v | (rawByteAtBuf(p, off + i) << (i * 8))
+        i = i + 1
+    }
+    return v
+}
+
+/// Track the smallest TTL among accepted records. `i` is the start of the
+/// record's TYPE field, so the TTL is the four bytes at `i + 4`.
+fn dnsNoteTtl(p: *int, i: int, ttl: *int) {
+    let t = (rawByteAtBuf(p, i + 4) << 24) | (rawByteAtBuf(p, i + 5) << 16) | (rawByteAtBuf(p, i + 6) << 8) | rawByteAtBuf(p, i + 7)
+    unsafe {
+        if (ttl[0] < 0 || t < ttl[0]) {
+            ttl[0] = t
+        }
+    }
+}
+
+/// Append the A/AAAA records in a DNS reply to `out` at `base`, capped by
+/// `max`. The owner name is not checked: the answer section is scanned and
+/// every address record of the requested family is accepted.
+fn dnsParseAnswers(p: *int, n: int, fam: int, out: *int, base: int, max: int, ttl: *int) -> int {
+    unsafe {
+        ttl[0] = -1
+        if (n < 12) {
+            return 0
+        }
+        let qd = (rawByteAtBuf(p, 4) << 8) | rawByteAtBuf(p, 5)
+        let an = (rawByteAtBuf(p, 6) << 8) | rawByteAtBuf(p, 7)
+        var i = 12
+        var q = 0
+        while (q < qd) {
+            i = dnsSkipName(p, i, n)
+            if (i < 0 || i + 4 > n) {
+                return 0
+            }
+            i = i + 4
+            q = q + 1
+        }
+        var found = 0
+        var r = 0
+        while (r < an && base + found < max) {
+            i = dnsSkipName(p, i, n)
+            if (i < 0 || i + 10 > n) {
+                return found
+            }
+            let typ = (rawByteAtBuf(p, i) << 8) | rawByteAtBuf(p, i + 1)
+            let cls = (rawByteAtBuf(p, i + 2) << 8) | rawByteAtBuf(p, i + 3)
+            let rdlen = (rawByteAtBuf(p, i + 8) << 8) | rawByteAtBuf(p, i + 9)
+            let rd = i + 10
+            if (rd + rdlen > n) {
+                return found
+            }
+            if (cls == 1) {
+                if (typ == 1 && rdlen == 4 && (fam == 0 || fam == 4)) {
+                    let slot = base + found
+                    out[slot * 3] = 4
+                    out[slot * 3 + 1] = rawByteAtBuf(p, rd) | (rawByteAtBuf(p, rd + 1) << 8) | (rawByteAtBuf(p, rd + 2) << 16) | (rawByteAtBuf(p, rd + 3) << 24)
+                    out[slot * 3 + 2] = 0
+                    dnsNoteTtl(p, i, ttl)
+                    found = found + 1
+                } else if (typ == 28 && rdlen == 16 && (fam == 0 || fam == 6)) {
+                    let slot = base + found
+                    out[slot * 3] = 6
+                    out[slot * 3 + 1] = dnsLe64(p, rd)
+                    out[slot * 3 + 2] = dnsLe64(p, rd + 8)
+                    dnsNoteTtl(p, i, ttl)
+                    found = found + 1
+                }
+            }
+            i = rd + rdlen
+            r = r + 1
+        }
+        return found
+    }
+}
+
+/// Read a possibly compressed DNS name at `off` into `out` as a
+/// NUL-terminated string. Returns the name length or -1 on a malformed or
+/// oversized name.
+fn dnsReadName(p: *int, off: int, n: int, out: *int, cap: int) -> int {
+    var o = off
+    var w = 0
+    var labels = 0
+    var jumped = false
+    var terminated = false
+    while (o < n && labels < 128) {
+        let b = rawByteAtBuf(p, o)
+        if (b == 0) {
+            if (!jumped) {
+                o = o + 1
+            }
+            terminated = true
+            break
+        }
+        if ((b & 192) == 192) {
+            if (o + 1 >= n) {
+                return -1
+            }
+            let ptr = ((b & 63) << 8) | rawByteAtBuf(p, o + 1)
+            o = ptr
+            jumped = true
+            labels = labels + 1
+            continue
+        }
+        if ((b & 192) != 0 || o + 1 + b > n) {
+            return -1
+        }
+        if (w > 0) {
+            if (w >= cap - 1) {
+                return -1
+            }
+            putRawByte(out, w, 46)
+            w = w + 1
+        }
+        var k = 0
+        while (k < b) {
+            if (w >= cap - 1) {
+                return -1
+            }
+            putRawByte(out, w, rawByteAtBuf(p, o + 1 + k))
+            w = w + 1
+            k = k + 1
+        }
+        o = o + 1 + b
+        labels = labels + 1
+    }
+    if (!terminated || labels >= 128 || w >= cap) {
+        return -1
+    }
+    putRawByte(out, w, 0)
+    return w
+}
+
+/// Extract the PTR target from a reply. Returns the name length or -1.
+fn dnsParsePtr(p: *int, n: int, out: *int, cap: int) -> int {
+    unsafe {
+        if (n < 12) {
+            return -1
+        }
+        let qd = (rawByteAtBuf(p, 4) << 8) | rawByteAtBuf(p, 5)
+        let an = (rawByteAtBuf(p, 6) << 8) | rawByteAtBuf(p, 7)
+        var i = 12
+        var q = 0
+        while (q < qd) {
+            i = dnsSkipName(p, i, n)
+            if (i < 0 || i + 4 > n) {
+                return -1
+            }
+            i = i + 4
+            q = q + 1
+        }
+        var r = 0
+        while (r < an) {
+            i = dnsSkipName(p, i, n)
+            if (i < 0 || i + 10 > n) {
+                return -1
+            }
+            let typ = (rawByteAtBuf(p, i) << 8) | rawByteAtBuf(p, i + 1)
+            let cls = (rawByteAtBuf(p, i + 2) << 8) | rawByteAtBuf(p, i + 3)
+            let rdlen = (rawByteAtBuf(p, i + 8) << 8) | rawByteAtBuf(p, i + 9)
+            let rd = i + 10
+            if (rd + rdlen > n) {
+                return -1
+            }
+            if (typ == DNS_QTYPE_PTR && cls == 1) {
+                return dnsReadName(p, rd, n, out, cap)
+            }
+            i = rd + rdlen
+            r = r + 1
+        }
+        return -1
+    }
+}
+
+fn dnsHexDigit(v: int) -> int {
+    if (v < 10) {
+        return 48 + v
+    }
+    return 87 + v
+}
+
+/// Build the reverse-lookup name for an address into `buf`. IPv4 becomes
+/// `d.c.b.a.in-addr.arpa`; IPv6 becomes the 32 reversed nibbles under
+/// `ip6.arpa`. Returns the name length.
+fn dnsBuildPtrName(fam: int, w0: int, w1: int, buf: *int) -> int {
+    var off = 0
+    if (fam == DNS_FAMILY4) {
+        let d = (w0 >> 24) & 255
+        let c = (w0 >> 16) & 255
+        let b = (w0 >> 8) & 255
+        let a = w0 & 255
+        var octs = List<int>()
+        octs.push(d)
+        octs.push(c)
+        octs.push(b)
+        octs.push(a)
+        for (v in octs) {
+            if (v >= 100) {
+                putRawByte(buf, off, 48 + (v / 100))
+                off = off + 1
+                putRawByte(buf, off, 48 + ((v / 10) % 10))
+                off = off + 1
+            } else if (v >= 10) {
+                putRawByte(buf, off, 48 + (v / 10))
+                off = off + 1
+            }
+            putRawByte(buf, off, 48 + (v % 10))
+            off = off + 1
+            putRawByte(buf, off, 46)
+            off = off + 1
+        }
+        var lit = bytes("in-addr.arpa")
+        var k = 0
+        while (k < len(lit)) {
+            putRawByte(buf, off, lit[k] as int)
+            off = off + 1
+            k = k + 1
+        }
+        return off
+    }
+    var bi = 15
+    while (bi >= 0) {
+        var v = 0
+        if (bi < 8) {
+            v = (w0 >> (bi * 8)) & 255
+        } else {
+            v = (w1 >> ((bi - 8) * 8)) & 255
+        }
+        putRawByte(buf, off, dnsHexDigit(v & 15))
+        off = off + 1
+        putRawByte(buf, off, 46)
+        off = off + 1
+        putRawByte(buf, off, dnsHexDigit((v >> 4) & 15))
+        off = off + 1
+        putRawByte(buf, off, 46)
+        off = off + 1
+        bi = bi - 1
+    }
+    var lit = bytes("ip6.arpa")
+    var k = 0
+    while (k < len(lit)) {
+        putRawByte(buf, off, lit[k] as int)
+        off = off + 1
+        k = k + 1
+    }
+    return off
+}
+
+/// Build one query for `qtype` into `buf`. Returns the packet length or -1
+/// when the name has an empty or oversized label.
+fn dnsBuildQuery(host: *int, hl: int, qtype: int, id: int, buf: *int) -> int {
+    if (hl <= 0 || hl > 253) {
+        return -1
+    }
+    putRawByte(buf, 0, (id >> 8) & 255)
+    putRawByte(buf, 1, id & 255)
+    putRawByte(buf, 2, 1)
+    putRawByte(buf, 3, 0)
+    putRawByte(buf, 4, 0)
+    putRawByte(buf, 5, 1)
+    putRawByte(buf, 6, 0)
+    putRawByte(buf, 7, 0)
+    putRawByte(buf, 8, 0)
+    putRawByte(buf, 9, 0)
+    putRawByte(buf, 10, 0)
+    putRawByte(buf, 11, 0)
+    var off = 12
+    var i = 0
+    var labelStart = 0
+    var labelLen = 0
+    while (i <= hl) {
+        let atEnd = i == hl
+        let isDot = !atEnd && rawByteAtBuf(host, i) == 46
+        if (atEnd || isDot) {
+            if (labelLen > 0) {
+                putRawByte(buf, off, labelLen)
+                off = off + 1
+                var k = labelStart
+                while (k < i) {
+                    putRawByte(buf, off, rawByteAtBuf(host, k))
+                    off = off + 1
+                    k = k + 1
+                }
+            } else if (!atEnd) {
+                return -1
+            }
+            labelStart = i + 1
+            labelLen = 0
+        } else {
+            labelLen = labelLen + 1
+            if (labelLen > 63) {
+                return -1
+            }
+        }
+        i = i + 1
+    }
+    putRawByte(buf, off, 0)
+    off = off + 1
+    putRawByte(buf, off, (qtype >> 8) & 255)
+    putRawByte(buf, off + 1, qtype & 255)
+    putRawByte(buf, off + 2, 0)
+    putRawByte(buf, off + 3, 1)
+    return off + 4
+}
+
+/// One UDP query to the nameserver `(fam, nsW0, nsW1)`; returns the reply
+/// length or -errno.
+fn dnsQueryUdp(fam: int, nsW0: int, nsW1: int, qbuf: *int, qlen: int, rbuf: *int, rcap: int, timeoutMs: int) -> int {
+    unsafe {
+        let s = netSocket(fam, SOCK_DGRAM)
+        if (s < 0) {
+            return s
+        }
+        let _o = netSetOpt(s, 5, timeoutMs)
+        let sent = netSendTo(s, qbuf as int, qlen, fam, nsW0, nsW1, DNS_PORT)
+        if (sent < 0) {
+            netClose(s)
+            return sent
+        }
+        if (sent != qlen) {
+            netClose(s)
+            return 0 - EMSGSIZE
+        }
+        let meta = alloc(int, 4)
+        let rc = netRecvFrom(s, rbuf as int, rcap, meta as int)
+        var out = rc
+        if (rc >= 0) {
+            // Only a reply from the server and port the query went to counts.
+            if (meta[0] != fam || meta[1] != nsW0 || meta[2] != nsW1 || meta[3] != DNS_PORT) {
+                out = 0
+            }
+        }
+        free(meta)
+        netClose(s)
+        return out
+    }
+}
+
+fn dnsWriteExact(s: int, buf: int, n: int) -> int {
+    var sent = 0
+    while (sent < n) {
+        let r = netSend(s, buf + sent, n - sent)
+        if (r <= 0) {
+            if (r == 0) {
+                return 0 - EPIPE
+            }
+            return r
+        }
+        sent = sent + r
+    }
+    return sent
+}
+
+fn dnsReadExact(s: int, buf: int, n: int) -> int {
+    var got = 0
+    while (got < n) {
+        let r = netRecv(s, buf + got, n - got)
+        if (r <= 0) {
+            if (r == 0) {
+                return 0 - EPIPE
+            }
+            return r
+        }
+        got = got + r
+    }
+    return got
+}
+
+/// One TCP query to the nameserver `(fam, nsW0, nsW1)` for a truncated UDP
+/// reply; DNS-over-TCP frames the packet with a two-byte length in each
+/// direction.
+fn dnsQueryTcp(fam: int, nsW0: int, nsW1: int, qbuf: *int, qlen: int, rbuf: *int, rcap: int, timeoutMs: int) -> int {
+    unsafe {
+        let s = netSocket(fam, SOCK_STREAM)
+        if (s < 0) {
+            return s
+        }
+        let _o1 = netSetOpt(s, 5, timeoutMs)
+        let _o2 = netSetOpt(s, 6, timeoutMs)
+        let c = netConnect(s, fam, nsW0, nsW1, DNS_PORT, timeoutMs)
+        if (c < 0) {
+            netClose(s)
+            return c
+        }
+        let wbuf = alloc(int, (qlen + 9) / 8)
+        putRawByte(wbuf, 0, (qlen >> 8) & 255)
+        putRawByte(wbuf, 1, qlen & 255)
+        var i = 0
+        while (i < qlen) {
+            putRawByte(wbuf, 2 + i, rawByteAtBuf(qbuf, i))
+            i = i + 1
+        }
+        let wr = dnsWriteExact(s, wbuf as int, qlen + 2)
+        free(wbuf)
+        if (wr < 0) {
+            netClose(s)
+            return wr
+        }
+        let hdr = alloc(int, 1)
+        let hr = dnsReadExact(s, hdr as int, 2)
+        if (hr < 0) {
+            free(hdr)
+            netClose(s)
+            return hr
+        }
+        let rlen = (rawByteAtBuf(hdr, 0) << 8) | rawByteAtBuf(hdr, 1)
+        free(hdr)
+        if (rlen > rcap) {
+            netClose(s)
+            return 0 - EMSGSIZE
+        }
+        let rr = dnsReadExact(s, rbuf as int, rlen)
+        netClose(s)
+        if (rr < 0) {
+            return rr
+        }
+        return rlen
+    }
+}
+
+/// Ask every nameserver, twice per server, until one answers `qtype`. Returns
+/// the number of addresses written, or a negative resolver code.
+fn dnsTryServers(servers: *int, nsCount: int, host: *int, hl: int, qtype: int, fam: int, out: *int, base: int, max: int, qbuf: *int, rbuf: *int, ttlOut: *int) -> int {
+    unsafe {
+        var lastErr = 0 - RESOLVE_TRY_AGAIN
+        var ttl = -1
+        let idb = alloc(int, 1)
+        var si = 0
+        while (si < nsCount) {
+            let nsFam = servers[si * 3]
+            let nsW0 = servers[si * 3 + 1]
+            let nsW1 = servers[si * 3 + 2]
+            var attempt = 0
+            while (attempt < 2) {
+                let _r = cryptoRandom(idb as int, 2)
+                let id = (rawByteAtBuf(idb, 0) << 8) | rawByteAtBuf(idb, 1)
+                let qlen = dnsBuildQuery(host, hl, qtype, id, qbuf)
+                if (qlen < 0) {
+                    free(idb)
+                    return 0 - RESOLVE_NOT_FOUND
+                }
+                var rc = dnsQueryUdp(nsFam, nsW0, nsW1, qbuf, qlen, rbuf, DNS_UDP_BYTES, DNS_TIMEOUT_MS)
+                if (rc >= 12) {
+                    let rid = (rawByteAtBuf(rbuf, 0) << 8) | rawByteAtBuf(rbuf, 1)
+                    let flags = rawByteAtBuf(rbuf, 2)
+                    if (rid == id && (flags & 128) != 0) {
+                        if ((flags & 2) != 0) {
+                            rc = dnsQueryTcp(nsFam, nsW0, nsW1, qbuf, qlen, rbuf, DNS_TCP_BYTES, DNS_TIMEOUT_MS)
+                        }
+                        if (rc >= 12) {
+                            let rcode = rawByteAtBuf(rbuf, 3) & 15
+                            if (rcode == 0) {
+                                let found = dnsParseAnswers(rbuf, rc, fam, out, base, max, &ttl)
+                                free(idb)
+                                if (found > 0) {
+                                    ttlOut[0] = ttl
+                                    return found
+                                }
+                                // A valid reply with no matching record is
+                                // NODATA; another server would only repeat it.
+                                return 0 - RESOLVE_NO_DATA
+                            } else if (rcode == 3) {
+                                free(idb)
+                                return 0 - RESOLVE_NOT_FOUND
+                            } else {
+                                lastErr = 0 - RESOLVE_TRY_AGAIN
+                            }
+                        } else if (rc < 0) {
+                            lastErr = rc
+                        }
+                    }
+                } else if (rc < 0) {
+                    lastErr = rc
+                }
+                attempt = attempt + 1
+            }
+            si = si + 1
+        }
+        free(idb)
+        return lastErr
+    }
+}
+
+/// Ask the configured nameservers for one name. An any-family lookup asks A
+/// first and then AAAA, so an IPv4-only host costs one query.
+fn dnsLookupName(servers: *int, nsCount: int, host: *int, hl: int, fam: int, out: *int, max: int, ttlOut: *int) -> int {
+    unsafe {
+        let qbuf = alloc(int, (DNS_UDP_BYTES + 7) / 8)
+        let rbuf = alloc(int, (DNS_TCP_BYTES + 7) / 8)
+        var count = 0
+        var lastErr = 0 - RESOLVE_TRY_AGAIN
+        var ttl = -1
+        var nxdomain = false
+        if (fam == 0 || fam == 4) {
+            let r = dnsTryServers(servers, nsCount, host, hl, DNS_QTYPE_A, 4, out, 0, max, qbuf, rbuf, &ttl)
+            if (r > 0) {
+                count = r
+            } else if (r == 0 - RESOLVE_NOT_FOUND) {
+                nxdomain = true
+            } else {
+                lastErr = r
+            }
+        }
+        if (!nxdomain && count < max && (fam == 0 || fam == 6)) {
+            var ttlNext = -1
+            let r = dnsTryServers(servers, nsCount, host, hl, DNS_QTYPE_AAAA, 6, out, count, max, qbuf, rbuf, &ttlNext)
+            if (r > 0) {
+                count = count + r
+                if (ttl < 0 || (ttlNext >= 0 && ttlNext < ttl)) {
+                    ttl = ttlNext
+                }
+            } else if (r == 0 - RESOLVE_NOT_FOUND) {
+                nxdomain = true
+            } else {
+                lastErr = r
+            }
+        }
+        free(qbuf)
+        free(rbuf)
+        if (count > 0) {
+            ttlOut[0] = ttl
+            return count
+        }
+        if (nxdomain) {
+            return 0 - RESOLVE_NOT_FOUND
+        }
+        return lastErr
+    }
+}
+
+/// Ask the nameservers for a PTR record. Returns the name length or a negative
+/// resolver code.
+fn dnsTryPtr(servers: *int, nsCount: int, host: *int, hl: int, out: *int, cap: int, qbuf: *int, rbuf: *int) -> int {
+    unsafe {
+        var lastErr = 0 - RESOLVE_TRY_AGAIN
+        let idb = alloc(int, 1)
+        var si = 0
+        while (si < nsCount) {
+            let nsFam = servers[si * 3]
+            let nsW0 = servers[si * 3 + 1]
+            let nsW1 = servers[si * 3 + 2]
+            var attempt = 0
+            while (attempt < 2) {
+                let _r = cryptoRandom(idb as int, 2)
+                let id = (rawByteAtBuf(idb, 0) << 8) | rawByteAtBuf(idb, 1)
+                let qlen = dnsBuildQuery(host, hl, DNS_QTYPE_PTR, id, qbuf)
+                if (qlen < 0) {
+                    free(idb)
+                    return 0 - RESOLVE_NOT_FOUND
+                }
+                var rc = dnsQueryUdp(nsFam, nsW0, nsW1, qbuf, qlen, rbuf, DNS_UDP_BYTES, DNS_TIMEOUT_MS)
+                if (rc >= 12) {
+                    let rid = (rawByteAtBuf(rbuf, 0) << 8) | rawByteAtBuf(rbuf, 1)
+                    let flags = rawByteAtBuf(rbuf, 2)
+                    if (rid == id && (flags & 128) != 0) {
+                        if ((flags & 2) != 0) {
+                            rc = dnsQueryTcp(nsFam, nsW0, nsW1, qbuf, qlen, rbuf, DNS_TCP_BYTES, DNS_TIMEOUT_MS)
+                        }
+                        if (rc >= 12) {
+                            let rcode = rawByteAtBuf(rbuf, 3) & 15
+                            if (rcode == 0) {
+                                let n = dnsParsePtr(rbuf, rc, out, cap)
+                                free(idb)
+                                if (n >= 0) {
+                                    return n
+                                }
+                                return 0 - RESOLVE_NOT_FOUND
+                            } else if (rcode == 3) {
+                                free(idb)
+                                return 0 - RESOLVE_NOT_FOUND
+                            } else {
+                                lastErr = 0 - RESOLVE_TRY_AGAIN
+                            }
+                        } else if (rc < 0) {
+                            lastErr = rc
+                        }
+                    }
+                } else if (rc < 0) {
+                    lastErr = rc
+                }
+                attempt = attempt + 1
+            }
+            si = si + 1
+        }
+        free(idb)
+        return lastErr
+    }
+}
+
+/// Resolve a non-local name through `/etc/resolv.conf`. The answer cache is
+/// checked first. A name with fewer dots than `ndots` is tried with each
+/// search domain before the absolute name; a name at or above the threshold
+/// is tried absolute first. A trailing dot means absolute only.
+fn dnsResolve(host: *int, hl: int, fam: int, out: *int, max: int) -> int {
+    unsafe {
+        let cached = dnsCacheLookup(host, hl, fam, out, max)
+        if (cached > 0) {
+            return cached
+        }
+        let servers = alloc(int, DNS_MAX_SERVERS * 3)
+        let (nsCount, search, ndots) = dnsReadConfig(servers)
+        if (nsCount <= 0) {
+            free(servers)
+            return 0 - RESOLVE_TRY_AGAIN
+        }
+
+        let qn = alloc(int, 32) as int
+        var qlen = hl
+        var trailing = false
+        if (hl > 0 && rawByteAtBuf(host, hl - 1) == 46) {
+            trailing = true
+            qlen = hl - 1
+        }
+        if (qlen <= 0 || qlen > 253) {
+            free(qn as *int)
+            free(servers)
+            return 0 - RESOLVE_NOT_FOUND
+        }
+        var dots = 0
+        var i = 0
+        while (i < qlen) {
+            let ch = rawByteAtBuf(host, i)
+            putRawByte(qn as *int, i, ch)
+            if (ch == 46) {
+                dots = dots + 1
+            }
+            i = i + 1
+        }
+
+        // Candidate 0 is the name as written. The rest are search-domain
+        // expansions, capped so a long search list cannot stall a lookup.
+        let cand = alloc(int, 7 * 32) as int
+        var lens = List<int>()
+        var j = 0
+        while (j < qlen) {
+            putRawByte(cand as *int, j, rawByteAtBuf(qn as *int, j))
+            j = j + 1
+        }
+        lens.push(qlen)
+        var order = List<int>()
+        order.push(0)
+        if (!trailing) {
+            let sl = bytes(search)
+            var p = 0
+            var added = 0
+            while (p < len(sl) && added < 6) {
+                var qe = p
+                while (qe < len(sl) && (sl[qe] as int) != 10) {
+                    qe = qe + 1
+                }
+                let dlen = qe - p
+                if (dlen > 0 && qlen + 1 + dlen <= 253) {
+                    let base = (added + 1) * 256
+                    var k = 0
+                    while (k < qlen) {
+                        putRawByte(cand as *int, base + k, rawByteAtBuf(qn as *int, k))
+                        k = k + 1
+                    }
+                    putRawByte(cand as *int, base + qlen, 46)
+                    k = 0
+                    while (k < dlen) {
+                        putRawByte(cand as *int, base + qlen + 1 + k, sl[p + k] as int)
+                        k = k + 1
+                    }
+                    lens.push(qlen + 1 + dlen)
+                    order.push(added + 1)
+                    added = added + 1
+                }
+                p = qe + 1
+            }
+            if (dots < ndots) {
+                // Search first: move candidate 0 to the end.
+                var reordered = List<int>()
+                var oi = 1
+                while (oi < len(order)) {
+                    reordered.push(order[oi])
+                    oi = oi + 1
+                }
+                reordered.push(0)
+                order = reordered
+            }
+        }
+
+        var sawNoData = false
+        var sawNotFound = false
+        var sawTransport = false
+        var lastErr = 0 - RESOLVE_TRY_AGAIN
+        var ci = 0
+        while (ci < len(order)) {
+            let idx = order[ci]
+            let nl = lens[idx]
+            let np = (cand + idx * 256) as *int
+            var ttl = -1
+            let r = dnsLookupName(servers, nsCount, np, nl, fam, out, max, &ttl)
+            if (r > 0) {
+                if (ttl > 86400) {
+                    ttl = 86400
+                }
+                dnsCacheStore(host, hl, fam, out, r, ttl)
+                free(cand as *int)
+                free(qn as *int)
+                free(servers)
+                return r
+            }
+            if (r == 0 - RESOLVE_NO_DATA) {
+                sawNoData = true
+            } else if (r == 0 - RESOLVE_NOT_FOUND) {
+                sawNotFound = true
+            } else {
+                sawTransport = true
+                lastErr = r
+            }
+            ci = ci + 1
+        }
+        free(cand as *int)
+        free(qn as *int)
+        free(servers)
+        if (sawNoData) {
+            return 0 - RESOLVE_NO_DATA
+        }
+        if (sawNotFound && !sawTransport) {
+            return 0 - RESOLVE_NOT_FOUND
+        }
+        return lastErr
+    }
+}
+
 /// Resolve `hostBuf` to at most `max` entries of 3 words (family, w0, w1).
 ///
-/// There is no resolver library in this image, so only deterministic local
-/// forms are answered: a dotted quad, or `localhost` (which also has an IPv6
-/// form). Numeric IPv6 never reaches here because `std.net` parses it first.
+/// Numeric IPv4 and `localhost` are answered without a query, then
+/// `/etc/hosts` is consulted, and only then the DNS stub resolver above.
+/// Numeric IPv6 never reaches here because `std.net` parses it first.
 fn netResolve(hostBuf: int, fam: int, out: int, max: int) -> int {
     if (max <= 0) {
         return 0
@@ -638,6 +2132,9 @@ fn netResolve(hostBuf: int, fam: int, out: int, max: int) -> int {
         var hl = 0
         while (hl < 254 && rawByteAtBuf(hp, hl) != 0) {
             hl = hl + 1
+        }
+        if (hl == 0 || hl > 253) {
+            return 0 - RESOLVE_NOT_FOUND
         }
         let meta = alloc(int, 4)
         let local = isLocalhost(hp, hl)
@@ -660,8 +2157,18 @@ fn netResolve(hostBuf: int, fam: int, out: int, max: int) -> int {
                 o[count * 3 + 2] = 1 << 56
                 count = count + 1
             }
+        } else {
+            count = dnsHostsLookup(hp, hl, fam, out as *int, max)
+            if (count < 0) {
+                count = 0 - RESOLVE_NO_DATA
+            } else if (count == 0) {
+                count = dnsResolve(hp, hl, fam, out as *int, max)
+            }
         }
         free(meta)
+        if (count < 0) {
+            return count
+        }
         if (count == 0) {
             return 0 - RESOLVE_NOT_FOUND
         }
@@ -669,9 +2176,34 @@ fn netResolve(hostBuf: int, fam: int, out: int, max: int) -> int {
     }
 }
 
-/// Reverse lookup needs the same missing resolver, so report not-found.
+/// Reverse lookup: `/etc/hosts` first, then a PTR query through the same
+/// nameservers. Returns the name length in `out` or a negative resolver code.
 fn netReverse(fam: int, w0: int, w1: int, out: int, cap: int) -> int {
-    return 0 - RESOLVE_NOT_FOUND
+    if (fam != DNS_FAMILY4 && fam != DNS_FAMILY6) {
+        return 0 - RESOLVE_NOT_FOUND
+    }
+    unsafe {
+        let hr = dnsHostsReverse(fam, w0, w1, out as *int, cap)
+        if (hr >= 0) {
+            return hr
+        }
+        let servers = alloc(int, DNS_MAX_SERVERS * 3)
+        let (nsCount, _, _) = dnsReadConfig(servers)
+        if (nsCount <= 0) {
+            free(servers)
+            return 0 - RESOLVE_TRY_AGAIN
+        }
+        let qname = alloc(int, 10)
+        let ql = dnsBuildPtrName(fam, w0, w1, qname)
+        let qbuf = alloc(int, (DNS_UDP_BYTES + 7) / 8)
+        let rbuf = alloc(int, (DNS_TCP_BYTES + 7) / 8)
+        let r = dnsTryPtr(servers, nsCount, qname, ql, out as *int, cap, qbuf, rbuf)
+        free(qbuf)
+        free(rbuf)
+        free(qname)
+        free(servers)
+        return r
+    }
 }
 
 /// Fill `n` bytes at `buf` from the OS CSPRNG. Returns 0 or -status.
