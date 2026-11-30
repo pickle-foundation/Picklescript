@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux x86-64 self-hosted toolchain on the 0.2 line: a freestanding ELF
   writer and linker, SysV x86-64 lowering, POSIX runtime backends over raw
   syscalls, and cross-building from Windows. Verified on Ubuntu 26.04 with no
-  C toolchain or libc: the cross-built compiler is 11,363,344 bytes, SHA-256
-  `6A6A62B63CBD62DFF7D5FDEA838FD35E17D9BD2E25823D2A3AAF95D78C6E9526`, and
+  C toolchain or libc: the cross-built compiler is 11,363,328 bytes,
+  SHA-256
+  `6BBB726F35161B1B70B643B8D306073133526DB9ADC4845FBDBD6AC57C8B6466`, and
   its self-rebuild is byte-identical. Not yet released or tagged.
 
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
@@ -29,9 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux AArch64 (ARM64) self-hosted toolchain: an AArch64 backend over the
   same IR, an AArch64 ELF writer and linker with native stubs, and
   `build --target linux-arm64` in both drivers. The cross-built compiler and
-  the compiler it builds from its own source are byte-identical (7,132,176
+  the compiler it builds from its own source are byte-identical (7,136,256
   bytes, SHA-256
-  `183C5276ECA09C32BCDACAB73CE8DE1896D1CF8514E2F49EE6217C375A467625`),
+  `FC3922A0C89BD41DF1D9B5A9D7FFD2D96453F20FBA42E32C15309BD2684DF2EB`),
   so ARM64 reaches its own fixed point. Verified under `qemu-aarch64` only.
 
 - `runtime.abi_sysno` now owns every Linux syscall number, argument shape and
