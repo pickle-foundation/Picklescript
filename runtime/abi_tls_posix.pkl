@@ -41,7 +41,8 @@ import { argvBlock, buildEnvBlock, resolveProgram } from runtime.abi_process
 import { cstrOf } from runtime.abi_cstr
 import { lockAcquire, lockRelease, worldAcquire, worldRelease } from runtime.abi_world
 import { sysTlsAlloc, sysTlsGet, sysTlsSet } from runtime.abi_sys
-import { AT_FDCWD, sysnoRead, sysnoWrite, sysnoClose, sysnoPipe2, sysnoSocketpair, sysnoFork, sysnoExecve, sysnoExit, sysnoDup2, sysnoWait4, sysnoKill, sysnoFcntl, sysnoSocket, sysnoConnect, sysnoBind, sysnoListen, sysnoAccept, sysnoShutdown, sysnoSendto, sysnoRecvfrom, sysnoUnlink, sysnoAccess, sysnoOpenat, sysnoClockGettime, sysnoNanosleep, sysnoPoll, sysnoGetsockopt, sysnoGettid } from runtime.abi_sysno
+import { AT_FDCWD, sysnoRead, sysnoWrite, sysnoClose, sysnoPipe2, sysnoSocketpair, sysnoFork, sysnoExecve, sysnoExit, sysnoDup2, sysnoWait4, sysnoKill, sysnoFcntl, sysnoSocket, sysnoConnect, sysnoBind, sysnoListen, sysnoAccept, sysnoShutdown, sysnoSendto, sysnoRecvfrom, sysnoUnlink, sysnoRmdir, sysnoMkdir, sysnoAccess, sysnoOpenat, sysnoClockGettime, sysnoNanosleep, sysnoPoll, sysnoGetsockopt } from runtime.abi_sysno
+import { cryptoRandom } from runtime.abi_crypto
 
 // ----------------------------------------------------------- constants
 
@@ -57,11 +58,15 @@ const F_SETFD: int = 2
 const F_SETFL: int = 4
 const FD_CLOEXEC: int = 1
 const O_NONBLOCK: int = 2048
-const O_WRONLY_CREAT_TRUNC: int = 577
-const CREATE_MODE: int = 438
+/// `O_WRONLY|O_CREAT|O_EXCL`: a private file is created only when the name is
+/// still free, so a preplanted symlink can never be followed.
+const O_WRONLY_CREAT_EXCL: int = 193
+const PRIVATE_DIR_MODE: int = 448
+const PRIVATE_FILE_MODE: int = 384
 const F_OK: int = 0
 const ENOENT: int = 2
 const EINTR: int = 4
+const EEXIST: int = 17
 const EAGAIN: int = 11
 const EPIPE: int = 32
 const ETIMEDOUT: int = 110
@@ -129,7 +134,8 @@ const ST_ERRDETAIL: int = 14
 const ST_ERRBUF: int = 15
 const ST_ERRLEN: int = 16
 const ST_SCRATCH: int = 17
-const ST_TOKEN: int = 18
+/// Private directory holding this session's socket and credential files.
+const ST_DIR: int = 18
 const ST_ROLE: int = 19
 const ST_VERIFY: int = 20
 const ST_PEM: int = 21
@@ -351,22 +357,58 @@ fn fdRecvSome(fd: int, buf: int, n: int) -> int {
 
 // --------------------------------------------------------------- state setup
 
-var tlsTokenCounter: int = 0
-var tlsTokenLock: int = 0
-
-fn nextToken() -> int {
-    unsafe {
-        lockAcquire((&tlsTokenLock) as int)
-        let c = tlsTokenCounter
-        tlsTokenCounter = c + 1
-        lockRelease((&tlsTokenLock) as int)
-        let t = sysnoGettid() & 1048575
-        return t * 4096 + (c & 4095)
+/// Lowercase hex digit for a nibble.
+fn hexNibble(v: int) -> int {
+    if (v < 10) {
+        48 + v
+    } else {
+        87 + v
     }
 }
 
-fn tempPath(suffix: string) -> string {
-    return "/tmp/pk" + str(nextToken()) + suffix
+/// Create a fresh 0700 directory under `/tmp` whose name comes from the
+/// CSPRNG. Random names remove the preplanting window the old TID+counter
+/// scheme left open, and the 0700 mode keeps other users out of it even
+/// before the credential files inside are unlinked.
+///
+/// The directory basename stays at 20 bytes because `openssl s_server -unix`
+/// rejects longer paths (its AF_UNIX address parser has a small fixed buffer),
+/// and the socket inside is named `s` or `c` for the same reason. The PEM and
+/// PFX names are not passed to `-unix`, so they can keep their descriptive
+/// names.
+fn tempDir() -> string {
+    unsafe {
+        let buf = alloc(int, 1)
+        var tries = 0
+        while (tries < 32) {
+            zeroWords(buf, 1)
+            if (cryptoRandom(buf as int, 8) != 0) {
+                free(buf)
+                return ""
+            }
+            var name = "/tmp/pkl-"
+            var i = 0
+            while (i < 8) {
+                let b = rawByteAt(buf, i)
+                name = name + str(hexNibble(b >> 4) as char) + str(hexNibble(b & 15) as char)
+                i = i + 1
+            }
+            let c = pathToC(name)
+            let rc = sysnoMkdir(c as int, PRIVATE_DIR_MODE)
+            free(c)
+            if (rc == 0) {
+                free(buf)
+                return name
+            }
+            if (rc != 0 - EEXIST) {
+                free(buf)
+                return ""
+            }
+            tries = tries + 1
+        }
+        free(buf)
+        return ""
+    }
 }
 
 fn pathToC(path: string) -> *int {
@@ -1015,9 +1057,12 @@ fn serverHandshake(s: *int) -> int {
 
 // ---------------------------------------------------------------- PKCS#12
 
+/// Create `pathC` exclusively with mode 0600 and write `data` into it. `O_EXCL`
+/// means an existing name, including a symlink someone else planted, fails the
+/// open instead of being followed.
 fn fileWrite(pathC: *int, data: int, n: int) -> bool {
     unsafe {
-        let fd = sysnoOpenat(AT_FDCWD, pathC as int, O_WRONLY_CREAT_TRUNC, CREATE_MODE)
+        let fd = sysnoOpenat(AT_FDCWD, pathC as int, O_WRONLY_CREAT_EXCL, PRIVATE_FILE_MODE)
         if (fd < 0) {
             return false
         }
@@ -1039,12 +1084,26 @@ fn fileWrite(pathC: *int, data: int, n: int) -> bool {
     }
 }
 
-fn convertPfx(s: *int, pfx: int, pfxLen: int, password: string, pemPath: string) -> int {
+/// Create an empty 0600 file so `openssl pkcs12 -out` truncates that private
+/// inode instead of creating the PEM with the caller's default mode.
+fn fileCreatePrivate(pathC: *int) -> bool {
     unsafe {
-        let pfxPath = tempPath(".pfx")
+        let fd = sysnoOpenat(AT_FDCWD, pathC as int, O_WRONLY_CREAT_EXCL, PRIVATE_FILE_MODE)
+        if (fd < 0) {
+            return false
+        }
+        return sysnoClose(fd) == 0
+    }
+}
+
+fn convertPfx(s: *int, pfx: int, pfxLen: int, password: string, pfxPath: string, pemPath: string) -> int {
+    unsafe {
         let pfxC = pathToC(pfxPath)
         let pemC = pathToC(pemPath)
         var ok = fileWrite(pfxC, pfx, pfxLen)
+        if (ok) {
+            ok = fileCreatePrivate(pemC)
+        }
         if (!ok) {
             let _ = sysnoUnlink(pfxC as int)
             free(pfxC)
@@ -1075,17 +1134,30 @@ fn convertPfx(s: *int, pfx: int, pfxLen: int, password: string, pemPath: string)
                 case _ -> {}
             }
         }
-        let existed = sysnoAccess(pemC as int, F_OK) == 0
         let _ = sysnoUnlink(pfxC as int)
         free(pfxC)
-        free(pemC)
 
         var good = 0
         if (let some(c) = code) {
-            if (c == 0 && existed) {
-                good = 1
+            if (c == 0) {
+                let fd = sysnoOpenat(AT_FDCWD, pemC as int, 0, 0)
+                if (fd >= 0) {
+                    let one = alloc(int, 1)
+                    zeroWords(one, 1)
+                    var n = sysnoRead(fd, one as int, 1)
+                    while (n == 0 - EINTR) {
+                        n = sysnoRead(fd, one as int, 1)
+                    }
+                    free(one)
+                    let _ = sysnoClose(fd)
+                    if (n > 0) {
+                        good = 1
+                    }
+                }
             }
         }
+        free(pemC)
+
         if (good == 0) {
             setErr(s, TLS_STAGE_CREDENTIALS, 0, TLS_CRED_DETAIL_IMPORT)
             return -1
@@ -1130,7 +1202,14 @@ fn waitAccept(s: *int, listener: int, deadline: int) -> int {
 
 fn clientStart(s: *int, host: string, verify: int) -> int {
     unsafe {
-        let sockPath = tempPath(".sock")
+        let dir = tempDir()
+        if (dir == "") {
+            setErr(s, TLS_STAGE_ALLOC, 0, 0)
+            return -1
+        }
+        let dirC = pathToC(dir)
+        s[ST_DIR] = dirC as int
+        let sockPath = dir + "/c"
         let skC = pathToC(sockPath)
         let listener = makeUnixListener(sockPath)
         if (listener < 0) {
@@ -1206,15 +1285,23 @@ fn tlsClientConnect(sock: int, host: string, verify: int) -> int {
 
 fn serverStart(s: *int, pfx: int, pfxLen: int, password: string) -> int {
     unsafe {
-        let sockPath = tempPath(".sock")
-        let pemPath = tempPath(".pem")
+        let dir = tempDir()
+        if (dir == "") {
+            setErr(s, TLS_STAGE_CREDENTIALS, 0, TLS_CRED_DETAIL_ACQUIRE)
+            return -1
+        }
+        let dirC = pathToC(dir)
+        s[ST_DIR] = dirC as int
+        let sockPath = dir + "/s"
+        let pemPath = dir + "/cert.pem"
+        let pfxPath = dir + "/in.pfx"
         let skC = pathToC(sockPath)
         let pemC = pathToC(pemPath)
         s[ST_SOCKPATH] = skC as int
         s[ST_PEM] = pemC as int
         let _ = sysnoUnlink(skC as int)
 
-        if (convertPfx(s, pfx, pfxLen, password, pemPath) != 0) {
+        if (convertPfx(s, pfx, pfxLen, password, pfxPath, pemPath) != 0) {
             return -1
         }
 
@@ -1550,6 +1637,12 @@ fn freeState(s: *int) {
             let _ = sysnoUnlink(pem as int)
             free(pem)
             s[ST_PEM] = 0
+        }
+        let dir = s[ST_DIR] as *int
+        if (dir != 0 as *int) {
+            let _ = sysnoRmdir(dir as int)
+            free(dir)
+            s[ST_DIR] = 0
         }
 
         let pb = s[ST_PLAINBUF] as *int

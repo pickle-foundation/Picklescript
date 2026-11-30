@@ -79,6 +79,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The POSIX TLS server put its PKCS#12 import and PEM in predictable `/tmp`
+  names, opened the PFX 0666, and left the PEM until close. Each session now
+  gets a CSPRNG-named 0700 directory, the PFX and PEM are created exclusively
+  with 0600, and the directory is removed when the session closes.
+
+- ZIP validation checked each member against the per-member limit but never the
+  archive total, so five 64 MiB members could inflate 320 MiB despite the
+  documented 256 MiB cap. `zipMembersSafe` now sums the central-directory
+  uncompressed sizes and rejects the whole archive before extraction.
+
 - AArch64 integer comparisons used the float condition codes, so `<` and `<=`
   against a negative value behaved like an unsigned compare and loops such as
   `while (i < 0)` never ran. Float compares keep the `MI`/`LS` tests that
