@@ -12,15 +12,17 @@ module compiler.package_test
 // deterministic: an extra request would leave a worker waiting, and a missing
 // one would surface as a short read.
 
-import { LockEntry, Project, Registry, Selection, Url, VersionInfo, ConstraintSet, absolutePath, buildConstraintSet, constraintHasPre, constraintKey, constraintsSignature, ensureDir, extractArchive, fetchFollow, hexBytes, indexOfText, installDirRel, installEntry, installedCrate, joinConstraints, joinPath, lockGraphOk, lockReachable, lockText, manifestRemoveDependency, manifestSetDependency, moduleCollides, moduleNameFor, normalizeIntegrity, parseLock, parseManifest, parseUrl, pathWithQuery, pinAddedConstraint, redirectAllowed, removeTree, replaceText, resolveDependencies, resolveLocation, safeArchiveMember, secureUrl, selectVersion, sha256Text, stripCredentials, tarCommand, trimText, versionSatisfies, workspaceText } from cli.package
+import { LockEntry, Project, Registry, Selection, Url, VersionInfo, ConstraintSet, absolutePath, buildConstraintSet, constraintHasPre, constraintKey, constraintsSignature, ensureDir, extractArchive, fetchFollow, hexBytes, indexOfText, installDirRel, installEntry, installedCrate, joinConstraints, joinPath, lockGraphOk, lockReachable, lockText, manifestRemoveDependency, manifestSetDependency, moduleCollides, moduleNameFor, normalizeIntegrity, parseLock, parseManifest, parseUrl, pathWithQuery, pinAddedConstraint, redirectAllowed, removeTree, replaceText, resolveDependencies, resolveLocation, safeArchiveMember, secureUrl, selectVersion, sha256Text, stripCredentials, trimText, versionSatisfies, workspaceText } from cli.package
 import { TcpListener } from std.net
 import { HttpRequest, HttpResponse, HttpServer } from std.net.http
+import { inflate, zipStore, zipExtract, zipMembersSafe } from cli.zip
 import { Proc } from std.process
 import { Task, spawn } from std.thread
 // The test binary exercises the HTTP client, which uses interface dispatch, and
 // writes archives through the stream surface. With the runtime archive gone
 // these bodies are activated by import, exactly as they are in the release CLI.
 import { abiClassAddInterface } from runtime.abi_classpred
+import { abiIsDirLink } from runtime.abi_fs
 import { abiStreamOpenAppend } from runtime.abi_stream
 import { SYS_PLATFORM } from runtime.abi_sys
 
@@ -801,15 +803,9 @@ test fn install_entry_downloads_extracts_and_reuses_the_cache() {
 
     // Build a GitHub-style archive with one top-level directory; extraction
     // strips that component, leaving `pickle_uuid.pkl` at the install root.
-    let src = scratch("install-src")
-    let _ = removeTree(src)
-    let _ = ensureDir(joinPath(src, "rootdir"))
-    let _ = write_file(joinPath(src, "rootdir/pickle_uuid.pkl"), "fn hello() -> int { 1 }\n")
-    let zipPath = joinPath(scratch("install-archive"), "pkg.zip")
-    let tar = tarCommand()
-    let r = Proc([tar, "-a", "-c", "-f", zipPath, "-C", src, "rootdir"]).run()
-    assert(r.ok(), "tar could not create the test archive: " + r.stderr())
-    let blob = bytes(read_file(zipPath) ?? "")
+    var entries = List<(string, List<byte>)>()
+    entries.push(("rootdir/pickle_uuid.pkl", bytes("fn hello() -> int { 1 }\n")))
+    let blob = zipStore(entries)
     let digest = sha256Text(blob)
 
     match (TcpListener.bind("127.0.0.1", 0)) {
@@ -856,6 +852,83 @@ test fn install_entry_downloads_extracts_and_reuses_the_cache() {
     }
 }
 
+fn asByteList(vals: List<int>) -> List<byte> {
+    var out = List<byte>()
+    for (v in vals) {
+        out.push(v as byte)
+    }
+    out
+}
+
+fn bytesEqual(a: List<byte>, b: List<byte>) -> bool {
+    if (len(a) != len(b)) {
+        return false
+    }
+    var i = 0
+    while (i < len(a)) {
+        if ((a[i] as int) != (b[i] as int)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+test fn inflate_handles_stored_fixed_and_dynamic_blocks() {
+    // Fixed Huffman, one literal `A` then end-of-block.
+    let fixed = asByteList([0x73, 0x04, 0x00])
+    match (inflate(fixed, 1)) {
+        case some(out) -> {
+            expect(len(out)).toBe(1)
+            expect(out[0] as int).toBe(65)
+        }
+        case none -> assert(false, "fixed deflate block did not inflate")
+    }
+    // Dynamic Huffman, produced by a standard compressor.
+    let dyn = asByteList([0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0x48, 0x49, 0x4D, 0xCB, 0x49, 0x2C, 0x49, 0x05, 0x00])
+    match (inflate(dyn, 13)) {
+        case some(out) -> expect(bytesEqual(out, bytes("hello deflate"))).toBe(true)
+        case none -> assert(false, "dynamic deflate block did not inflate")
+    }
+    // A long back-reference run.
+    let run = asByteList([0x4B, 0x4C, 0x4A, 0x4E, 0x1C, 0x45, 0xA3, 0x88, 0xDA, 0x08, 0x00])
+    match (inflate(run, 600)) {
+        case some(out) -> {
+            expect(len(out)).toBe(600)
+            expect(out[0] as int).toBe(97)
+            expect(out[599] as int).toBe(99)
+        }
+        case none -> assert(false, "back-reference run did not inflate")
+    }
+}
+
+test fn zip_reader_strips_one_shared_directory_and_normalizes_backslashes() {
+    var entries = List<(string, List<byte>)>()
+    entries.push(("root\\hello.txt", bytes("hello")))
+    entries.push(("root\\sub\\nested.txt", bytes("nested")))
+    let data = zipStore(entries)
+    expect(zipMembersSafe(data)).toBe(true)
+    let dir = scratch("zip-extract")
+    let _ = removeTree(dir)
+    let _ = ensureDir(dir)
+    expect(zipExtract(data, dir)).toBe(true)
+    expect(read_file(joinPath(dir, "hello.txt")) ?? "").toBe("hello")
+    expect(read_file(joinPath(dir, "sub/nested.txt")) ?? "").toBe("nested")
+    let _ = removeTree(dir)
+}
+
+test fn zip_reader_refuses_traversal_absolute_and_duplicate_members() {
+    var escape = List<(string, List<byte>)>()
+    escape.push(("root/../../evil.txt", bytes("x")))
+    expect(zipMembersSafe(zipStore(escape))).toBe(false)
+    var absolute = List<(string, List<byte>)>()
+    absolute.push(("/evil.txt", bytes("x")))
+    expect(zipMembersSafe(zipStore(absolute))).toBe(false)
+    var dupe = List<(string, List<byte>)>()
+    dupe.push(("root/readme.txt", bytes("a")))
+    dupe.push(("root/README.txt", bytes("b")))
+    expect(zipMembersSafe(zipStore(dupe))).toBe(false)
+}
 test fn archive_members_must_stay_beneath_the_root() {
     expect(safeArchiveMember("rootdir/pickle_uuid.pkl")).toBe(true)
     expect(safeArchiveMember("./rootdir/pickle_uuid.pkl")).toBe(true)
@@ -876,11 +949,10 @@ test fn extract_archive_refuses_an_absolute_member() {
     let _ = ensureDir(dir)
     let payload = joinPath(dir, "payload.txt")
     let _ = write_file(payload, "pwned")
-    let evil = joinPath(dir, "evil.tar")
-    // `-P` preserves the absolute member name, which is exactly the shape the
-    // extractor has to refuse before it writes anything.
-    let r = Proc([tarCommand(), "-P", "-c", "-f", evil, payload]).run()
-    assert(r.ok(), "tar could not create the test archive: " + r.stderr())
+    let evil = joinPath(dir, "evil.zip")
+    var entries = List<(string, List<byte>)>()
+    entries.push(("/payload.txt", bytes("pwned")))
+    let _ = write_file(evil, str(zipStore(entries)))
     let dest = joinPath(dir, "dest")
     expect(extractArchive(evil, dest)).toBe(false)
     expect(file_exists(payload)).toBe(true)
@@ -909,6 +981,13 @@ test fn remove_tree_unlinks_directory_links_without_following_them() {
         made = r.ok()
     }
     assert(made, "could not create a directory link for the test")
+
+    // A real directory must not be mistaken for a link. The POSIX check uses
+    // O_DIRECTORY|O_NOFOLLOW, whose bits differ between x86-64 and AArch64; a
+    // wrong O_NOFOLLOW makes every directory look like a link and breaks
+    // removeTree on any non-empty tree.
+    expect(abiIsDirLink(joinPath(tree, "sub"))).toBe(false)
+    expect(abiIsDirLink(link)).toBe(true)
 
     expect(removeTree(tree)).toBe(true)
     // The link was removed, but the directory it pointed at was not walked.

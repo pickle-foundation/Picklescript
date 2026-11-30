@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux x86-64 self-hosted toolchain on the 0.2 line: a freestanding ELF
   writer and linker, SysV x86-64 lowering, POSIX runtime backends over raw
   syscalls, and cross-building from Windows. Verified on Ubuntu 26.04 with no
-  C toolchain or libc: the cross-built compiler is 10,335,168 bytes, SHA-256
-  `B89CAECEF021A6D1F5974C259B31790846666C90094C87BD95096C6E031D2237`, and
+  C toolchain or libc: the cross-built compiler is 11,363,344 bytes, SHA-256
+  `6A6A62B63CBD62DFF7D5FDEA838FD35E17D9BD2E25823D2A3AAF95D78C6E9526`, and
   its self-rebuild is byte-identical. Not yet released or tagged.
 
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
@@ -29,15 +29,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux AArch64 (ARM64) self-hosted toolchain: an AArch64 backend over the
   same IR, an AArch64 ELF writer and linker with native stubs, and
   `build --target linux-arm64` in both drivers. The cross-built compiler and
-  the compiler it builds from its own source are byte-identical (6,124,480
+  the compiler it builds from its own source are byte-identical (7,132,176
   bytes, SHA-256
-  `C81E948B3F2922DDDE04B56C23F3632CDBF8683C15DB059CAED5785D1FA4C27C`),
+  `183C5276ECA09C32BCDACAB73CE8DE1896D1CF8514E2F49EE6217C375A467625`),
   so ARM64 reaches its own fixed point. Verified under `qemu-aarch64` only.
 
 - `runtime.abi_sysno` now owns every Linux syscall number, argument shape and
   arch-specific open flag, with separate x86-64 and AArch64 bodies. A module
   may also ship as `<name>_<platform>_<arch>.pkl`, and `runtime.abi_sys`
   exports `SYS_ARCH` so the CLI can default to the host's instruction set.
+
+- Full `pklc` command parity on Windows x64, Linux x86-64, and Linux AArch64.
+  The POSIX front end now provides `run`, `build` (including `--target win`),
+  `check`, `new`, `test`, the package commands, and the diagnostics. Platform
+  bodies live in loader-selected `cli/env_*` and `cli/testlane_*` modules, and
+  `cli/host_*` exposes `IS_POSIX` as a compile-time constant.
+
+- In-process ZIP extraction in `cli/zip.pkl`: central-directory parsing, stored
+  and deflated members, CRC-32 verification, one-directory stripping, and
+  normalization of backslashes and leading `./` in member names. Extraction
+  rejects absolute names, `..`, duplicates, symlinks, and oversized archives.
+  Package installs no longer call `tar.exe`.
+
+- POSIX TLS in `runtime/abi_tls_posix.pkl`: an `openssl` CLI bridge over a Unix
+  socket pair with `fork`/`execve` and a single-threaded `poll` relay. `std.tls`
+  and HTTPS registries work on Linux x86-64 and AArch64, with certificate
+  verification on by default and the verify detail carried in `NetError.code`.
+
+- `pklc test` builds native harnesses on Linux: the POSIX test lane selects the
+  AArch64 backend, ELF writer, and linker on AArch64, writes harnesses without
+  an `.exe` suffix, and marks them 0755 with `fchmodat`. `pklc build` also
+  marks Linux executables 0755.
 
 ### Changed
 
@@ -65,6 +87,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `list_dir` on AArch64 opened directories with the x86-64 `O_DIRECTORY`
   value (`0x10000`), which is `O_DIRECT` on that architecture; every listing
   failed with `EINVAL`. The flag now comes from the per-arch syscall seam.
+
+- AArch64 `O_NOFOLLOW` also came from the x86-64 value (`0x20000`), which is
+  `O_DIRECT` on AArch64. `abiIsDirLink` then treated every real directory as a
+  link, so `removeTree` failed on non-empty trees and a cached package install
+  could not replace its old directory. Both open flags now come from the
+  selected `runtime.abi_sysno` body.
+
+- ELF and COFF objects now pad every global slot to eight bytes. A one-byte
+  `bool` initializer in `cli/package.pkl` had misaligned later globals; the
+  first AArch64 `ldaxr`/`stlxr` on an odd address raised SIGBUS. A regression
+  test checks the emitted data layout.
+
+- Building the Windows driver failed after the package helpers moved into
+  `cli/package.pkl`: `cli/pklc.pkl` used `lowerText` and the `*Text` string
+  helpers without importing them. The import list now covers every helper it
+  calls.
 
 - AArch64 `thread_spawn` passed the closure environment in `x1` while the
   closure reads it from `x0`, so the first spawn segfaulted. The clone stub
