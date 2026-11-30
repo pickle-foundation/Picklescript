@@ -1,0 +1,432 @@
+// Pickle Workbench - reports, tables, CSV, and the text digest.
+//
+// Everything here reads a Backlog and returns a string; the CLI decides where
+// it goes. The report path deliberately touches the text, CSV, and statistics
+// modules so the app is also a realistic integration test.
+
+module workbench.analysis
+
+import { WorkItem, Epic, Backlog, Priority, Status, Counts, ItemList, priorityName, statusName } from workbench.model
+import { stringify as csvStringify, parse as csvParse } from std.encoding.csv
+import { Timestamp } from std.time
+import { padRight, truncate } from std.text.format
+import { tokens, topWords, wordCount, uniqueSorted, normalizeSpace, WordCount } from std.text.words
+import { slugify } from std.text.slug
+import { toSnake, toKebab, toCamel, toPascal, toConstant, toTitle } from std.text.casing
+import { distance } from std.text.levenshtein
+import { diffLines, formatDiff } from std.text.diff
+import { fill } from std.text.wrap
+import { render } from std.text.template
+import { escape as htmlEscape, unescape as htmlUnescape, stripTags } from std.text.html
+import { parse as parseDuration, describe as describeDuration } from std.text.duration
+import { compile as regexCompile } from std.text.regex
+import { mean, median, stddev, minOf, maxOf } from std.math.statistics
+import { StringBuilder } from std.text.stringbuilder
+
+/// A tag and its occurrence count. Sorting is explicit because List.sort only
+/// orders scalar elements.
+class TagCount {
+    var tag: string
+    var count: int
+
+    constructor(tag: string, count: int) {
+        this.tag = tag
+        this.count = count
+    }
+}
+
+fn humanDuration(minutes: int) -> string {
+    let h = minutes / 60
+    let m = minutes % 60
+    if (h > 0) {
+        str(h) + "h " + str(m) + "m"
+    } else {
+        str(m) + "m"
+    }
+}
+
+fn humanDate(ms: int) -> string {
+    Timestamp.fromMillis(ms).format()
+}
+
+fn percent(part: int, whole: int) -> string {
+    if (whole <= 0) {
+        return "0%"
+    }
+    let p = (part as float) * 100.0 / (whole as float)
+    str(p) + "%"
+}
+
+/// Sort tags by count descending, then name ascending.
+fn sortedTags(counts: Counts) -> List<TagCount> {
+    var all = List<TagCount>()
+    for ((tag, count) in counts) {
+        all.push(TagCount(tag, count))
+    }
+    var i = 1
+    while (i < len(all)) {
+        let current = all[i]
+        var j = i - 1
+        while (j >= 0 && (all[j].count < current.count || (all[j].count == current.count && all[j].tag > current.tag))) {
+            all[j + 1] = all[j]
+            j = j - 1
+        }
+        all[j + 1] = current
+        i = i + 1
+    }
+    all
+}
+
+fn topTags(counts: Counts, n: int) -> List<TagCount> {
+    let all = sortedTags(counts)
+    if (n <= 0) {
+        return List<TagCount>()
+    }
+    if (len(all) > n) {
+        return all.slice(0, n)
+    }
+    all
+}
+
+/// A fixed-width table. The last column is padded too, so every line has the
+/// same byte length; that makes diffing two reports pleasant.
+fn renderTable(rows: List<List<string>>) -> string {
+    if (len(rows) == 0) {
+        return ""
+    }
+    var cols = 0
+    for (row in rows) {
+        if (len(row) > cols) {
+            cols = len(row)
+        }
+    }
+    var widths = List<int>()
+    var c = 0
+    while (c < cols) {
+        widths.push(0)
+        c = c + 1
+    }
+    for (row in rows) {
+        var i = 0
+        while (i < cols) {
+            if (i < len(row)) {
+                let w = row[i].len()
+                if (w > widths[i]) {
+                    widths[i] = w
+                }
+            }
+            i = i + 1
+        }
+    }
+    let sb = StringBuilder()
+    for (row in rows) {
+        var i = 0
+        while (i < cols) {
+            var cell = ""
+            if (i < len(row)) {
+                cell = row[i]
+            }
+            sb.append(cell.padEnd(widths[i] + 2, " "))
+            i = i + 1
+        }
+        sb.append("\n")
+    }
+    sb.toString()
+}
+
+fn summaryRows(backlog: Backlog) -> List<List<string>> {
+    var rows = List<List<string>>()
+    rows.push(["id", "status", "priority", "estimate", "spent", "title"])
+    for (item in backlog.items) {
+        rows.push([str(item.id), statusName(item.status), priorityName(item.priority),
+                   str(item.estimate), str(item.spent), truncate(item.title, 42)])
+    }
+    rows
+}
+
+fn renderSummary(backlog: Backlog) -> string {
+    let sb = StringBuilder()
+    sb.append("Pickle Workbench - " + str(backlog.size()) + " items\n")
+    sb.append("========================================\n\n")
+    sb.append(renderTable(summaryRows(backlog)))
+    sb.append("\n")
+
+    let status = backlog.statusCounts()
+    var statusRows = List<List<string>>()
+    statusRows.push(["status", "count"])
+    statusRows.push(["todo", str(status.getOr("todo", 0))])
+    statusRows.push(["doing", str(status.getOr("doing", 0))])
+    statusRows.push(["done", str(status.getOr("done", 0))])
+    sb.append("By status\n")
+    sb.append(renderTable(statusRows))
+
+    let prio = backlog.priorityCounts()
+    var prioRows = List<List<string>>()
+    prioRows.push(["priority", "count"])
+    prioRows.push(["low", str(prio.getOr("low", 0))])
+    prioRows.push(["normal", str(prio.getOr("normal", 0))])
+    prioRows.push(["high", str(prio.getOr("high", 0))])
+    prioRows.push(["critical", str(prio.getOr("critical", 0))])
+    sb.append("\nBy priority\n")
+    sb.append(renderTable(prioRows))
+
+    let tags = topTags(backlog.tagCounts(), 8)
+    if (len(tags) > 0) {
+        var tagRows = List<List<string>>()
+        tagRows.push(["tag", "items"])
+        for (t in tags) {
+            tagRows.push([t.tag, str(t.count)])
+        }
+        sb.append("\nTop tags\n")
+        sb.append(renderTable(tagRows))
+    }
+
+    let estimate = backlog.totalEstimate()
+    let spent = backlog.totalSpent()
+    let remaining = estimate - spent
+    sb.append("\nTotals\n")
+    sb.append("  estimate   " + humanDuration(estimate) + "\n")
+    sb.append("  spent      " + humanDuration(spent) + "\n")
+    sb.append("  remaining  " + humanDuration(remaining) + "\n")
+    sb.append("  completion " + percent(spent, estimate) + "\n")
+    sb.append("  weighted   " + str(backlog.weightedLoad()) + "\n")
+    sb.append("  open       " + str(len(backlog.openItems())) + " of " + str(backlog.size()) + "\n")
+    sb.toString()
+}
+
+/// Statistics over the spent minutes of every item, using std.math.statistics.
+fn renderStats(backlog: Backlog) -> string {
+    var values = List<float>()
+    for (item in backlog.items) {
+        values.push(item.spent as float)
+    }
+    let sb = StringBuilder()
+    sb.append("Spent statistics (minutes)\n")
+    if (len(values) == 0) {
+        sb.append("  no items\n")
+        return sb.toString()
+    }
+    sb.append("  mean    " + str(mean(values).unwrapOr(0.0)) + "\n")
+    sb.append("  median  " + str(median(values).unwrapOr(0.0)) + "\n")
+    sb.append("  stddev  " + str(stddev(values).unwrapOr(0.0)) + "\n")
+    sb.append("  min     " + str(minOf(values).unwrapOr(0.0)) + "\n")
+    sb.append("  max     " + str(maxOf(values).unwrapOr(0.0)) + "\n")
+    sb.toString()
+}
+
+/// The text digest exercises words, casing, slug, diff, wrap, template, html,
+/// duration, and regex in one pass over the ledger's prose.
+fn digest(backlog: Backlog) -> string {
+    var corpus = ""
+    for (item in backlog.items) {
+        corpus = corpus + item.title + " " + item.notes + " "
+    }
+    let words = tokens(corpus)
+    let top = topWords(words, 5)
+    let sb = StringBuilder()
+    sb.append("Text digest\n")
+    sb.append("  words       " + str(wordCount(corpus)) + "\n")
+    sb.append("  unique      " + str(len(uniqueSorted(words))) + "\n")
+    sb.append("  normalized  " + truncate(normalizeSpace(corpus), 60) + "\n")
+    if (len(top) > 0) {
+        sb.append("  top words   ")
+        var first = true
+        for (w in top) {
+            if (!first) {
+                sb.append(", ")
+            }
+            sb.append(w.word + "=" + str(w.count))
+            first = false
+        }
+        sb.append("\n")
+    }
+
+    let sample = "Pickle Workbench turns notes into a plan"
+    sb.append("  slug        " + slugify(sample) + "\n")
+    sb.append("  snake       " + toSnake(sample) + "\n")
+    sb.append("  kebab       " + toKebab(sample) + "\n")
+    sb.append("  camel       " + toCamel(sample) + "\n")
+    sb.append("  pascal      " + toPascal(sample) + "\n")
+    sb.append("  constant    " + toConstant(sample) + "\n")
+    sb.append("  title       " + toTitle(sample) + "\n")
+    sb.append("  distance    kitten -> sitting = " + str(distance("kitten", "sitting")) + "\n")
+
+    let before = "alpha\nbeta\ngamma"
+    let after = "alpha\nbeta changed\ngamma\ndelta"
+    sb.append("  diff\n")
+    for (line in formatDiff(diffLines(before, after)).splitLines()) {
+        sb.append("    " + line + "\n")
+    }
+
+    sb.append("  wrapped\n")
+    for (line in fill("A small ledger app that exercises the language, the standard library, and the runtime in one runnable tour.", 58).splitLines()) {
+        sb.append("    " + line + "\n")
+    }
+
+    var vars = Map<string, string>()
+    vars["name"] = "Pickle"
+    vars["count"] = str(backlog.size())
+    sb.append("  template    " + render(r"Hello {name}, you have {count} items.", vars) + "\n")
+    sb.append("  html        " + htmlEscape("<b>tag & value</b>") + " -> " + htmlUnescape("&lt;b&gt;tag&lt;/b&gt;").unwrapOr("?") + "\n")
+    sb.append("  stripTags   " + stripTags("<p>Hello <b>world</b></p>") + "\n")
+    sb.append("  duration    " + describeDuration(parseDuration("1h30m").unwrapOr(0)) + "\n")
+
+    if (let some(re) = regexCompile("[A-Za-z]+")) {
+        sb.append("  regex       " + re.replace("a1b22c", "<$0>") + "\n")
+    }
+    sb.toString()
+}
+
+fn csvHeader() -> List<string> {
+    ["id", "title", "status", "priority", "tags", "estimate", "spent", "created", "notes", "kind", "goal"]
+}
+
+fn toCsvRows(backlog: Backlog) -> List<List<string>> {
+    var rows = List<List<string>>()
+    rows.push(csvHeader())
+    for (item in backlog.items) {
+        var kind = "item"
+        var goal = "0"
+        if (item is Epic) {
+            let epic = item as Epic
+            kind = "epic"
+            goal = str(epic.goal)
+        }
+        rows.push([str(item.id), item.title, statusName(item.status), priorityName(item.priority),
+                   item.tagText(), str(item.estimate), str(item.spent), str(item.created),
+                   item.notes, kind, goal])
+    }
+    rows
+}
+
+fn exportCsv(backlog: Backlog) -> string {
+    csvStringify(toCsvRows(backlog))
+}
+
+fn parseInt(text: string, fallback: int) -> int {
+    let s = text.trim()
+    if (s == "") {
+        return fallback
+    }
+    var i = 0
+    var sign = 1
+    if ((s[0] as int) == 45) {
+        sign = -1
+        i = 1
+    }
+    var value = 0
+    var any = false
+    while (i < len(s)) {
+        let c = s[i] as int
+        if (c < 48 || c > 57) {
+            return fallback
+        }
+        value = value * 10 + (c - 48)
+        any = true
+        i = i + 1
+    }
+    if (!any) {
+        return fallback
+    }
+    value * sign
+}
+
+fn columnIndex(header: List<string>, name: string) -> int {
+    var i = 0
+    while (i < len(header)) {
+        if (header[i] == name) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn cell(row: List<string>, at: int) -> string {
+    if (at < 0 || at >= len(row)) {
+        return ""
+    }
+    row[at]
+}
+
+/// Parse the CSV written by exportCsv. Returns none when the text is not CSV
+/// or when the required header columns are missing.
+fn parseCsv(text: string) -> List<WorkItem>? {
+    let parsed = csvParse(text)
+    if (let some(rows) = parsed) {
+        if (len(rows) < 1) {
+            return none
+        }
+        let header = rows[0]
+        let idAt = columnIndex(header, "id")
+        let titleAt = columnIndex(header, "title")
+        if (idAt < 0 || titleAt < 0) {
+            return none
+        }
+        let statusAt = columnIndex(header, "status")
+        let priorityAt = columnIndex(header, "priority")
+        let tagsAt = columnIndex(header, "tags")
+        let estimateAt = columnIndex(header, "estimate")
+        let spentAt = columnIndex(header, "spent")
+        let createdAt = columnIndex(header, "created")
+        let notesAt = columnIndex(header, "notes")
+        let kindAt = columnIndex(header, "kind")
+        let goalAt = columnIndex(header, "goal")
+        var items = List<WorkItem>()
+        var r = 1
+        while (r < len(rows)) {
+            let row = rows[r]
+            let id = parseInt(cell(row, idAt), 0)
+            let title = cell(row, titleAt)
+            if (id > 0 && title != "") {
+                let priority = workbenchPriority(cell(row, priorityAt))
+                let estimate = parseInt(cell(row, estimateAt), 30)
+                var item: WorkItem = WorkItem(id, title, priority, estimate)
+                if (cell(row, kindAt) == "epic") {
+                    item = Epic(id, title, parseInt(cell(row, goalAt), estimate))
+                }
+                item.status = workbenchStatus(cell(row, statusAt))
+                item.spent = parseInt(cell(row, spentAt), 0)
+                item.created = parseInt(cell(row, createdAt), item.created)
+                item.notes = cell(row, notesAt)
+                for (tag in cell(row, tagsAt).split(",")) {
+                    item.addTag(tag)
+                }
+                items.push(item)
+            }
+            r = r + 1
+        }
+        return items
+    }
+    none
+}
+
+fn workbenchPriority(text: string) -> Priority {
+    match (text.toLower()) {
+        case "low" -> Priority.Low
+        case "normal" -> Priority.Normal
+        case "high" -> Priority.High
+        case "critical" -> Priority.Critical
+        case _ -> Priority.Normal
+    }
+}
+
+fn workbenchStatus(text: string) -> Status {
+    match (text.toLower()) {
+        case "todo" -> Status.Todo
+        case "doing" -> Status.Doing
+        case "done" -> Status.Done
+        case _ -> Status.Todo
+    }
+}
+
+/// The full report: summary + statistics + digest.
+fn renderReport(backlog: Backlog) -> string {
+    let sb = StringBuilder()
+    sb.append(renderSummary(backlog))
+    sb.append("\n")
+    sb.append(renderStats(backlog))
+    sb.append("\n")
+    sb.append(digest(backlog))
+    sb.toString()
+}
