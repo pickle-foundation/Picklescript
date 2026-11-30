@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The POSIX DNS cache now stores every address the ABI can return (up to 32)
+  instead of truncating an answer to eight on a cache hit. Cached answers expire
+  at the shortest CNAME or address TTL, so an alias cannot outlive its target.
+
 - AArch64 integer comparisons used the float condition codes, so `<` and `<=`
   against a negative value behaved like an unsigned compare and loops such as
   `while (i < 0)` never ran. Float compares keep the `MI`/`LS` tests that
