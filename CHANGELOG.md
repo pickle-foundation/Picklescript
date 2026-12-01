@@ -14,10 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux x86-64 self-hosted toolchain on the 0.2 line: a freestanding ELF
   writer and linker, SysV x86-64 lowering, POSIX runtime backends over raw
   syscalls, and cross-building from Windows. Verified on Ubuntu 26.04 with no
-  C toolchain or libc: the cross-built compiler is 11,367,424 bytes,
+  C toolchain or libc: the release compiler is 13,227,896 bytes,
   SHA-256
-  `607B0DBB799DB1F8495BF0371126BBC3427A3EB6D33562B81DDF44BB6B1B6E2D`, and
-  its self-rebuild is byte-identical.
+  `D8965DE713C34CA8E241548DD4C088AF6469ECBA810C8347BB89CA272542761D`, and
+  its self-rebuild is byte-identical once the same source bundle is appended.
 
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
   symbols, so `std.fs` append/read works on Linux.
@@ -31,10 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Linux AArch64 (ARM64) self-hosted toolchain: an AArch64 backend over the
   same IR, an AArch64 ELF writer and linker with native stubs, and
-  `build --target linux-arm64` in both drivers. The cross-built compiler and
-  the compiler it builds from its own source are byte-identical (7,140,352
-  bytes, SHA-256
-  `58AC7CB8E2DD388D8C009D29A1DF96FFE07671D77548A9F36B8BB4F9BF93F38D`),
+  `build --target linux-arm64` in both drivers. The release compiler and the
+  compiler it builds from its own source are byte-identical once the same
+  source bundle is appended (9,009,016 bytes, SHA-256
+  `1430574B6ED27D37E6FBAD9B9E67937E29BB7C21F3DCE77774598C13CD3685AE`),
   so ARM64 reaches its own fixed point. Verified under `qemu-aarch64` only.
 
 - `runtime.abi_sysno` now owns every Linux syscall number, argument shape and
@@ -75,6 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   committed `tools/diff/rtlib.ar` is removed, and the seed's middle argument is
   a historical placeholder that callers fill with `picklescript.toml` and the
   driver ignores.
+
+- Release archives are single-file: `picklescript.toml`, `runtime/`, and
+  `stdlib/` are appended to each compiler as a content-addressed bundle that is
+  extracted once to the user cache. `tools/pklc_bundle.ps1` builds, appends, and
+  verifies it.
 
 - `build.ps1` reports elapsed time and a progress bar while the seed compiles,
   and reads both output pipes asynchronously so a chatty child cannot deadlock

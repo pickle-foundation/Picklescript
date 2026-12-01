@@ -16,7 +16,7 @@ import { splitLines, subStr, setWorkspaceRoot } from compiler.front
 import { renderHistory, renderBuilds, renderExplainHistory, gitRoot, historyFor } from cli.history
 import { currentDir } from std.process
 import { pathJoin, pathNormalize, pathName, pathDir } from std.fs
-import { randomBytes } from std.crypto
+import { sha256, randomBytes } from std.crypto
 import { cstrOf } from runtime.abi_cstr
 import { abiFileExists, abiMkdir, abiCurrentDir, abiReadFile, abiWriteFile, abiListDir, abiDelete } from runtime.abi_fs
 import { writeStderr, writeConsoleLine } from runtime.abi_stdio
@@ -41,8 +41,16 @@ import { parseBuildOptions, defaultBuildTarget } from cli.buildcmd
 import { buildLinuxArch } from cli.linuxbuild
 import { lowerProgram, newObjs, linkExe } from cli.buildlib
 import { runTestFile } from cli.testlib
-import { runPackageCommand } from cli.package
+import { runPackageCommand, removeTree, replaceText, lowerText, startsWithText, endsWithText, indexOfText } from cli.package
 import { getEnvText } from cli.env
+
+/// SHA-256 of the bundled `picklescript.toml`, `runtime/`, and `stdlib/` blob.
+/// A release image carries `[blob][sha256 32][length 8 LE][magic 8]` after the
+/// ELF, and the cache directory is keyed by this constant.
+const SRC_BUNDLE_SHA: string = "250282de738d07421b4f139f44c3a3633ce428c215e253ef5ed8108d147cd152"
+const SRC_FOOTER_MAGIC: string = "PKLSRC01"
+const SRC_FOOTER_BYTES: int = 48
+const SRC_BUNDLE_MAGIC: string = "PKLSRCB1"
 
 fn lex(src: string) -> List<LexedToken> {
     let lx = Lexer(bytes(src), 0, 0, none, range(0), 0)
@@ -753,10 +761,272 @@ fn pklcIsCheckoutRoot(dir: string) -> bool {
     abiFileExists(pathJoin(dir, "stdlib"))
 }
 
-/// Point the frontend at the checkout the executable lives in, or at the
-/// checkout containing the caller's directory. A source program outside the
-/// tree still resolves `std.*` and `runtime.*` from the CLI's own tree.
+fn pklcU32(bs: List<byte>, off: int) -> int {
+    var v = bs[off] as int
+    v = v + (bs[off + 1] as int) * 256
+    v = v + (bs[off + 2] as int) * 65536
+    v = v + (bs[off + 3] as int) * 16777216
+    v
+}
+
+fn pklcEnsureDir(full: string) -> bool {
+    if (abiFileExists(full)) {
+        return true
+    }
+    let parent = pathDir(full)
+    if (parent != "" && parent != full) {
+        if (!pklcEnsureDir(parent)) {
+            return false
+        }
+    }
+    let _ = mkdir(full)
+    abiFileExists(full)
+}
+
+/// A bundle path component that Win32 would reinterpret as a device or as a
+/// different name. The blob is shared by the Windows and POSIX images, so the
+/// POSIX extractor applies the same checks before writing any path.
+fn pklcReservedName(part: string) -> bool {
+    let t = lowerText(part)
+    var stem = t
+    let dot = indexOfText(t, ".")
+    if (dot >= 0) {
+        stem = subStr(t, 0, dot)
+    }
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") {
+        return true
+    }
+    if (stem == "conin$" || stem == "conout$" || stem == "clock$") {
+        return true
+    }
+    if (len(stem) == 4 && (startsWithText(stem, "com") || startsWithText(stem, "lpt"))) {
+        let d = stem[3] as int
+        if (d >= 49 && d <= 57) {
+            return true
+        }
+    }
+    endsWithText(part, ".") || endsWithText(part, " ")
+}
+
+/// A bundle-relative source path that stays beneath the extraction root. Both
+/// separators are accepted, but every component is checked: no empty, `.`, or
+/// `..` component, no drive letter, colon, control byte, or reserved device
+/// name.
+fn pklcSafeSourcePath(rel: string) -> bool {
+    if (rel == "") {
+        return false
+    }
+    let bs = bytes(rel)
+    var start = 0
+    var i = 0
+    while (i <= len(bs)) {
+        let atEnd = i == len(bs)
+        var c = 47
+        if (!atEnd) {
+            c = bs[i] as int
+        }
+        if (atEnd || c == 47 || c == 92) {
+            if (i == start) {
+                return false
+            }
+            let part = subStr(rel, start, i - start)
+            if (part == "." || part == ".." || pklcReservedName(part)) {
+                return false
+            }
+            start = i + 1
+        } else if (c < 32 || c == 127 || c == 58) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Unpack `PKLSRCB1`: an 8-byte magic, a u32 entry count, then
+/// `[u32 pathLen][u32 dataLen][path][data]` entries. The payload hash must
+/// match the compiled constant before the first write, every path is checked,
+/// and a repeated path is refused rather than silently overwritten.
+fn pklcUnpackSources(blob: string, root: string) -> bool {
+    let bb = bytes(blob)
+    if (pklcHex(sha256(bb), 0, 32) != SRC_BUNDLE_SHA) {
+        return false
+    }
+    if (len(bb) < 12) {
+        return false
+    }
+    if (subStr(blob, 0, 8) != SRC_BUNDLE_MAGIC) {
+        return false
+    }
+    let count = pklcU32(bb, 8)
+    if (count > len(bb) / 9) {
+        return false
+    }
+    var seen = Map<string, bool>()
+    var pos = 12
+    var i = 0
+    while (i < count) {
+        if (pos + 8 > len(bb)) {
+            return false
+        }
+        let pathLen = pklcU32(bb, pos)
+        let dataLen = pklcU32(bb, pos + 4)
+        pos = pos + 8
+        if (pathLen == 0 || pos + pathLen + dataLen > len(bb)) {
+            return false
+        }
+        let rel = subStr(blob, pos, pathLen)
+        pos = pos + pathLen
+        let data = subStr(blob, pos, dataLen)
+        pos = pos + dataLen
+        if (!pklcSafeSourcePath(rel)) {
+            return false
+        }
+        let key = lowerText(replaceText(rel, "\\", "/"))
+        if (seen.has(key)) {
+            return false
+        }
+        seen[key] = true
+        let full = pathJoin(root, rel)
+        if (!pklcEnsureDir(pathDir(full))) {
+            return false
+        }
+        if (!write_file(full, data)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn pklcTrySourcesBase(base: string) -> string? {
+    if (base == "") {
+        return none
+    }
+    let dir = pathJoin(pathJoin(base, "picklescript"), "sources")
+    if (!pklcEnsureDir(dir)) {
+        return none
+    }
+    dir
+}
+
+/// Prefer a user-private cache. `TMPDIR` and the executable directory are
+/// fallbacks for environments without a home directory.
+fn pklcSourcesBase() -> string? {
+    let xdg = getEnvText("XDG_CACHE_HOME")
+    if (xdg != "") {
+        if (let some(d) = pklcTrySourcesBase(xdg)) {
+            return d
+        }
+    }
+    let home = getEnvText("HOME")
+    if (home != "") {
+        if (let some(d) = pklcTrySourcesBase(pathJoin(home, ".cache"))) {
+            return d
+        }
+    }
+    let tmp = getEnvText("TMPDIR")
+    if (tmp != "") {
+        if (let some(d) = pklcTrySourcesBase(tmp)) {
+            return d
+        }
+    }
+    let exe = pklcExePath()
+    if (exe != "") {
+        if (let some(d) = pklcTrySourcesBase(pathDir(exe))) {
+            return d
+        }
+    }
+    none
+}
+
+fn pklcSourceRoot() -> string? {
+    if (let some(dir) = pklcSourcesBase()) {
+        return pathJoin(dir, "src-" + SRC_BUNDLE_SHA)
+    }
+    none
+}
+
+/// Extract the bundled sources once per bundle hash. The stamp is written
+/// last, so an interrupted extraction is redone in full next time. A source
+/// build has no footer and returns none, leaving the checkout search below in
+/// charge.
+fn pklcExtractSources() -> string? {
+    let exePath = pklcExePath()
+    if (exePath == "") {
+        return none
+    }
+    if (let some(exe) = read_file(exePath)) {
+        let total = len(exe)
+        if (total > SRC_FOOTER_BYTES) {
+            let srcFooter = subStr(exe, total - SRC_FOOTER_BYTES, SRC_FOOTER_BYTES)
+            if (subStr(srcFooter, 40, 8) == SRC_FOOTER_MAGIC) {
+                let sb = bytes(srcFooter)
+                var srcLen = 0
+                var j = 7
+                while (j >= 0) {
+                    srcLen = srcLen * 256 + (sb[32 + j] as int)
+                    j = j - 1
+                }
+                let blobStart = total - SRC_FOOTER_BYTES - srcLen
+                if (srcLen > 0 && blobStart >= 0) {
+                    let hash = pklcHex(sb, 0, 32)
+                    if (hash != SRC_BUNDLE_SHA) {
+                        println("pklc: embedded source hash mismatch")
+                        return none
+                    }
+                    var root = ""
+                    var have = false
+                    if (let some(d) = pklcSourceRoot()) {
+                        root = d
+                        have = true
+                    }
+                    if (!have) {
+                        return none
+                    }
+                    let stamp = pathJoin(root, ".complete")
+                    if (abiFileExists(stamp)) {
+                        if (let some(t) = read_file(stamp)) {
+                            if (t == SRC_BUNDLE_SHA) {
+                                return root
+                            }
+                        }
+                    }
+                    let blob = subStr(exe, blobStart, srcLen)
+                    if (abiFileExists(root)) {
+                        if (!removeTree(root)) {
+                            println("pklc: cannot clear source cache " + root)
+                            return none
+                        }
+                    }
+                    if (!abiFileExists(root)) {
+                        mkdir(root)
+                    }
+                    if (!abiFileExists(root)) {
+                        println("pklc: cannot create source cache " + root)
+                        return none
+                    }
+                    if (pklcUnpackSources(blob, root)) {
+                        let _ = write_file(stamp, SRC_BUNDLE_SHA)
+                        return root
+                    }
+                    let _ = removeTree(root)
+                    println("pklc: cannot extract the bundled sources")
+                    return none
+                }
+            }
+        }
+    }
+    none
+}
+
+/// Point the frontend at the extracted release bundle, the checkout the
+/// executable lives in, or the checkout containing the caller's directory. A
+/// source program outside the tree still resolves `std.*` and `runtime.*`.
 fn pklcEnsureWorkspace() {
+    if (let some(root) = pklcExtractSources()) {
+        setWorkspaceRoot(root)
+        return
+    }
     var dir = pklcCallerDir()
     var depth = 0
     while (dir != "" && depth < 8) {
