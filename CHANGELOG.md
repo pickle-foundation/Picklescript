@@ -12,9 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux x86-64 self-hosted toolchain on the 0.2 line: a freestanding ELF
   writer and linker, SysV x86-64 lowering, POSIX runtime backends over raw
   syscalls, and cross-building from Windows. Verified on Ubuntu 26.04 with no
-  C toolchain or libc: the cross-built compiler is 11,363,328 bytes,
+  C toolchain or libc: the cross-built compiler is 11,367,424 bytes,
   SHA-256
-  `6BBB726F35161B1B70B643B8D306073133526DB9ADC4845FBDBD6AC57C8B6466`, and
+  `BF0BC3EC2B9BED799D141AF4F7C4899BC4509F9DE24F00F8B44139AE4F20B158`, and
   its self-rebuild is byte-identical. Not yet released or tagged.
 
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
@@ -30,9 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux AArch64 (ARM64) self-hosted toolchain: an AArch64 backend over the
   same IR, an AArch64 ELF writer and linker with native stubs, and
   `build --target linux-arm64` in both drivers. The cross-built compiler and
-  the compiler it builds from its own source are byte-identical (7,136,256
+  the compiler it builds from its own source are byte-identical (7,140,352
   bytes, SHA-256
-  `FC3922A0C89BD41DF1D9B5A9D7FFD2D96453F20FBA42E32C15309BD2684DF2EB`),
+  `0C4DEF8DA663609EEBFF8825EED54ABF75147E8B8CE2C9D64673CE6B3C330074`),
   so ARM64 reaches its own fixed point. Verified under `qemu-aarch64` only.
 
 - `runtime.abi_sysno` now owns every Linux syscall number, argument shape and
@@ -79,6 +79,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the build.
 
 ### Fixed
+
+- POSIX TLS could deadlock when `openssl` was spawned while another thread held
+  a runtime lock: the forked child re-entered the runtime before `execve`. The
+  same child-side `worldAcquire` remained in `run_cmd`, and spawn pipes and
+  sockets were not close-on-exec, so a concurrent `fork` could inherit another
+  session's error pipe and leave it blocked forever. Every forked child now
+  runs only raw syscalls, spawn descriptors are close-on-exec at creation
+  (`pipe2`, `SOCK_CLOEXEC`, `accept4`), and the child marks anything else with
+  `close_range`.
+
+- POSIX TLS reads failed when OpenSSL's self-signed certificate warning arrived
+  after the handshake buffer was cleared. `s_client` prints both
+  `verify error:num=...` and `Verification error: ...` for a self-signed peer
+  even when verification is off; both are now treated as non-fatal.
+
+- Closing a POSIX TLS session killed the `openssl` child immediately, so
+  plaintext that `tlsWrite` had handed to the child but not yet seen on the
+  wire could be truncated. A successfully established session now drains the
+  relay for a short, bounded grace period after the stdin EOF, which finishes
+  the buffered records and lets close_notify reach the peer.
 
 - The POSIX TLS server put its PKCS#12 import and PEM in predictable `/tmp`
   names, opened the PFX 0666, and left the PEM until close. Each session now

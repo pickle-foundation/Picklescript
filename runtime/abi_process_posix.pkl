@@ -4,6 +4,7 @@ import { rawByteAt } from runtime.abi_string
 import { cstrOf, cstrIndexOf, cstrToStr, putRawByte } from runtime.abi_cstr
 import { worldAcquire, worldRelease } from runtime.abi_world
 import { sysEnvPresent } from runtime.abi_sys
+import { sysnoCloseRange, sysnoPipe2 } from runtime.abi_sysno
 
 /// POSIX body of `runtime.abi_process` - `pickle_args` and the captured
 /// `run_cmd` path over `fork`/`execve` and pipes.
@@ -65,14 +66,20 @@ const STREAM_PROC: int = 4
 /// `access(2)` mode: executable.
 const X_OK: int = 1
 
-/// `fcntl` commands and the one flag bit used.
-const F_SETFD: int = 2
+/// `fcntl` command and flag used to make a spawned pipe non-blocking.
 const F_SETFL: int = 4
-const FD_CLOEXEC: int = 1
 const O_NONBLOCK: int = 2048
 
-/// `open(2)` read-only.
+/// `open(2)` bits. A pipe or file created for a spawn is marked close-on-exec
+/// at creation, so a concurrent `fork` in another thread cannot inherit it and
+/// hold the spawn's error pipe or output pipe open past `execve`.
 const O_RDONLY: int = 0
+const O_CLOEXEC: int = 524288
+
+/// `close_range(2)` flag: mark, do not close. Anything the child inherited from
+/// an unrelated subsystem is then gone at `execve`, while the error pipe still
+/// accepts the failure byte up to that point.
+const CLOSE_RANGE_CLOEXEC: int = 4
 
 /// `waitpid` options and the kill signal.
 const WNOHANG: int = 1
@@ -361,6 +368,23 @@ fn drainFd(fd: int, sink: List<byte>, chunk: *int, cap: int) {
     }
 }
 
+/// `pipe2(2)` with close-on-exec, normalized to two descriptor words. The raw
+/// syscall writes two 32-bit descriptors back to back; the runtime stores a
+/// descriptor pair in two 64-bit words, so unpack exactly as `sysPipe` does.
+fn pipe2Fds(fds: *int, flags: int) -> int {
+    let r = sysnoPipe2(fds as int, flags)
+    if (r != 0) {
+        return r
+    }
+    unsafe {
+        let lo = fds[0] & 0xFFFFFFFF
+        let hi = (fds[0] >> 32) & 0xFFFFFFFF
+        fds[0] = lo
+        fds[1] = hi
+    }
+    return 0
+}
+
 /// `pickle_run_cmd`: run `argv` to completion, capturing its streams.
 #[symbol("pickle_run_cmd")]
 fn abiRunCmd(argv: List<string>, cwd: string?, envs: Map<string, string>?, envRemoves: List<string>?, stdinBytes: List<byte>?, maxOut: int?, timeoutMs: int?, inheritIo: bool) -> (int?, string, string, bool)? {
@@ -402,22 +426,22 @@ fn abiRunCmd(argv: List<string>, cwd: string?, envs: Map<string, string>?, envRe
 
         var ok = true
         if (!inheritIo) {
-            if (posix_pipe(outP) != 0) {
+            if (pipe2Fds(outP, O_CLOEXEC) != 0) {
                 ok = false
             }
             if (ok) {
-                if (posix_pipe(errP) != 0) {
+                if (pipe2Fds(errP, O_CLOEXEC) != 0) {
                     ok = false
                 }
             }
             if (ok) {
                 if (let some(sb) = stdinBytes) {
-                    if (posix_pipe(inP) != 0) {
+                    if (pipe2Fds(inP, O_CLOEXEC) != 0) {
                         ok = false
                     }
                 } else {
                     let nulC = cstrOf("/dev/null")
-                    devNull = posix_open(nulC, O_RDONLY, 0)
+                    devNull = posix_open(nulC, O_RDONLY | O_CLOEXEC, 0)
                     free(nulC)
                     if (devNull < 0) {
                         ok = false
@@ -426,10 +450,8 @@ fn abiRunCmd(argv: List<string>, cwd: string?, envs: Map<string, string>?, envRe
             }
         }
         if (ok) {
-            if (posix_pipe(epP) != 0) {
+            if (pipe2Fds(epP, O_CLOEXEC) != 0) {
                 ok = false
-            } else {
-                let _ = posix_fcntl(epP[1], F_SETFD, FD_CLOEXEC)
             }
         }
 
@@ -437,49 +459,54 @@ fn abiRunCmd(argv: List<string>, cwd: string?, envs: Map<string, string>?, envRe
         if (ok) {
             worldRelease()
             pid = posix_fork()
+            if (pid == 0) {
+                // ---- child: no allocation, no locks, no managed values ----
+                // `worldAcquire` must not run here: it leaves a native section,
+                // which can reach a safepoint whose collector lock another
+                // thread held at fork time. That thread does not exist in the
+                // child, so the child would wait forever and the parent would
+                // block in the spawn-error read below.
+                if (!(cwdC == 0 as *int)) {
+                    if (posix_chdir(cwdC) != 0) {
+                        childFail(epP[1])
+                    }
+                }
+                if (!inheritIo) {
+                    var inFd = devNull
+                    if (inP[0] >= 0) {
+                        inFd = inP[0]
+                    }
+                    if (posix_dup2(inFd, 0) < 0) {
+                        childFail(epP[1])
+                    }
+                    if (posix_dup2(outP[1], 1) < 0) {
+                        childFail(epP[1])
+                    }
+                    if (posix_dup2(errP[1], 2) < 0) {
+                        childFail(epP[1])
+                    }
+                    let _ = posix_close(outP[0])
+                    let _ = posix_close(outP[1])
+                    let _ = posix_close(errP[0])
+                    let _ = posix_close(errP[1])
+                    if (inP[0] >= 0) {
+                        let _ = posix_close(inP[0])
+                    }
+                    if (inP[1] >= 0) {
+                        let _ = posix_close(inP[1])
+                    }
+                    if (devNull >= 0) {
+                        let _ = posix_close(devNull)
+                    }
+                }
+                let _ = sysnoCloseRange(3, 4294967295, CLOSE_RANGE_CLOEXEC)
+                let _ = posix_execve(progC, argvB, envp as *int)
+                childFail(epP[1])
+            }
             worldAcquire()
             if (pid < 0) {
                 ok = false
             }
-        }
-
-        if (ok && pid == 0) {
-            // ---- child: no allocation, no locks, no managed values ----
-            if (!(cwdC == 0 as *int)) {
-                if (posix_chdir(cwdC) != 0) {
-                    childFail(epP[1])
-                }
-            }
-            if (!inheritIo) {
-                var inFd = devNull
-                if (inP[0] >= 0) {
-                    inFd = inP[0]
-                }
-                if (posix_dup2(inFd, 0) < 0) {
-                    childFail(epP[1])
-                }
-                if (posix_dup2(outP[1], 1) < 0) {
-                    childFail(epP[1])
-                }
-                if (posix_dup2(errP[1], 2) < 0) {
-                    childFail(epP[1])
-                }
-                let _ = posix_close(outP[0])
-                let _ = posix_close(outP[1])
-                let _ = posix_close(errP[0])
-                let _ = posix_close(errP[1])
-                if (inP[0] >= 0) {
-                    let _ = posix_close(inP[0])
-                }
-                if (inP[1] >= 0) {
-                    let _ = posix_close(inP[1])
-                }
-                if (devNull >= 0) {
-                    let _ = posix_close(devNull)
-                }
-            }
-            let _ = posix_execve(progC, argvB, envp as *int)
-            childFail(epP[1])
         }
 
         var spawnOk = ok

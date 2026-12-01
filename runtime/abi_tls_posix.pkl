@@ -41,7 +41,7 @@ import { argvBlock, buildEnvBlock, resolveProgram } from runtime.abi_process
 import { cstrOf } from runtime.abi_cstr
 import { lockAcquire, lockRelease, worldAcquire, worldRelease } from runtime.abi_world
 import { sysTlsAlloc, sysTlsGet, sysTlsSet } from runtime.abi_sys
-import { AT_FDCWD, sysnoRead, sysnoWrite, sysnoClose, sysnoPipe2, sysnoSocketpair, sysnoFork, sysnoExecve, sysnoExit, sysnoDup2, sysnoWait4, sysnoKill, sysnoFcntl, sysnoSocket, sysnoConnect, sysnoBind, sysnoListen, sysnoAccept, sysnoShutdown, sysnoSendto, sysnoRecvfrom, sysnoUnlink, sysnoRmdir, sysnoMkdir, sysnoAccess, sysnoOpenat, sysnoClockGettime, sysnoNanosleep, sysnoPoll, sysnoGetsockopt } from runtime.abi_sysno
+import { AT_FDCWD, sysnoRead, sysnoWrite, sysnoClose, sysnoPipe2, sysnoSocketpair, sysnoFork, sysnoExecve, sysnoExit, sysnoDup2, sysnoWait4, sysnoKill, sysnoFcntl, sysnoSocket, sysnoConnect, sysnoBind, sysnoListen, sysnoAccept, sysnoAccept4, sysnoCloseRange, sysnoShutdown, sysnoSendto, sysnoRecvfrom, sysnoUnlink, sysnoRmdir, sysnoMkdir, sysnoAccess, sysnoOpenat, sysnoClockGettime, sysnoNanosleep, sysnoPoll, sysnoGetsockopt } from runtime.abi_sysno
 import { cryptoRandom } from runtime.abi_crypto
 
 // ----------------------------------------------------------- constants
@@ -58,6 +58,14 @@ const F_SETFD: int = 2
 const F_SETFL: int = 4
 const FD_CLOEXEC: int = 1
 const O_NONBLOCK: int = 2048
+/// `socket(2)` type bit that creates the descriptor close-on-exec. Marking it
+/// at creation, rather than with a later `fcntl`, closes the window in which a
+/// concurrent `fork` in another thread inherits the socket.
+const SOCK_CLOEXEC: int = 524288
+const O_CLOEXEC: int = 524288
+/// `close_range(2)` flag: mark close-on-exec instead of closing, so the child
+/// can still report an `execve` failure through its error pipe.
+const CLOSE_RANGE_CLOEXEC: int = 4
 /// `O_WRONLY|O_CREAT|O_EXCL`: a private file is created only when the name is
 /// still free, so a preplanted symlink can never be followed.
 const O_WRONLY_CREAT_EXCL: int = 193
@@ -113,6 +121,9 @@ const DEFAULT_HANDSHAKE_MS: int = 30000
 /// draining until the relay has been quiet for QUIET_MS.
 const WRITE_WAIT_MS: int = 5000
 const QUIET_MS: int = 5
+/// How long a successful session lets OpenSSL finish buffered plaintext and
+/// send close_notify before the child is killed.
+const CLOSE_GRACE_MS: int = 1000
 
 // ------------------------------------------------------------ state layout
 
@@ -147,7 +158,11 @@ const ST_SHUT: int = 26
 /// Ciphertext bytes relayed from OpenSSL to the TCP socket. `flushCipher`
 /// watches this counter so stderr chatter cannot be mistaken for a flush.
 const ST_WIRE: int = 27
-const ST_WORDS: int = 28
+/// Set once the handshake completes. The close path gives a live child a
+/// short grace period to finish reading buffered plaintext and send
+/// close_notify before the final SIGKILL.
+const ST_ESTABLISHED: int = 28
+const ST_WORDS: int = 29
 
 const ROLE_CLIENT: int = 1
 const ROLE_SERVER: int = 2
@@ -469,7 +484,7 @@ fn makeUnixListener(path: string) -> int {
     unsafe {
         let pc = pathToC(path)
         let _ = sysnoUnlink(pc as int)
-        let fd = sysnoSocket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = sysnoSocket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
         if (fd < 0) {
             free(pc)
             return fd
@@ -492,7 +507,7 @@ fn makeUnixListener(path: string) -> int {
 
 fn connectUnix(path: string) -> int {
     unsafe {
-        let fd = sysnoSocket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = sysnoSocket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
         if (fd < 0) {
             return fd
         }
@@ -517,13 +532,13 @@ fn closeFd(fd: int) {
 // -------------------------------------------------------------- spawn filter
 
 /// Entered only in the child. Writes one byte to the error pipe and exits; the
-/// parent turns that byte into a spawn failure.
+/// parent turns that byte into a spawn failure. Uses a stack byte rather than
+/// the allocator because this runs after `fork`, where the allocator lock may
+/// be held by a thread that does not exist in the child.
 fn childFail(fd: int) {
     unsafe {
-        let one = alloc(int, 1)
-        one[0] = 1
-        let _ = sysnoWrite(fd, one as int, 1)
-        free(one)
+        var one = 1
+        let _ = sysnoWrite(fd, (&one) as int, 1)
         sysnoExit(127)
     }
 }
@@ -580,14 +595,14 @@ fn spawnFilter(argv: List<string>) -> (int, int, int, int) {
         var ep1 = -1
 
         var ok = true
-        if (sysnoSocketpair(AF_UNIX, SOCK_STREAM, 0, inP as int) != 0) {
+        if (sysnoSocketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, inP as int) != 0) {
             ok = false
         } else {
             in0 = pairLow(inP)
             in1 = pairHigh(inP)
         }
         if (ok) {
-            if (sysnoSocketpair(AF_UNIX, SOCK_STREAM, 0, outP as int) != 0) {
+            if (sysnoSocketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, outP as int) != 0) {
                 ok = false
             } else {
                 out0 = pairLow(outP)
@@ -595,7 +610,7 @@ fn spawnFilter(argv: List<string>) -> (int, int, int, int) {
             }
         }
         if (ok) {
-            if (sysnoSocketpair(AF_UNIX, SOCK_STREAM, 0, errP as int) != 0) {
+            if (sysnoSocketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, errP as int) != 0) {
                 ok = false
             } else {
                 err0 = pairLow(errP)
@@ -603,12 +618,11 @@ fn spawnFilter(argv: List<string>) -> (int, int, int, int) {
             }
         }
         if (ok) {
-            if (sysnoPipe2(epP as int, 0) != 0) {
+            if (sysnoPipe2(epP as int, O_CLOEXEC) != 0) {
                 ok = false
             } else {
                 ep0 = pairLow(epP)
                 ep1 = pairHigh(epP)
-                let _ = sysnoFcntl(ep1, F_SETFD, FD_CLOEXEC)
             }
         }
 
@@ -616,26 +630,29 @@ fn spawnFilter(argv: List<string>) -> (int, int, int, int) {
         if (ok) {
             worldRelease()
             pid = sysnoFork()
+            if (pid == 0) {
+                // Forked child: only raw syscalls from here. Calling back into
+                // the runtime (worldAcquire, allocation) can deadlock on a lock
+                // another thread held at fork time.
+                let _ = sysnoDup2(in1, 0)
+                let _ = sysnoDup2(out1, 1)
+                let _ = sysnoDup2(err1, 2)
+                let _ = sysnoClose(in0)
+                let _ = sysnoClose(in1)
+                let _ = sysnoClose(out0)
+                let _ = sysnoClose(out1)
+                let _ = sysnoClose(err0)
+                let _ = sysnoClose(err1)
+                let _ = sysnoClose(ep0)
+                let _ = sysnoCloseRange(3, 4294967295, CLOSE_RANGE_CLOEXEC)
+                let _ = sysnoExecve(progC as int, argvB as int, envp)
+                childFail(ep1)
+                sysnoExit(127)
+            }
             worldAcquire()
             if (pid < 0) {
                 ok = false
             }
-        }
-
-        if (ok && pid == 0) {
-            let _ = sysnoDup2(in1, 0)
-            let _ = sysnoDup2(out1, 1)
-            let _ = sysnoDup2(err1, 2)
-            let _ = sysnoClose(in0)
-            let _ = sysnoClose(in1)
-            let _ = sysnoClose(out0)
-            let _ = sysnoClose(out1)
-            let _ = sysnoClose(err0)
-            let _ = sysnoClose(err1)
-            let _ = sysnoClose(ep0)
-            let _ = sysnoExecve(progC as int, argvB as int, envp)
-            childFail(ep1)
-            sysnoExit(127)
         }
 
         var spawnOk = ok
@@ -752,8 +769,26 @@ fn errHas(s: *int, lit: string) -> bool {
     }
 }
 
-/// True when the stderr log holds an OpenSSL `error:` line that is not the
-/// non-fatal `verify error:` warning printed when verification is off.
+/// True when `lit` appears in the stderr buffer at byte offset `at`.
+fn errAt(p: *int, at: int, lit: string) -> bool {
+    unsafe {
+        let m = len(lit)
+        var k = 0
+        while (k < m) {
+            if (rawByteAt(p, at + k) != (lit[k] as int)) {
+                return false
+            }
+            k = k + 1
+        }
+        return true
+    }
+}
+
+/// True when the stderr log holds an OpenSSL `error:` line that is not a
+/// certificate verification warning. `s_client` always prints both
+/// `verify error:num=...` and `Verification error: ...` for a self-signed
+/// peer even when verification is off, and either line can arrive after the
+/// handshake buffer is cleared.
 fn errHasFatal(s: *int) -> bool {
     unsafe {
         let n = s[ST_ERRLEN]
@@ -764,28 +799,13 @@ fn errHasFatal(s: *int) -> bool {
         let p = s[ST_ERRBUF] as *int
         var i = 0
         while (i + m <= n) {
-            var j = 0
-            var same = 1
-            while (j < m) {
-                if (rawByteAt(p, i + j) != ("error:"[j] as int)) {
-                    same = 0
-                    break
-                }
-                j = j + 1
-            }
-            if (same == 1) {
+            if (errAt(p, i, "error:")) {
                 var warning = 0
-                if (i >= 7) {
-                    var k = 0
-                    var pref = 1
-                    while (k < 7) {
-                        if (rawByteAt(p, i - 7 + k) != ("verify "[k] as int)) {
-                            pref = 0
-                            break
-                        }
-                        k = k + 1
-                    }
-                    warning = pref
+                if (i >= 7 && errAt(p, i - 7, "verify ")) {
+                    warning = 1
+                }
+                if (warning == 0 && i >= 13 && errAt(p, i - 13, "Verification ")) {
+                    warning = 1
                 }
                 if (warning == 0) {
                     return true
@@ -1015,6 +1035,7 @@ fn clientHandshake(s: *int, host: string) -> int {
     }
     // Post-handshake diagnostics (session tickets, a verification warning that
     // was allowed) do not belong to the readable stream.
+    s[ST_ESTABLISHED] = 1
     s[ST_ERRLEN] = 0
     return 0
     }
@@ -1050,6 +1071,7 @@ fn serverHandshake(s: *int) -> int {
             return -1
         }
     }
+    s[ST_ESTABLISHED] = 1
     s[ST_ERRLEN] = 0
     return 0
     }
@@ -1062,7 +1084,7 @@ fn serverHandshake(s: *int) -> int {
 /// open instead of being followed.
 fn fileWrite(pathC: *int, data: int, n: int) -> bool {
     unsafe {
-        let fd = sysnoOpenat(AT_FDCWD, pathC as int, O_WRONLY_CREAT_EXCL, PRIVATE_FILE_MODE)
+        let fd = sysnoOpenat(AT_FDCWD, pathC as int, O_WRONLY_CREAT_EXCL | O_CLOEXEC, PRIVATE_FILE_MODE)
         if (fd < 0) {
             return false
         }
@@ -1088,7 +1110,7 @@ fn fileWrite(pathC: *int, data: int, n: int) -> bool {
 /// inode instead of creating the PEM with the caller's default mode.
 fn fileCreatePrivate(pathC: *int) -> bool {
     unsafe {
-        let fd = sysnoOpenat(AT_FDCWD, pathC as int, O_WRONLY_CREAT_EXCL, PRIVATE_FILE_MODE)
+        let fd = sysnoOpenat(AT_FDCWD, pathC as int, O_WRONLY_CREAT_EXCL | O_CLOEXEC, PRIVATE_FILE_MODE)
         if (fd < 0) {
             return false
         }
@@ -1140,7 +1162,7 @@ fn convertPfx(s: *int, pfx: int, pfxLen: int, password: string, pfxPath: string,
         var good = 0
         if (let some(c) = code) {
             if (c == 0) {
-                let fd = sysnoOpenat(AT_FDCWD, pemC as int, 0, 0)
+                let fd = sysnoOpenat(AT_FDCWD, pemC as int, O_CLOEXEC, 0)
                 if (fd >= 0) {
                     let one = alloc(int, 1)
                     zeroWords(one, 1)
@@ -1177,7 +1199,7 @@ fn waitAccept(s: *int, listener: int, deadline: int) -> int {
             pollReset(p, 0, listener, POLLIN)
             let rc = pollCall(p, 1, 20)
             if (rc > 0) {
-                let fd = sysnoAccept(listener, 0, 0)
+                let fd = sysnoAccept4(listener, 0, 0, SOCK_CLOEXEC)
                 free(p)
                 return fd
             }
@@ -1472,12 +1494,12 @@ fn tlsRead(h: int, buf: int, n: int) -> int {
             if (s[ST_EOF] == 1 && childExited(s)) {
                 return 0
             }
-            if (errHas(s, "error:") || errHas(s, "ERROR")) {
+            if (errHasFatal(s) || errHas(s, "ERROR")) {
                 setErr(s, TLS_STAGE_RECORD, 0, 0)
                 return -1
             }
             if (childExited(s)) {
-                if (errHas(s, "error:") || errHas(s, "ERROR")) {
+                if (errHasFatal(s) || errHas(s, "ERROR")) {
                     setErr(s, TLS_STAGE_RECORD, s[ST_STATUS], 0)
                 } else if (s[ST_EOF] == 1) {
                     return 0
@@ -1614,6 +1636,20 @@ fn freeState(s: *int) {
         // Close stdin first so a cooperative child can send close_notify.
         closeFd(s[ST_IN])
         s[ST_IN] = -1
+
+        // A successfully established child may still be holding plaintext
+        // that `tlsWrite` handed to OpenSSL but did not yet see on the wire.
+        // Killing it here would truncate the peer's last records. The EOF on
+        // stdin tells it to finish, and the relay carries the remaining
+        // ciphertext and close_notify for a short, bounded grace period.
+        if (s[ST_ESTABLISHED] == 1 && s[ST_REAPED] == 0) {
+            let deadline = nowMs() + CLOSE_GRACE_MS
+            while (!childExited(s) && nowMs() < deadline) {
+                if (pumpRelay(s, 10) < 0) {
+                    break
+                }
+            }
+        }
 
         childReap(s)
 
