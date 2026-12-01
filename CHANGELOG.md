@@ -80,6 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The POSIX DNS cache now stores every address the ABI can return (up to 32)
+  instead of truncating an answer to eight on a cache hit. Cached answers expire
+  at the shortest CNAME or address TTL, so an alias cannot outlive its target.
+
 - POSIX TLS could deadlock when `openssl` was spawned while another thread held
   a runtime lock: the forked child re-entered the runtime before `execve`. The
   same child-side `worldAcquire` remained in `run_cmd`, and spawn pipes and
