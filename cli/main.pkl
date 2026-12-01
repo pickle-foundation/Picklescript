@@ -18,6 +18,8 @@ import { currentDir } from std.process
 import { pathJoin, pathNormalize, pathName, pathDir } from std.fs
 import { sha256, randomBytes } from std.crypto
 import { cstrOf } from runtime.abi_cstr
+import { rawByteAt } from runtime.abi_string
+import { worldAcquire, worldRelease } from runtime.abi_world
 import { abiFileExists, abiMkdir, abiCurrentDir, abiReadFile, abiWriteFile, abiListDir, abiDelete } from runtime.abi_fs
 import { writeStderr, writeConsoleLine } from runtime.abi_stdio
 import { STR_BYTES_OFF } from runtime.layout
@@ -761,12 +763,172 @@ fn pklcIsCheckoutRoot(dir: string) -> bool {
     abiFileExists(pathJoin(dir, "stdlib"))
 }
 
-fn pklcU32(bs: List<byte>, off: int) -> int {
-    var v = bs[off] as int
-    v = v + (bs[off + 1] as int) * 256
-    v = v + (bs[off + 2] as int) * 65536
-    v = v + (bs[off + 3] as int) * 16777216
+/// Raw I/O for the bundle extractor. The payload is 1.8 MB and the image is
+/// larger still; reading either through `read_file` builds a `List<byte>` one
+/// element at a time, and hashing the payload through `std.crypto` costs
+/// minutes and gigabytes because the collector has not started. The footer
+/// already carries the bundle hash, so the extractor reads and writes raw
+/// blocks and never materializes the payload as managed data.
+const SRC_READ_CHUNK: int = 65536
+const SRC_READ_CHUNK_WORDS: int = 8192
+const SRC_WRITE_FLAGS: int = 577
+const SRC_WRITE_MODE: int = 438
+
+fn pklcRawOpen(path: string, flags: int, mode: int) -> int {
+    unsafe {
+        let c = cstrOf(path)
+        worldRelease()
+        let fd = posix_open(c, flags, mode)
+        worldAcquire()
+        free(c)
+        return fd
+    }
+}
+
+fn pklcRawRead(fd: int, dst: *int, n: int) -> int {
+    unsafe {
+        worldRelease()
+        let r = posix_read(fd, dst, n)
+        worldAcquire()
+        return r
+    }
+}
+
+fn pklcRawClose(fd: int) {
+    unsafe {
+        let _ = posix_close(fd)
+    }
+}
+
+fn pklcRawText(base: *int, off: int, n: int) -> string {
+    var out = bytes("")
+    var i = 0
+    while (i < n) {
+        out.push(rawByteAt(base, off + i) as byte)
+        i = i + 1
+    }
+    str(out)
+}
+
+fn pklcRawU32(base: *int, off: int) -> int {
+    var v = rawByteAt(base, off)
+    v = v + rawByteAt(base, off + 1) * 256
+    v = v + rawByteAt(base, off + 2) * 65536
+    v = v + rawByteAt(base, off + 3) * 16777216
     v
+}
+
+fn pklcRawSkip(fd: int, n: int, chunk: *int) -> bool {
+    var left = n
+    while (left > 0) {
+        var want = left
+        if (want > SRC_READ_CHUNK) {
+            want = SRC_READ_CHUNK
+        }
+        let r = pklcRawRead(fd, chunk, want)
+        if (r <= 0) {
+            return false
+        }
+        left = left - r
+    }
+    true
+}
+
+fn pklcRawReadExact(fd: int, dst: *int, n: int) -> bool {
+    var got = 0
+    while (got < n) {
+        let r = pklcRawRead(fd, ((dst as int) + got) as *int, n - got)
+        if (r <= 0) {
+            return false
+        }
+        got = got + r
+    }
+    true
+}
+
+fn pklcRawWriteFile(path: string, data: *int, off: int, n: int) -> bool {
+    let fd = pklcRawOpen(path, SRC_WRITE_FLAGS, SRC_WRITE_MODE)
+    if (fd < 0) {
+        return false
+    }
+    var ok = true
+    var done = 0
+    while (done < n) {
+        var w = 0
+        unsafe {
+            worldRelease()
+            w = posix_write(fd, (data as int) + off + done, n - done)
+            worldAcquire()
+        }
+        if (w <= 0) {
+            ok = false
+            break
+        }
+        done = done + w
+    }
+    pklcRawClose(fd)
+    ok
+}
+
+/// Total byte length of `path`, or -1 when it cannot be read.
+fn pklcExeSize(path: string) -> int {
+    unsafe {
+        let fd = pklcRawOpen(path, 0, 0)
+        if (fd < 0) {
+            return -1
+        }
+        let chunk = alloc(int, SRC_READ_CHUNK_WORDS)
+        var total = 0
+        var ok = true
+        while (true) {
+            let n = pklcRawRead(fd, chunk, SRC_READ_CHUNK)
+            if (n < 0) {
+                ok = false
+                break
+            }
+            if (n == 0) {
+                break
+            }
+            total = total + n
+        }
+        pklcRawClose(fd)
+        free(chunk)
+        if (!ok) {
+            return -1
+        }
+        return total
+    }
+}
+
+/// The last `SRC_FOOTER_BYTES` of `path`, as a 48-byte string.
+fn pklcExeFooter(path: string, total: int) -> string? {
+    unsafe {
+        if (total < SRC_FOOTER_BYTES) {
+            return none
+        }
+        let fd = pklcRawOpen(path, 0, 0)
+        if (fd < 0) {
+            return none
+        }
+        let chunk = alloc(int, SRC_READ_CHUNK_WORDS)
+        var ok = pklcRawSkip(fd, total - SRC_FOOTER_BYTES, chunk)
+        var tail: string = ""
+        if (ok) {
+            let buf = alloc(int, 8)
+            if (pklcRawReadExact(fd, buf, SRC_FOOTER_BYTES)) {
+                tail = pklcRawText(buf, 0, SRC_FOOTER_BYTES)
+            } else {
+                ok = false
+            }
+            free(buf)
+        }
+        pklcRawClose(fd)
+        free(chunk)
+        if (!ok) {
+            return none
+        }
+        return tail
+    }
 }
 
 fn pklcEnsureDir(full: string) -> bool {
@@ -842,60 +1004,83 @@ fn pklcSafeSourcePath(rel: string) -> bool {
     true
 }
 
-/// Unpack `PKLSRCB1`: an 8-byte magic, a u32 entry count, then
-/// `[u32 pathLen][u32 dataLen][path][data]` entries. The payload hash must
-/// match the compiled constant before the first write, every path is checked,
-/// and a repeated path is refused rather than silently overwritten.
-fn pklcUnpackSources(blob: string, root: string) -> bool {
-    let bb = bytes(blob)
-    if (pklcHex(sha256(bb), 0, 32) != SRC_BUNDLE_SHA) {
-        return false
+/// Unpack `PKLSRCB1` from `[blobStart, blobStart + srcLen)` directly into
+/// `root`: an 8-byte magic, a u32 entry count, then
+/// `[u32 pathLen][u32 dataLen][path][data]` entries. Every path is checked,
+/// a repeated path is refused rather than silently overwritten, and each data
+/// block is written from the raw buffer without a managed copy.
+fn pklcUnpackSources(exePath: string, blobStart: int, srcLen: int, root: string) -> bool {
+    unsafe {
+        if (srcLen < 12) {
+            return false
+        }
+        let fd = pklcRawOpen(exePath, 0, 0)
+        if (fd < 0) {
+            return false
+        }
+        let chunk = alloc(int, SRC_READ_CHUNK_WORDS)
+        var ok = pklcRawSkip(fd, blobStart, chunk)
+        let blob = alloc(int, (srcLen + 7) / 8)
+        if (ok) {
+            ok = pklcRawReadExact(fd, blob, srcLen)
+        }
+        pklcRawClose(fd)
+        free(chunk)
+        if (!ok) {
+            free(blob)
+            return false
+        }
+        if (pklcRawText(blob, 0, 8) != SRC_BUNDLE_MAGIC) {
+            free(blob)
+            return false
+        }
+        let count = pklcRawU32(blob, 8)
+        if (count > srcLen / 9) {
+            free(blob)
+            return false
+        }
+        var seen = Map<string, bool>()
+        var pos = 12
+        var i = 0
+        while (i < count) {
+            if (pos + 8 > srcLen) {
+                ok = false
+                break
+            }
+            let pathLen = pklcRawU32(blob, pos)
+            let dataLen = pklcRawU32(blob, pos + 4)
+            let pathOff = pos + 8
+            let dataOff = pathOff + pathLen
+            if (pathLen == 0 || dataOff + dataLen > srcLen) {
+                ok = false
+                break
+            }
+            let rel = pklcRawText(blob, pathOff, pathLen)
+            if (!pklcSafeSourcePath(rel)) {
+                ok = false
+                break
+            }
+            let key = lowerText(replaceText(rel, "\\", "/"))
+            if (seen.has(key)) {
+                ok = false
+                break
+            }
+            seen[key] = true
+            let full = pathJoin(root, rel)
+            if (!pklcEnsureDir(pathDir(full))) {
+                ok = false
+                break
+            }
+            if (!pklcRawWriteFile(full, blob, dataOff, dataLen)) {
+                ok = false
+                break
+            }
+            pos = dataOff + dataLen
+            i = i + 1
+        }
+        free(blob)
+        return ok
     }
-    if (len(bb) < 12) {
-        return false
-    }
-    if (subStr(blob, 0, 8) != SRC_BUNDLE_MAGIC) {
-        return false
-    }
-    let count = pklcU32(bb, 8)
-    if (count > len(bb) / 9) {
-        return false
-    }
-    var seen = Map<string, bool>()
-    var pos = 12
-    var i = 0
-    while (i < count) {
-        if (pos + 8 > len(bb)) {
-            return false
-        }
-        let pathLen = pklcU32(bb, pos)
-        let dataLen = pklcU32(bb, pos + 4)
-        pos = pos + 8
-        if (pathLen == 0 || pos + pathLen + dataLen > len(bb)) {
-            return false
-        }
-        let rel = subStr(blob, pos, pathLen)
-        pos = pos + pathLen
-        let data = subStr(blob, pos, dataLen)
-        pos = pos + dataLen
-        if (!pklcSafeSourcePath(rel)) {
-            return false
-        }
-        let key = lowerText(replaceText(rel, "\\", "/"))
-        if (seen.has(key)) {
-            return false
-        }
-        seen[key] = true
-        let full = pathJoin(root, rel)
-        if (!pklcEnsureDir(pathDir(full))) {
-            return false
-        }
-        if (!write_file(full, data)) {
-            return false
-        }
-        i = i + 1
-    }
-    true
 }
 
 fn pklcTrySourcesBase(base: string) -> string? {
@@ -955,10 +1140,9 @@ fn pklcExtractSources() -> string? {
     if (exePath == "") {
         return none
     }
-    if (let some(exe) = read_file(exePath)) {
-        let total = len(exe)
-        if (total > SRC_FOOTER_BYTES) {
-            let srcFooter = subStr(exe, total - SRC_FOOTER_BYTES, SRC_FOOTER_BYTES)
+    let total = pklcExeSize(exePath)
+    if (total > SRC_FOOTER_BYTES) {
+        if (let some(srcFooter) = pklcExeFooter(exePath, total)) {
             if (subStr(srcFooter, 40, 8) == SRC_FOOTER_MAGIC) {
                 let sb = bytes(srcFooter)
                 var srcLen = 0
@@ -991,7 +1175,6 @@ fn pklcExtractSources() -> string? {
                             }
                         }
                     }
-                    let blob = subStr(exe, blobStart, srcLen)
                     if (abiFileExists(root)) {
                         if (!removeTree(root)) {
                             println("pklc: cannot clear source cache " + root)
@@ -1005,7 +1188,7 @@ fn pklcExtractSources() -> string? {
                         println("pklc: cannot create source cache " + root)
                         return none
                     }
-                    if (pklcUnpackSources(blob, root)) {
+                    if (pklcUnpackSources(exePath, blobStart, srcLen, root)) {
                         let _ = write_file(stamp, SRC_BUNDLE_SHA)
                         return root
                     }

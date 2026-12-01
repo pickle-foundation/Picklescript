@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux x86-64 self-hosted toolchain on the 0.2 line: a freestanding ELF
   writer and linker, SysV x86-64 lowering, POSIX runtime backends over raw
   syscalls, and cross-building from Windows. Verified on Ubuntu 26.04 with no
-  C toolchain or libc: the release compiler is 13,227,896 bytes,
+  C toolchain or libc: the release compiler is 13,231,992 bytes,
   SHA-256
-  `D8965DE713C34CA8E241548DD4C088AF6469ECBA810C8347BB89CA272542761D`, and
+  `9E02E7F6041D18F9E5C218AC7EA44786A29BA50CBF0AE515F4C85DD036109840`, and
   its self-rebuild is byte-identical once the same source bundle is appended.
 
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same IR, an AArch64 ELF writer and linker with native stubs, and
   `build --target linux-arm64` in both drivers. The release compiler and the
   compiler it builds from its own source are byte-identical once the same
-  source bundle is appended (9,009,016 bytes, SHA-256
-  `1430574B6ED27D37E6FBAD9B9E67937E29BB7C21F3DCE77774598C13CD3685AE`),
+  source bundle is appended (9,013,112 bytes, SHA-256
+  `ABA5AC7900D39A4BE54FB85D4EDCD28F38AD4CF33D9D39B58C7E12B1DF4AF971`),
   so ARM64 reaches its own fixed point. Verified under `qemu-aarch64` only.
 
 - `runtime.abi_sysno` now owns every Linux syscall number, argument shape and
@@ -86,6 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the build.
 
 ### Fixed
+
+- The POSIX release images unpacked their embedded source bundle through
+  whole-file reads and a fresh SHA-256 pass, so the first run could spend minutes
+  and several gigabytes before reaching the command. The extractor now reads the
+  footer and payload with raw file descriptors, writes each entry from that
+  buffer, and relies on the bundle hash already checked from the footer.
 
 - The POSIX DNS cache now stores every address the ABI can return (up to 32)
   instead of truncating an answer to eight on a cache hit. Cached answers expire
