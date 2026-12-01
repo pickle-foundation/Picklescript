@@ -1,95 +1,106 @@
-# Picklescript
+# PickleScript
 
-Picklescript is a self-hosted programming language and toolchain. This repository contains the Picklescript compiler, CLI, and runtime implementation (Picklescript-only).
+PickleScript is a self-hosted programming language and toolchain. This repository contains the compiler, CLI, runtime, and standard library, all written in PickleScript.
 
-For the legacy Rust bootstrap compiler, see [Picklescript-Legacy-Compiler](https://github.com/pickle-foundation/Picklescript-Legacy-Compiler).
+The legacy Rust bootstrap compiler is maintained separately: [PickleScript-Legacy-Compiler](https://github.com/pickle-foundation/Picklescript-Legacy-Compiler).
 
 ## Build
 
-The compiler is self-hosted. The committed seed at
-`tools\diff\selfhost\seed.exe` is the bootstrap compiler, so no Rust
-toolchain, cargo, or network access is required.
+The compiler can rebuild itself using the committed bootstrap executable at `tools\diff\selfhost\seed.exe`. You don't need Rust, Cargo, or an internet connection.
 
-Build the Windows x86-64 CLI with the helper script:
+To build the Windows x86-64 CLI, run:
 
-```
+```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 ```
 
-This writes `dist\pklc.exe`. Use `-OutDir <path>` to choose another output
-directory. The first build takes a few minutes because the seed compiles the
-compiler and runtime from source. This is a development build: it resolves
-`runtime\` and `stdlib\` from this checkout, so keep the checkout available.
-The single-file release artifact is produced by the release build.
+The script writes `dist\pklc.exe`. You can change the output directory with `-OutDir <path>`.
 
-Or invoke the seed directly:
+The first build takes a few minutes because the seed compiles the compiler and runtime from source. The resulting executable is a development build and loads `runtime\` and `stdlib\` from the repository, so keep the checkout around.
 
-```
+The release build produces a standalone executable.
+
+### Build using the seed directly
+
+You can also run the bootstrap compiler yourself:
+
+```powershell
 New-Item -ItemType Directory -Force dist | Out-Null
 tools\diff\selfhost\seed.exe cli\pklc.pkl picklescript.toml dist\pklc.exe
 dist\pklc.exe --version
 ```
 
-The seed takes the source file, a historical placeholder, and the output path.
-The middle argument is ignored: the compiler lowers the whole import closure
-into one image, so there is no runtime archive to pass. `picklescript.toml` is
-a convenient existing file for that slot.
+The seed accepts a source file, a historical placeholder argument, and an output path. The middle argument is ignored. The compiler includes the full import closure in the output, so there's no runtime archive to supply. `picklescript.toml` is used here simply to fill the unused argument.
 
-To build the full set of test and development drivers:
+### Build the development drivers
 
-```
+To build the test and development drivers:
+
+```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\selfhost.ps1 -Seed tools\diff\selfhost\seed.exe
 ```
 
-This writes the drivers to `tools\diff\port`.
+The drivers are written to `tools\diff\port`.
 
 ## Targets
 
-`pklc build` accepts `--target win` (PE/COFF, x86-64), `--target linux`
-(ELF, x86-64), and `--target linux-arm64` (ELF, AArch64). The committed seed
-and `build.ps1` are Windows x86-64. Linux x86-64 is verified on Ubuntu;
-AArch64 is verified under `qemu-aarch64` only. See `CHANGELOG.md` for the
-current verification status.
+`pklc build` supports these targets:
 
-## Layout
+| Target | Format | Architecture |
+|---|---|---|
+| `win` | PE/COFF | x86-64 |
+| `linux` | ELF | x86-64 |
+| `linux-arm64` | ELF | AArch64 |
 
-- `compiler/` - the self-hosted Picklescript compiler: lexer, resolver, checker, x86-64 and AArch64 back ends, PE/COFF and ELF linkers.
-- `runtime/` - the runtime sources: GC engine, shadow registry, platform backends, box/math/mapping helpers.
-- `cli/` - the command-line drivers (build, run, test, cross-build).
-- `stdlib/` - the standard library.
-- `tools/` - the qualification batteries and the self-host genesis seed (`tools/diff/selfhost/seed.exe`, committed).
+The committed seed and `build.ps1` target Windows x86-64. Linux x86-64 has been tested on Ubuntu. Linux AArch64 has been tested under `qemu-aarch64`; it has not yet been verified on physical ARM64 hardware.
+
+See [CHANGELOG.md](CHANGELOG.md) for the latest platform and test status.
+
+## Repository layout
+
+- `compiler/` - compiler source, including the lexer, resolver, type checker, x86-64 and AArch64 backends, and PE/COFF and ELF linkers.
+- `runtime/` - garbage collector, shadow registry, platform backends, and runtime helpers.
+- `cli/` - command-line tools for building, running, testing, and cross-compiling.
+- `stdlib/` - standard library source.
+- `tools/` - build scripts, test suites, qualification tools, and the committed bootstrap compiler at `tools/diff/selfhost/seed.exe`.
 
 ## Verify a fresh clone
 
-Everything needed to build and test the toolchain ships in this repository - no Rust
-toolchain and no network access:
+The repository includes everything needed to build and test the toolchain. No Rust toolchain or network connection is required.
 
-```
+Run:
+
+```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\battery_lite.ps1
 ```
 
-This rebuilds the test drivers from the committed seed, then runs the compiler
-corpus (`tests/compiler/*_test.pkl`, 29 modules) and the full runtime assert
-suite (`tests/runtime/*_test.pkl`, 52 modules).
-Warm wall time is roughly 15-20 minutes on a plain desktop.
+This rebuilds the test drivers using the committed seed, then runs:
 
-## Build a test driver by hand
+- The compiler tests in `tests/compiler/*_test.pkl` (29 modules).
+- The runtime assertion tests in `tests/runtime/*_test.pkl` (52 modules).
 
-```
+A full run usually takes around 15–20 minutes on a desktop.
+
+## Build a test driver manually
+
+If you only need to build the compiler test driver:
+
+```powershell
 New-Item -ItemType Directory -Force tools\diff\port | Out-Null
 tools\diff\selfhost\seed.exe cli\test.pkl picklescript.toml tools\diff\port\pklc_test.exe
 tools\diff\port\pklc_test.exe tests\compiler\x64_test.pkl
-exit 0 = pass
 ```
 
-The seed's middle argument is the same historical placeholder; the test driver
-does not need a runtime archive.
+The test driver uses the same historical placeholder argument as the main compiler. It does not need a runtime archive.
 
-## Run a test suite
+An exit code of `0` means the test passed.
 
-The single-file `pklc` release wraps the same harness as `pklc test [file|dir]`.
-With no argument it discovers `tests/**/*_test.pkl` (or the caller directory),
-runs each suite against the runtime sources it carries, caches harnesses under
-`.pickle/test`, and exits nonzero if any suite fails.
+## Run tests with pklc
 
+The release version of `pklc` includes the test harness. Run a specific file or directory with:
 
+```powershell
+pklc test [file|dir]
+```
+
+With no path, `pklc test` searches for `tests/**/*_test.pkl` in the current project, or uses the caller's directory. It builds and runs each test against the runtime sources bundled with the executable, caches test harnesses under `.pickle/test`, and returns a nonzero exit code if a test fails.
