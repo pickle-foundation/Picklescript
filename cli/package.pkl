@@ -29,6 +29,8 @@ import { Conn, NetError, TcpStream } from std.net
 import { TlsStream } from std.tls
 import { HttpConn, HttpRequest, HttpResponse, hostHeader } from std.net.http
 import { abiIsDirLink } from runtime.abi_fs
+import { zipExtract, zipMembersSafe, zipNormalizeName, zipSafeMember } from cli.zip
+import { getEnvText } from cli.env
 
 const DEFAULT_REGISTRY: string = "https://picklescript.dpdns.org/api"
 const DEFAULT_PACKAGES: string = ".pickle/packages"
@@ -2787,78 +2789,11 @@ fn entryFor(name: string, v: VersionInfo, cs: ConstraintSet, project: Project, m
 // Install
 // ---------------------------------------------------------------------------
 
-fn tarCommand() -> string {
-    if (file_exists("C:/Windows/System32/tar.exe")) {
-        return "C:/Windows/System32/tar.exe"
-    }
-    "tar.exe"
-}
-
-/// A tar member name that stays beneath the extraction root: relative,
-/// forward-slash separated, no `..`, drive, UNC, backslash, or control byte.
-/// A leading `./` is the only accepted prefix.
+/// Kept as the name-side guard for tests and tooling. Backslashes are
+/// normalized to separators first, matching the ZIP reader.
 fn safeArchiveMember(name: string) -> bool {
-    var t = name
-    while (startsWithText(t, "./")) {
-        t = t.substring(2, len(t))
-    }
-    if (t == "" || t == ".") {
-        return true
-    }
-    if (startsWithText(t, "/") || indexOfText(t, ":") >= 0 || indexOfText(t, "\\") >= 0) {
-        return false
-    }
-    if (t == ".." || startsWithText(t, "../") || endsWithText(t, "/..") || indexOfText(t, "/../") >= 0) {
-        return false
-    }
-    for (b in bytes(t)) {
-        let c = b as int
-        if (c < 32 || c == 127) {
-            return false
-        }
-    }
-    true
+    zipSafeMember(zipNormalizeName(name))
 }
-
-/// Reject an archive before extraction when any member could escape the
-/// destination or is not a plain file or directory. `tar -tf` supplies the
-/// names; `tar -tvf` supplies the type in the first column (`-` file, `d`
-/// directory, `l` symlink, `h` hardlink, devices and fifos otherwise). Both
-/// listings come from the tool that would extract, so a format it cannot read
-/// fails here rather than halfway through a write.
-fn archiveMembersSafe(archive: string) -> bool {
-    let tar = tarCommand()
-    let names = Proc([tar, "-tf", archive]).run()
-    if (!names.ok()) {
-        return false
-    }
-    let details = Proc([tar, "-tvf", archive]).run()
-    if (!details.ok()) {
-        return false
-    }
-    let ns = names.lines()
-    let ds = details.lines()
-    if (len(ns) != len(ds)) {
-        return false
-    }
-    var i = 0
-    while (i < len(ns)) {
-        if (!safeArchiveMember(ns[i])) {
-            return false
-        }
-        let d = ds[i]
-        if (len(d) == 0) {
-            return false
-        }
-        let kind = d[0] as int
-        if (kind != 45 && kind != 100) {
-            return false
-        }
-        i = i + 1
-    }
-    true
-}
-
 /// Replace `dest` with a fresh empty directory. `removeTree` removes a link
 /// rather than following it, and `mkdir` - not `ensureDir` - fails when
 /// anything reappeared at the path, so extraction cannot be redirected through
@@ -2876,41 +2811,31 @@ fn resetDir(dest: string) -> bool {
     mkdir(dest)
 }
 
+/// Read a ZIP archive and install it into `dest`.
+///
+/// The archive is validated before the destination is touched, so a rejected
+/// member cannot leave a half-written tree behind. `zipExtract` also refuses
+/// absolute names, `..`, backslashes and symlinks; it inflates stored and
+/// deflated members and verifies every CRC.
 fn extractArchive(archive: string, dest: string) -> bool {
-    if (!archiveMembersSafe(archive)) {
-        return false
+    match (read_file(archive)) {
+        case none -> false
+        case some(src) -> {
+            let data = bytes(src)
+            if (!zipMembersSafe(data)) {
+                return false
+            }
+            if (!resetDir(dest)) {
+                return false
+            }
+            if (!zipExtract(data, dest)) {
+                let _ = removeTree(dest)
+                return false
+            }
+            true
+        }
     }
-    if (!resetDir(dest)) {
-        return false
-    }
-    let tar = tarCommand()
-    var args = List<string>()
-    args.push(tar)
-    args.push("-xf")
-    args.push(archive)
-    args.push("-C")
-    args.push(dest)
-    args.push("--strip-components")
-    args.push("1")
-    let r = Proc(args).run()
-    if (r.ok()) {
-        return true
-    }
-    // A release asset zip may not have the GitHub zipball's single top-level
-    // directory. Retry without stripping into a clean directory.
-    if (!resetDir(dest)) {
-        return false
-    }
-    var plain = List<string>()
-    plain.push(tar)
-    plain.push("-xf")
-    plain.push(archive)
-    plain.push("-C")
-    plain.push(dest)
-    let r2 = Proc(plain).run()
-    r2.ok()
 }
-
 fn packageDir(project: Project, vendor: string, pkg: string, version: string) -> string {
     joinPath(project.packages_dir, vendor + "/" + pkg + "/" + version)
 }
@@ -3966,101 +3891,5 @@ fn publishToken(project: Project) -> string {
     match (read_file(joinPath(project.root, ".pickle/token"))) {
         case some(text) -> trimText(text)
         case none -> ""
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Environment (the CLI already has this private helper; keep a copy here so
-// `cli.package` does not depend on `cli.pklc` and create an import cycle).
-// ---------------------------------------------------------------------------
-
-fn wideUnitAt(w: *int, i: int) -> int {
-    unsafe {
-        return (w[i >> 2] >> ((i & 3) * 16)) & 65535
-    }
-}
-
-fn wideStep(w: *int, i: int, n: int) -> int {
-    let u = wideUnitAt(w, i)
-    if (u >= 55296 && u <= 56319 && (i + 1) < n) {
-        let lo = wideUnitAt(w, i + 1)
-        if (lo >= 56320 && lo <= 57343) {
-            return 2
-        }
-    }
-    1
-}
-
-fn wideCp(w: *int, i: int, n: int) -> int {
-    let u = wideUnitAt(w, i)
-    if (wideStep(w, i, n) == 2) {
-        let lo = wideUnitAt(w, i + 1)
-        return 65536 + ((u - 55296) * 1024) + (lo - 56320)
-    }
-    if (u >= 55296 && u <= 57343) {
-        return 65533
-    }
-    u
-}
-
-fn pushCp(out: List<byte>, cp: int) {
-    if (cp < 128) {
-        out.push(cp as byte)
-    } else if (cp < 2048) {
-        out.push((192 + (cp / 64)) as byte)
-        out.push((128 + (cp % 64)) as byte)
-    } else if (cp < 65536) {
-        out.push((224 + (cp / 4096)) as byte)
-        out.push((128 + ((cp / 64) % 64)) as byte)
-        out.push((128 + (cp % 64)) as byte)
-    } else {
-        out.push((240 + (cp / 262144)) as byte)
-        out.push((128 + ((cp / 4096) % 64)) as byte)
-        out.push((128 + ((cp / 64) % 64)) as byte)
-        out.push((128 + (cp % 64)) as byte)
-    }
-}
-
-fn wideSlice(w: *int, start: int, n: int) -> string {
-    let out = bytes("")
-    var i = 0
-    let stop = start + n
-    while (i < n) {
-        pushCp(out, wideCp(w, start + i, stop))
-        i = i + wideStep(w, start + i, stop)
-    }
-    str(out)
-}
-
-fn getEnvText(key: string) -> string {
-    unsafe {
-        let w = win_get_environment_strings_w()
-        if (w == 0) {
-            return ""
-        }
-        let wp = w as *int
-        let prefix = key + "="
-        var pos = 0
-        var found = ""
-        var have = false
-        while (!have) {
-            var end = pos
-            while (wideUnitAt(wp, end) != 0) {
-                end = end + 1
-            }
-            if (end == pos) {
-                have = true
-            } else {
-                let entry = wideSlice(wp, pos, end - pos)
-                if (startsWithText(entry, prefix)) {
-                    found = entry.substring(len(prefix), len(entry))
-                    have = true
-                } else {
-                    pos = end + 1
-                }
-            }
-        }
-        let _ = win_free_environment_strings_w(w)
-        found
     }
 }

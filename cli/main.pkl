@@ -10,11 +10,15 @@ import { checkProgram } from compiler.checkcore
 import { frontendChecked } from compiler.front
 import { emitIr } from compiler.emit
 import { irModuleStr, irxModuleStr } from compiler.ir
-import { recordedDeps, lookup, store } from compiler.cache
+import { recordedDeps, lookup, store, sortStrings } from compiler.cache
 import { catalogue, explainById, normalizeId } from compiler.error
-import { splitLines, subStr } from compiler.front
+import { splitLines, subStr, setWorkspaceRoot } from compiler.front
 import { renderHistory, renderBuilds, renderExplainHistory, gitRoot, historyFor } from cli.history
 import { currentDir } from std.process
+import { pathJoin, pathNormalize, pathName, pathDir } from std.fs
+import { randomBytes } from std.crypto
+import { cstrOf } from runtime.abi_cstr
+import { abiFileExists, abiMkdir, abiCurrentDir, abiReadFile, abiWriteFile, abiListDir, abiDelete } from runtime.abi_fs
 import { writeStderr, writeConsoleLine } from runtime.abi_stdio
 import { STR_BYTES_OFF } from runtime.layout
 import { abiStrFromF64 } from runtime.abi_float
@@ -28,13 +32,17 @@ import { abiClassNew, abiObjSlotGet, abiObjSlotSet, abiSizeWords } from runtime.
 import { abiPrintObj, abiPrintNewline } from runtime.abi_console
 import { abiExit } from runtime.abi_os
 import { abiExcUncaught } from runtime.abi_exception
-import { abiFileExists, abiMkdir, abiCurrentDir, abiReadFile, abiWriteFile, abiListDir } from runtime.abi_fs
 import { abiEnumNew, abiEnumTag, abiEnumField, abiEnumSetField, abiEnumEq } from runtime.abi_enum
 import { abiMapNew, abiMapSet, abiMapGetBoxed, abiMapGet, abiMapHas, abiMapRemove, abiMapLen, abiMapKeys, abiMapValues } from runtime.abi_map
 import { abiTupleNew, abiTupleLen, abiTupleSetField, abiTupleField } from runtime.abi_tuple
 import { resolve } from compiler.resolvecore
-import { parseBuildOptions } from cli.buildcmd
+import { SYS_ARCH } from runtime.abi_sys
+import { parseBuildOptions, defaultBuildTarget } from cli.buildcmd
 import { buildLinuxArch } from cli.linuxbuild
+import { lowerProgram, newObjs, linkExe } from cli.buildlib
+import { runTestFile } from cli.testlib
+import { runPackageCommand } from cli.package
+import { getEnvText } from cli.env
 
 fn lex(src: string) -> List<LexedToken> {
     let lx = Lexer(bytes(src), 0, 0, none, range(0), 0)
@@ -549,14 +557,629 @@ fn pklcSayLine(s: string) {
     println(s)
 }
 
-/// `build [--target linux] [-o <path>] [--runtime <dir>] <file.pkl>`.
-/// The POSIX front end builds ELF only; the Windows front end owns the PE
-/// path. Both parse the same flags through `cli.buildcmd`.
+// ---------------------------------------------------------------------------
+// POSIX front end
+//
+// This is the same command surface as cli/pklc.pkl on Windows. The build,
+// run, check and test paths lower in-process to ELF; `--target win` uses the
+// same COFF writer the Windows driver does, so a Linux pklc can also produce a
+// Windows image.
+// ---------------------------------------------------------------------------
+
+fn pklcCallerDir() -> string {
+    match (currentDir()) {
+        case some(d) -> {
+            return d
+        }
+        case none -> {
+            return "."
+        }
+    }
+}
+
+fn pklcJoin(a: string, b: string) -> string {
+    pathJoin(a, b)
+}
+
+fn pklcAbs(base: string, p: string) -> string {
+    if (len(p) > 0 && (p[0] as int) == 47) {
+        return pathNormalize(p)
+    }
+    if (base == "") {
+        return pathNormalize(p)
+    }
+    pathNormalize(pathJoin(base, p))
+}
+
+fn pklcStartsWith(s: string, pre: string) -> bool {
+    let sb = bytes(s)
+    let pb = bytes(pre)
+    if (len(pb) > len(sb)) {
+        return false
+    }
+    var i = 0
+    while (i < len(pb)) {
+        if (sb[i] != pb[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn pklcHasSlash(p: string) -> bool {
+    var i = 0
+    while (i < len(p)) {
+        if ((p[i] as int) == 47) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn pklcStripPkl(p: string) -> string {
+    if (hasSuffix(p, ".pkl")) {
+        return subStr(p, 0, len(p) - 4)
+    }
+    p
+}
+
+fn pklcSafeName(s: string) -> string {
+    let bs = bytes(s)
+    var out = ""
+    var i = 0
+    while (i < len(bs)) {
+        let c = bs[i] as int
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45
+        if (ok) {
+            out += "{bs[i] as char}"
+        } else {
+            out += "_"
+        }
+        i = i + 1
+    }
+    if (out == "") {
+        return "program"
+    }
+    out
+}
+
+fn pklcHexByte(v: int) -> string {
+    let digits = "0123456789abcdef"
+    let hi = (v / 16) & 15
+    let lo = v & 15
+    subStr(digits, hi, 1) + subStr(digits, lo, 1)
+}
+
+fn pklcHex(bs: List<byte>, start: int, n: int) -> string {
+    var out = ""
+    var i = start
+    let end = start + n
+    while (i < end) {
+        out += pklcHexByte(bs[i] as int)
+        i = i + 1
+    }
+    out
+}
+
+fn pklcIdent(s: string) -> bool {
+    let bs = bytes(s)
+    if (len(bs) == 0) {
+        return false
+    }
+    let c0 = bs[0] as int
+    let lead = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95
+    if (!lead) {
+        return false
+    }
+    var i = 1
+    while (i < len(bs)) {
+        let c = bs[i] as int
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+        if (!ok) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// The first word of `/proc/self/cmdline`, resolved to an absolute path. This
+/// is how the POSIX CLI finds the checkout it was built in; Linux has no
+/// Win32 `GetModuleFileName`.
+fn pklcExePath() -> string {
+    match (read_file("/proc/self/cmdline")) {
+        case some(cmdline) -> {
+            let bb = bytes(cmdline)
+            var n = 0
+            while (n < len(bb) && (bb[n] as int) != 0) {
+                n = n + 1
+            }
+            if (n == 0) {
+                return ""
+            }
+            let arg0 = subStr(cmdline, 0, n)
+            if ((arg0[0] as int) == 47) {
+                return pathNormalize(arg0)
+            }
+            if (pklcHasSlash(arg0)) {
+                return pathNormalize(pathJoin(pklcCallerDir(), arg0))
+            }
+            return pklcFindOnPath(arg0)
+        }
+        case none -> {
+            return ""
+        }
+    }
+}
+
+fn pklcFindOnPath(name: string) -> string {
+    let search = getEnvText("PATH")
+    if (search == "") {
+        return ""
+    }
+    var start = 0
+    var i = 0
+    while (i <= len(search)) {
+        if (i == len(search) || (search[i] as int) == 58) {
+            let dir = subStr(search, start, i - start)
+            var cand = ""
+            if (dir == "") {
+                cand = "./" + name
+            } else {
+                cand = pathJoin(dir, name)
+            }
+            if (abiFileExists(cand)) {
+                return pathNormalize(cand)
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn pklcIsCheckoutRoot(dir: string) -> bool {
+    if (dir == "") {
+        return false
+    }
+    if (!abiFileExists(pathJoin(dir, "picklescript.toml"))) {
+        return false
+    }
+    if (!abiFileExists(pathJoin(dir, "runtime"))) {
+        return false
+    }
+    abiFileExists(pathJoin(dir, "stdlib"))
+}
+
+/// Point the frontend at the checkout the executable lives in, or at the
+/// checkout containing the caller's directory. A source program outside the
+/// tree still resolves `std.*` and `runtime.*` from the CLI's own tree.
+fn pklcEnsureWorkspace() {
+    var dir = pklcCallerDir()
+    var depth = 0
+    while (dir != "" && depth < 8) {
+        if (pklcIsCheckoutRoot(dir)) {
+            setWorkspaceRoot(dir)
+            return
+        }
+        let parent = pathDir(dir)
+        if (parent == dir) {
+            break
+        }
+        dir = parent
+        depth = depth + 1
+    }
+    let exe = pklcExePath()
+    if (exe != "") {
+        var exeDir = pathDir(exe)
+        depth = 0
+        while (exeDir != "" && depth < 8) {
+            if (pklcIsCheckoutRoot(exeDir)) {
+                setWorkspaceRoot(exeDir)
+                return
+            }
+            let parent = pathDir(exeDir)
+            if (parent == exeDir) {
+                return
+            }
+            exeDir = parent
+            depth = depth + 1
+        }
+    }
+}
+
+fn pklcSourcePath(arg: string) -> string? {
+    let full = pklcAbs(pklcCallerDir(), arg)
+    if (!abiFileExists(full)) {
+        println("pklc: source file not found: " + arg)
+        return none
+    }
+    full
+}
+
+fn pklcRequireSource(arg: string) -> string {
+    if (let some(s) = pklcSourcePath(arg)) {
+        return s
+    }
+    exit(1)
+    ""
+}
+
+fn pklcTempBase() -> string {
+    let t = getEnvText("TMPDIR")
+    if (t != "") {
+        return t
+    }
+    if (abiFileExists("/tmp")) {
+        return "/tmp"
+    }
+    pklcCallerDir()
+}
+
+/// Create a fresh private directory under `<base>/picklescript`. `mkdir` is
+/// the uniqueness check: a guessed name cannot make the compiler adopt an
+/// attacker-created directory.
+fn pklcMakeTempDir(base: string) -> string? {
+    let root = pathJoin(base, "picklescript")
+    if (!abiFileExists(root)) {
+        let _ = mkdir(root)
+    }
+    if (!abiFileExists(root)) {
+        return none
+    }
+    var attempt = 0
+    while (attempt < 16) {
+        match (randomBytes(16)) {
+            case some(bs) -> {
+                let dir = pathJoin(root, pklcHex(bs, 0, len(bs)))
+                if (mkdir(dir)) {
+                    return dir
+                }
+            }
+            case none -> {}
+        }
+        attempt = attempt + 1
+    }
+    none
+}
+
+fn pklcTempExe(source: string) -> string? {
+    if (let some(dir) = pklcMakeTempDir(pklcTempBase())) {
+        let name = pklcSafeName(pklcStripPkl(pathName(source)))
+        return pathJoin(dir, name)
+    }
+    none
+}
+
+fn pklcRequireTemp(source: string) -> string {
+    if (let some(t) = pklcTempExe(source)) {
+        return t
+    }
+    println("pklc: cannot create a temporary executable")
+    exit(1)
+    ""
+}
+
+fn pklcDropTemp(exe: string) {
+    let _ = abiDelete(exe)
+    let dir = pathDir(exe)
+    if (dir != "") {
+        let _ = abiDelete(dir)
+    }
+}
+
+/// ELF images are not executable by default; `write_file` creates 0666 minus
+/// the umask, so a run/build output needs 0755 before `execve`.
+fn pklcMakeExecutable(path: string) -> bool {
+    unsafe {
+        let c = cstrOf(path)
+        // fchmodat(AT_FDCWD, path, 0755, 0): 268 on x86-64, 53 on AArch64.
+        var nr = 268
+        if (SYS_ARCH == "arm64") {
+            nr = 53
+        }
+        let rc = sys_syscall(nr, -100, c as int, 493, 0, 0, 0)
+        free(c)
+        return rc == 0
+    }
+}
+
+fn pklcCompileElf(source: string, output: string, target: string) -> bool {
+    var arch = ""
+    if (target == "linux-arm64") {
+        arch = "arm64"
+    }
+    buildLinuxArch(source, output, arch, "", true, false)
+}
+
+fn pklcCompileWin(source: string, output: string) -> bool {
+    if (let some(src) = read_file(source)) {
+        let sinks = DiagnosticSink()
+        if (let some(program) = lowerProgram(source, src, sinks)) {
+            var objects = newObjs()
+            objects.push(program.obj)
+            if (let some(err) = linkExe(objects, output, program.overrides)) {
+                println("pklc: " + err)
+                return false
+            }
+            let text = sinks.renderAll()
+            if (text != "") {
+                print(text)
+            }
+            if (sinks.anyError()) {
+                let _ = abiDelete(output)
+                return false
+            }
+            return true
+        }
+        let text = sinks.renderAll()
+        if (text != "") {
+            print(text)
+        }
+        return false
+    }
+    println("pklc: cannot read source " + source)
+    false
+}
+
+fn pklcRunProgram(source: string, programArgs: List<string>) {
+    let exe = pklcRequireTemp(source)
+    let target = defaultBuildTarget()
+    if (!pklcCompileElf(source, exe, target)) {
+        pklcDropTemp(exe)
+        exit(1)
+    }
+    if (!pklcMakeExecutable(exe)) {
+        println("pklc: cannot make " + exe + " executable")
+        pklcDropTemp(exe)
+        exit(1)
+    }
+    var argv = List<string>()
+    argv.push(exe)
+    for (a in programArgs) {
+        argv.push(a)
+    }
+    let r = run_cmd(argv, pklcCallerDir(), none, none, none, none, none, true)
+    pklcDropTemp(exe)
+    if (let some(t) = r) {
+        match (t) {
+            case (code, out, err, timed) -> {
+                if (let some(c) = code) {
+                    exit(c)
+                }
+            }
+            case _ -> {}
+        }
+    }
+    exit(1)
+}
+
+fn pklcRunCheck(argv: List<string>) {
+    if (len(argv) < 2) {
+        println("pklc: usage: pklc check <file.pkl>")
+        exit(1)
+    }
+    let src = pklcRequireSource(argv[1])
+    let exe = pklcRequireTemp(src)
+    let ok = pklcCompileElf(src, exe, defaultBuildTarget())
+    pklcDropTemp(exe)
+    if (!ok) {
+        exit(1)
+    }
+    println("ok " + src)
+}
+
+fn pklcRunNew(argv: List<string>) {
+    if (len(argv) < 2) {
+        println("pklc: usage: pklc new <name>")
+        exit(1)
+    }
+    let name = argv[1]
+    if (!pklcIdent(name)) {
+        println("pklc: project name must be a valid module identifier")
+        exit(1)
+    }
+    let dir = pklcJoin(pklcCallerDir(), name)
+    if (abiFileExists(dir)) {
+        println("pklc: already exists: " + dir)
+        exit(1)
+    }
+    mkdir(dir)
+    if (!abiFileExists(dir)) {
+        println("pklc: cannot create " + dir)
+        exit(1)
+    }
+    let text = "module " + name + "\n\nfn main() \{\n    println(\"Hello from " + name + "!\")\n\}\n"
+    let file = pklcJoin(dir, "main.pkl")
+    if (!write_file(file, text)) {
+        println("pklc: cannot write " + file)
+        exit(1)
+    }
+    println("created " + file)
+    println("run it with: pklc run \"" + file + "\"")
+}
+
+fn pklcIsDir(p: string) -> bool {
+    match (list_dir(p)) {
+        case some(_) -> true
+        case none -> false
+    }
+}
+
+fn pklcSkipTestDir(name: string) -> bool {
+    name == ".git" || name == ".pickle" || name == "target" || name == "tools" || name == "node_modules" || name == "bin" || name == "obj"
+}
+
+fn pklcCollectTests(dir: string, out: List<string>) {
+    if (let some(entries) = list_dir(dir)) {
+        for (e in entries) {
+            let name = pathName(e)
+            if (hasSuffix(name, "_test.pkl")) {
+                out.push(e)
+            } else {
+                if (pklcIsDir(e)) {
+                    if (!pklcSkipTestDir(name)) {
+                        pklcCollectTests(e, out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pklcRelPath(base: string, p: string) -> string {
+    if (pklcStartsWith(p, base + "/")) {
+        return subStr(p, len(base) + 1, len(p) - len(base) - 1)
+    }
+    p
+}
+
+fn pklcProjectRoot() -> string {
+    var dir = pklcCallerDir()
+    while (dir != "") {
+        if (abiFileExists(pathJoin(dir, "picklescript.toml"))) {
+            return dir
+        }
+        let parent = pathDir(dir)
+        if (parent == dir || parent == "") {
+            break
+        }
+        dir = parent
+    }
+    pklcCallerDir()
+}
+
+fn pklcRunTest(argv: List<string>) {
+    var explicit = ""
+    var haveExplicit = false
+    var i = 1
+    while (i < len(argv)) {
+        let a = argv[i]
+        if (a == "-h" || a == "--help") {
+            println("pklc: usage: pklc test [file|dir]")
+            return
+        }
+        if (haveExplicit) {
+            println("pklc: unexpected argument: " + a)
+            exit(1)
+        }
+        explicit = a
+        haveExplicit = true
+        i = i + 1
+    }
+    let caller = pklcCallerDir()
+    var targets = List<string>()
+    if (haveExplicit) {
+        let full = pklcAbs(caller, explicit)
+        if (!abiFileExists(full)) {
+            println("pklc: test path not found: " + explicit)
+            exit(1)
+        }
+        if (pklcIsDir(full)) {
+            pklcCollectTests(full, targets)
+        } else {
+            targets.push(pklcRelPath(caller, full))
+        }
+    } else {
+        let testsDir = pklcJoin(caller, "tests")
+        if (abiFileExists(testsDir) && pklcIsDir(testsDir)) {
+            pklcCollectTests(testsDir, targets)
+        } else {
+            pklcCollectTests(caller, targets)
+        }
+    }
+    if (len(targets) == 0) {
+        println("pklc: no test files found")
+        exit(1)
+    }
+    var k = 0
+    while (k < len(targets)) {
+        targets[k] = pklcRelPath(caller, targets[k])
+        k = k + 1
+    }
+    sortStrings(targets)
+    let root = pklcProjectRoot()
+    let cacheRoot = pklcJoin(root, ".pickle")
+    if (!abiFileExists(cacheRoot)) {
+        let _ = mkdir(cacheRoot)
+    }
+    let outDir = pklcJoin(cacheRoot, "test")
+    if (!abiFileExists(outDir)) {
+        let _ = mkdir(outDir)
+    }
+    if (!abiFileExists(outDir)) {
+        println("pklc: cannot create test output directory " + outDir)
+        exit(1)
+    }
+    var passed = 0
+    var failed = 0
+    var idx = 0
+    while (idx < len(targets)) {
+        if (idx > 0) {
+            println("")
+        }
+        let code = runTestFile(targets[idx], outDir)
+        if (code == 0) {
+            passed = passed + 1
+        } else {
+            failed = failed + 1
+        }
+        idx = idx + 1
+    }
+    println("")
+    println("pklc test: " + str(passed) + " file(s) passed; " + str(failed) + " failed")
+    if (failed > 0) {
+        exit(1)
+    }
+}
+
+fn pklcHelp() {
+    println("PickleScript " + VERSION + " (linux)")
+    println("")
+    println("Usage:")
+    println("  pklc run <file.pkl> [args...]      compile and run a program")
+    println("  pklc build <file.pkl> [-o <out>]   compile a standalone executable")
+    println("  pklc check <file.pkl>              compile and validate")
+    println("  pklc test [file|dir]               run test fn suites (default: tests/**/*_test.pkl)")
+    println("  pklc new <name>                    create <name>/main.pkl here")
+    println("  pklc add <vendor/package>          add a dependency and install it")
+    println("  pklc install                       install picklescript.lock")
+    println("  pklc update                        resolve and install latest allowed")
+    println("  pklc remove <vendor/package>       drop a dependency")
+    println("  pklc list                          list installed packages")
+    println("  pklc info <vendor/package>         show registry metadata")
+    println("  pklc search [query]                search the registry")
+    println("  pklc publish [--repo <url>]        submit the repo to the registry")
+    println("  pklc jar                           pickle diagnostics")
+    println("  pklc --version                     print the version")
+    println("  pklc help                          show this help")
+    println("")
+    println("Compiler diagnostics:")
+    println("  pklc lex|ir|irx|explain|history|builds ...")
+    println("")
+    println("A bare .pkl path is treated as 'run'.")
+}
+
+/// `build [--target win|linux|linux-arm64] [-o <path>] [--runtime <dir>] <file.pkl>`.
+/// The POSIX front end defaults to its host target and can cross-build every
+/// target the compiler knows.
 fn runBuildCmd(argv: List<string>) {
     if (let some(opts) = parseBuildOptions(argv)) {
-        if (opts.target != "linux" && opts.target != "linux-arm64") {
-            println("pklc: this binary builds linux targets; use the windows pklc for " + opts.target)
+        let parent = pathDir(opts.output)
+        if (parent != "" && !abiFileExists(parent)) {
+            println("pklc: output directory does not exist: " + parent)
             exit(1)
+        }
+        if (opts.target == "win") {
+            let src = pklcRequireSource(opts.source)
+            let output = pklcAbs(pklcCallerDir(), opts.output)
+            if (!pklcCompileWin(src, output)) {
+                exit(1)
+            }
+            println("built " + output)
+            return
         }
         var arch = ""
         if (opts.target == "linux-arm64") {
@@ -564,6 +1187,13 @@ fn runBuildCmd(argv: List<string>) {
         }
         if (!buildLinuxArch(opts.source, opts.output, arch, opts.rtDir, opts.link, opts.keepObject)) {
             exit(1)
+        }
+        if (opts.link) {
+            let full = pklcAbs(pklcCallerDir(), opts.output)
+            if (!pklcMakeExecutable(full)) {
+                println("pklc: cannot make " + full + " executable")
+                exit(1)
+            }
         }
         println("built " + opts.output)
         return
@@ -573,86 +1203,103 @@ fn runBuildCmd(argv: List<string>) {
 
 fn main() {
     let argv = args()
-    if (len(argv) >= 1) {
-        if (argv[0] == "--version" || argv[0] == "-V") {
-            println("pickle " + VERSION)
-            return
-        }
-        if (argv[0] == "jar") {
-            pklcSayLine("🥒 Pickle Jar Diagnostics")
-            pklcSayLine("")
-            pklcSayLine("Compiler: healthy")
-            pklcSayLine("Parser: fermented")
-            pklcSayLine("Resolver: brined")
-            pklcSayLine("Emitter: still soaking")
-            pklcSayLine("")
-            pklcSayLine("Vinegar: ██████████ 100%")
-            pklcSayLine("Jar integrity: acceptable")
-            return
-        }
-        if (argv[0] == "explain") {
-            runExplain(argv)
-            return
-        }
-        if (argv[0] == "history") {
-            runHistoryCmd(argv)
-            return
-        }
-        if (argv[0] == "builds") {
-            runBuildsCmd(argv)
-            return
-        }
-        if (argv[0] == "irx") {
-            runIrx(argv)
-            return
-        }
-        if (argv[0] == "build") {
-            runBuildCmd(argv)
-            return
-        }
-        if (argv[0] == "lex") {
-            runLexCmd(argv)
-            return
-        }
-        if (argv[0] == "ir") {
-            runIrCmd(argv)
-            return
-        }
-        if (argv[0] == "check") {
-            runCheckCmd(argv)
-            return
-        }
+    if (len(argv) == 0) {
+        pklcHelp()
+        return
     }
-    mkdir("tools/diff/port")
-    var names = List<string>()
-    if (len(argv) > 0) {
-        for (a in argv) {
-            names.push(a)
-        }
-    } else if (let some(files) = list_dir("tests/pickle")) {
-        for (f in files) {
-            if (hasSuffix(f, ".pkl")) {
-                names.push(f)
-            }
-        }
+    let cmd = argv[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        println("pickle " + VERSION)
+        return
     }
-    for (f in names) {
-        if (let some(src) = read_file(f)) {
-            println("PROC " + f)
-            let out = lexSource(src)
-            let base = pathBase(f)
-            write_file("tools/diff/port/" + base + ".lex", out)
-            write_file("tools/diff/port/" + base + ".parse", parseSource(src) + "\n")
-            write_file("tools/diff/port/" + base + ".resolve", resolveSource(src) + "\n")
-            write_file("tools/diff/port/" + base + ".check", checkSource(src) + "\n")
-            write_file("tools/diff/port/" + base + ".ir", irSource(f, src))
-            // The per-phase dump path is the comparison harness's reference output, so it
-            // always lowers from source (`cfg = none`) rather than trusting a
-            // cached rendering.
-            write_file("tools/diff/port/" + base + ".irx", irxSource(f, src, none))
-        } else {
-            println("error: cannot read " + f)
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+        pklcHelp()
+        return
+    }
+    if (cmd == "jar") {
+        pklcSayLine("🥒 Pickle Jar Diagnostics")
+        pklcSayLine("")
+        pklcSayLine("Compiler: healthy")
+        pklcSayLine("Parser: fermented")
+        pklcSayLine("Resolver: brined")
+        pklcSayLine("Emitter: still soaking")
+        pklcSayLine("")
+        pklcSayLine("Vinegar: ██████████ 100%")
+        pklcSayLine("Jar integrity: acceptable")
+        return
+    }
+    if (cmd == "add" || cmd == "install" || cmd == "i" || cmd == "update" || cmd == "upgrade" || cmd == "remove" || cmd == "rm" || cmd == "uninstall" || cmd == "list" || cmd == "ls" || cmd == "info" || cmd == "show" || cmd == "search" || cmd == "find" || cmd == "publish") {
+        exit(runPackageCommand(argv))
+    }
+    pklcEnsureWorkspace()
+    if (cmd == "run") {
+        if (len(argv) < 2) {
+            println("pklc: usage: pklc run <file.pkl> [args...]")
             exit(1)
         }
+        let src = pklcRequireSource(argv[1])
+        var rest = List<string>()
+        var i = 2
+        while (i < len(argv)) {
+            rest.push(argv[i])
+            i = i + 1
+        }
+        pklcRunProgram(src, rest)
+        return
     }
+    if (cmd == "build") {
+        runBuildCmd(argv)
+        return
+    }
+    if (cmd == "check") {
+        pklcRunCheck(argv)
+        return
+    }
+    if (cmd == "new") {
+        pklcRunNew(argv)
+        return
+    }
+    if (cmd == "test") {
+        pklcRunTest(argv)
+        return
+    }
+    if (cmd == "explain") {
+        runExplain(argv)
+        return
+    }
+    if (cmd == "history") {
+        runHistoryCmd(argv)
+        return
+    }
+    if (cmd == "builds") {
+        runBuildsCmd(argv)
+        return
+    }
+    if (cmd == "irx") {
+        runIrx(argv)
+        return
+    }
+    if (cmd == "lex") {
+        runLexCmd(argv)
+        return
+    }
+    if (cmd == "ir") {
+        runIrCmd(argv)
+        return
+    }
+    if (hasSuffix(cmd, ".pkl") || abiFileExists(pklcAbs(pklcCallerDir(), cmd))) {
+        let src = pklcRequireSource(cmd)
+        var rest = List<string>()
+        var i = 1
+        while (i < len(argv)) {
+            rest.push(argv[i])
+            i = i + 1
+        }
+        pklcRunProgram(src, rest)
+        return
+    }
+    println("pklc: unknown command: " + cmd)
+    println("")
+    pklcHelp()
+    exit(1)
 }
