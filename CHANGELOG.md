@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 
 - Linux x86-64 self-hosted toolchain on the 0.2 line: a freestanding ELF
@@ -14,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   syscalls, and cross-building from Windows. Verified on Ubuntu 26.04 with no
   C toolchain or libc: the cross-built compiler is 11,367,424 bytes,
   SHA-256
-  `BF0BC3EC2B9BED799D141AF4F7C4899BC4509F9DE24F00F8B44139AE4F20B158`, and
-  its self-rebuild is byte-identical. Not yet released or tagged.
+  `607B0DBB799DB1F8495BF0371126BBC3427A3EB6D33562B81DDF44BB6B1B6E2D`, and
+  its self-rebuild is byte-identical.
 
 - A POSIX stream backend (`abi_stream_posix`) mirroring the Windows stream
   symbols, so `std.fs` append/read works on Linux.
@@ -32,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `build --target linux-arm64` in both drivers. The cross-built compiler and
   the compiler it builds from its own source are byte-identical (7,140,352
   bytes, SHA-256
-  `0C4DEF8DA663609EEBFF8825EED54ABF75147E8B8CE2C9D64673CE6B3C330074`),
+  `58AC7CB8E2DD388D8C009D29A1DF96FFE07671D77548A9F36B8BB4F9BF93F38D`),
   so ARM64 reaches its own fixed point. Verified under `qemu-aarch64` only.
 
 - `runtime.abi_sysno` now owns every Linux syscall number, argument shape and
@@ -227,5 +229,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Windows x64 self-hosted PickleScript toolchain: compiler, CLI, package
   manager, test harness, PE linker, and the standalone `pklc` release driver.
 
-[Unreleased]: https://github.com/pickle-foundation/Picklescript/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/pickle-foundation/Picklescript/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.2.0
 [0.1.0]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.1.0
