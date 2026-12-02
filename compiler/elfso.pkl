@@ -1,0 +1,662 @@
+module compiler.elfso
+
+import { IrExport } from compiler.ir
+import { branchInRange } from compiler.a64
+import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64, pushU32, pushU64, pushU8, pushU16 } from compiler.elf
+import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, shSize, strAt, alignUp, inRange, rel32Fits, sectionOk, symValueOk, hasUnresolved, joinNames, writePhdr, maxInt, x64Arch, arm64Arch } from compiler.elflink
+
+/// Link one `compiler.elf` relocatable object into a self-contained ELF
+/// shared object (`ET_DYN`).
+///
+/// THE CONTRACT. The object is the same one the executable path links, so the
+/// artifact kind never changes code generation. The shared object keeps the
+/// linker-supplied runtime stubs (`pkl_syscall`, `pkl_cas`, `memcpy`, ...) but
+/// has no `_start`, no interpreter, no libc and no external dependencies.
+/// A host opens it with `dlopen`, resolves the exported names with `dlsym`,
+/// and calls the reserved `pickle_init` symbol before its first non-trivial
+/// export. `pickle_init` seeds the runtime and runs class/global/static setup
+/// exactly once; dlopen itself runs no Pickle code under the loader lock.
+///
+/// POSITION INDEPENDENCE. The image is linked at base zero. Every internal
+/// address is materialised PC-relative, so no dynamic relocation is needed and
+/// no page is writable and executable at the same time. An absolute address in
+/// `.text` is rejected: accepting one would force a text relocation, which
+/// hardened loaders refuse.
+///
+/// SYMBOL LOOKUP. `.dynsym` contains exactly the `#[export]` names plus
+/// `pickle_init`. A SysV `.hash` table is present because `dlopen`/`dlsym`
+/// need a hash table to find a symbol; internal symbols are not exported.
+///
+/// LAYOUT (all offsets equal virtual addresses because the base is zero):
+///
+///   file 0x0000  ELF header + five program headers
+///   file 0x1000  init thunk, runtime stubs, object `.text`   (R|X)
+///   next page    object `.rdata`, `.dynstr`, `.dynsym`, `.hash` (R)
+///   next page    object `.data`, `.dynamic`                  (RW)
+///
+/// PT_GNU_STACK marks the stack read-write, never executable.
+
+const SO_PAGE: int = 0x1000
+const SO_EHDR: int = 64
+const SO_PHDR: int = 56
+const SO_PHNUM: int = 5
+
+class SoExport {
+    var name: string
+    var symbol: string
+
+    constructor(n: string, s: string) {
+        this.name = n
+        this.symbol = s
+    }
+}
+
+fn nameLess(a: string, b: string) -> bool {
+    var i = 0
+    while (i < len(a) && i < len(b)) {
+        let ca = a[i] as int
+        let cb = b[i] as int
+        if (ca != cb) {
+            return ca < cb
+        }
+        i = i + 1
+    }
+    len(a) < len(b)
+}
+
+/// Copy the user exports, reject the reserved name, sort by exported name and
+/// reject duplicates. Sorting up front lets the dynamic string table and the
+/// table sizes be computed before the symbol addresses are known.
+fn sortSoExports(exports: List<IrExport>) -> List<SoExport>? {
+    var chosen = List<SoExport>()
+    for (e in exports) {
+        if (e.name == "pickle_init" || e.symbol == "pickle_init") {
+            return none
+        }
+        chosen.push(SoExport(e.name, e.symbol))
+    }
+    chosen.push(SoExport("pickle_init", "pickle_init"))
+    var a = 1
+    while (a < len(chosen)) {
+        let key = chosen[a]
+        var j = a - 1
+        while (j >= 0 && nameLess(key.name, chosen[j].name)) {
+            chosen[j + 1] = chosen[j]
+            j = j - 1
+        }
+        chosen[j + 1] = key
+        a = a + 1
+    }
+    var d = 0
+    while (d + 1 < len(chosen)) {
+        if (chosen[d].name == chosen[d + 1].name) {
+            return none
+        }
+        d = d + 1
+    }
+    chosen
+}
+
+/// The x86-64 host entry point. At a SysV call boundary `rsp % 16 == 8`, so a
+/// single eight-byte slot aligns the two nested calls. The displacements live
+/// at offsets 5, 10 and 19 and are patched once the symbols are known.
+fn initThunkX64() -> List<int> {
+    var b = List<int>()
+    b.push(0x48)
+    b.push(0x83)
+    b.push(0xEC)
+    b.push(0x08)
+    b.push(0xE8)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0xE8)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0x85)
+    b.push(0xC0)
+    b.push(0x74)
+    b.push(0x05)
+    b.push(0xE8)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0x31)
+    b.push(0xC0)
+    b.push(0x48)
+    b.push(0x83)
+    b.push(0xC4)
+    b.push(0x08)
+    b.push(0xC3)
+    b
+}
+
+/// The AArch64 form. `cbz w0` skips the setup call when `pickle_library_begin`
+/// says the module was already initialized. Branch displacements are patched
+/// at offsets 4, 8 and 16.
+fn initThunkArm64() -> List<int> {
+    var b = List<int>()
+    b.push(0xFF)
+    b.push(0x43)
+    b.push(0x00)
+    b.push(0xD1)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x94)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x94)
+    b.push(0x40)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x34)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x94)
+    b.push(0x00)
+    b.push(0x00)
+    b.push(0x80)
+    b.push(0x52)
+    b.push(0xFF)
+    b.push(0x43)
+    b.push(0x00)
+    b.push(0x91)
+    b.push(0xC0)
+    b.push(0x03)
+    b.push(0x5F)
+    b.push(0xD6)
+    b
+}
+
+/// SysV hash of one symbol name, the function `dlopen` uses with `DT_HASH`.
+fn elfHash(name: string) -> int {
+    var h = 0
+    var i = 0
+    while (i < len(name)) {
+        h = ((h << 4) + (name[i] as int)) & 0xFFFFFFFF
+        let g = h & 0xF0000000
+        if (g != 0) {
+            h = (h ^ (g >> 24)) & 0xFFFFFFFF
+            h = h & (0xFFFFFFFF - g)
+        }
+        i = i + 1
+    }
+    h & 0xFFFFFFFF
+}
+
+fn symIndex(syms: List<LinkSym>, name: string) -> int {
+    var i = 0
+    while (i < len(syms)) {
+        if (syms[i].name == name) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn pushDyn(d: List<int>, tag: int, val: int) {
+    pushU64(d, tag)
+    pushU64(d, val)
+}
+
+/// Link `obj` as a shared object for `arch`. `soname` is metadata for the
+/// dynamic string table; it does not affect symbol lookup.
+fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname: string) -> LinkOut {
+    if (len(obj) < 64 || obj[0] != 0x7F || obj[1] != 0x45 || obj[2] != 0x4C || obj[3] != 0x46) {
+        return LinkOut(List<int>(), "input is not an ELF object", List<string>())
+    }
+    if (obj[4] != 2 || obj[5] != 1 || obj[6] != 1) {
+        return LinkOut(List<int>(), "input is not a 64-bit little-endian ELF object", List<string>())
+    }
+    if (rdU16(obj, 16) != 1 || rdU16(obj, 18) != arch.machine || rdU32(obj, 20) != 1) {
+        return LinkOut(List<int>(), "input is not a relocatable object for this architecture", List<string>())
+    }
+    if (rdU16(obj, 58) != 64) {
+        return LinkOut(List<int>(), "section header entry size is not 64", List<string>())
+    }
+    let shoff = rdU64(obj, 40)
+    let shnum = rdU16(obj, 60)
+    if (shoff == 0 || shnum < SEC_COUNT) {
+        return LinkOut(List<int>(), "input is not the fixed-section object this linker expects", List<string>())
+    }
+    if (shnum > 4096) {
+        return LinkOut(List<int>(), "section count is implausible", List<string>())
+    }
+    if ((shoff % 8) != 0) {
+        return LinkOut(List<int>(), "section header table is misaligned", List<string>())
+    }
+    if (!inRange(len(obj), shoff, shnum * 64)) {
+        return LinkOut(List<int>(), "section header table runs past the object", List<string>())
+    }
+    if (!sectionOk(obj, shoff, shnum, SEC_TEXT, 1) || !sectionOk(obj, shoff, shnum, SEC_RDATA, 1) || !sectionOk(obj, shoff, shnum, SEC_DATA, 1)) {
+        return LinkOut(List<int>(), "a loadable section runs past the object", List<string>())
+    }
+    let textSize = shSize(obj, shoff, SEC_TEXT)
+    let rdataSize = shSize(obj, shoff, SEC_RDATA)
+    let dataSize = shSize(obj, shoff, SEC_DATA)
+
+    // Prefix: the host entry point, then the freestanding runtime stubs. They
+    // are pure register code and need no relocations.
+    let textVaddr = SO_PAGE
+    let thunkAddr = textVaddr
+    var prefix = List<int>()
+    if (arch.arm64) {
+        appendBytes(prefix, initThunkArm64())
+    } else {
+        appendBytes(prefix, initThunkX64())
+    }
+    padTo(prefix, 16)
+    var stubAddr = Map<string, int>()
+    let stubs = arch.stubs
+    var si = 0
+    while (si < len(stubs)) {
+        stubAddr[stubs[si].name] = textVaddr + len(prefix)
+        appendBytes(prefix, stubs[si].bytes)
+        padTo(prefix, 16)
+        si = si + 1
+    }
+    let objTextOff = len(prefix)
+    let objTextAddr = textVaddr + objTextOff
+    let textTotal = objTextOff + textSize
+    let textFileEnd = SO_PAGE + textTotal
+
+    // Export names are known before any symbol address is. Sort and validate
+    // them now: their count fixes the sizes of `.dynsym` and `.hash`, which in
+    // turn fixes where `.data` starts.
+    if (len(exports) == 0) {
+        return LinkOut(List<int>(), "a shared object needs at least one #[export] function", List<string>())
+    }
+    let chosenOpt = sortSoExports(exports)
+    if (let none = chosenOpt) {
+        return LinkOut(List<int>(), "export symbol is missing, undefined or duplicated", List<string>())
+    }
+    var chosen = List<SoExport>()
+    if (let some(cs) = chosenOpt) {
+        chosen = cs
+    }
+
+    // Dynamic string table: one NUL plus every export name plus the soname.
+    // Record each name's offset in the same order as `chosen`, which is also
+    // the order of `.dynsym`.
+    var dynstr = List<int>()
+    dynstr.push(0)
+    var nameOffs = List<int>()
+    for (c in chosen) {
+        nameOffs.push(len(dynstr))
+        var k = 0
+        while (k < len(c.name)) {
+            dynstr.push(c.name[k] as int)
+            k = k + 1
+        }
+        dynstr.push(0)
+    }
+    var sonameOff = len(dynstr)
+    var sc = 0
+    while (sc < len(soname)) {
+        dynstr.push(soname[sc] as int)
+        sc = sc + 1
+    }
+    dynstr.push(0)
+
+    let nsyms = len(chosen)
+    let nchain = nsyms + 1
+    let nbucket = maxInt(1, nsyms)
+    let dynsymLen = 24 * (nsyms + 1)
+    let hashLen = 8 + 4 * nbucket + 4 * nchain
+
+    // Segment addresses. The image is linked at base zero, so a file offset is
+    // the virtual address. `.rdata` symbols resolve against the start of the
+    // read-only segment, exactly as the executable linker resolves them.
+    let rdataFileOff = alignUp(textFileEnd, SO_PAGE)
+    let rdataVaddr = rdataFileOff
+    let dynstrOff = alignUp(rdataSize, 8)
+    let dynsymOff = alignUp(dynstrOff + len(dynstr), 8)
+    let hashOff = alignUp(dynsymOff + dynsymLen, 8)
+    let rdataTotal = alignUp(hashOff + hashLen, 8)
+    let dataFileOff = rdataFileOff + alignUp(maxInt(rdataTotal, 1), SO_PAGE)
+    let dataVaddr = dataFileOff
+    let dynamicOff = alignUp(dataSize, 8)
+
+    // Parse the symbol table. Section symbols and definitions are resolved
+    // now; undefined entries are filled from the linker stubs. Every table
+    // extent is checked before a single entry is read.
+    if (!sectionOk(obj, shoff, shnum, SEC_SYMTAB, 2) || !sectionOk(obj, shoff, shnum, SEC_STRTAB, 3) || !sectionOk(obj, shoff, shnum, SEC_RELA_TEXT, 4)) {
+        return LinkOut(List<int>(), "a table section runs past the object", List<string>())
+    }
+    let symOff = shOff(obj, shoff, SEC_SYMTAB)
+    let symSize = shSize(obj, shoff, SEC_SYMTAB)
+    let strOff = shOff(obj, shoff, SEC_STRTAB)
+    let strSize = shSize(obj, shoff, SEC_STRTAB)
+    let relaOff = shOff(obj, shoff, SEC_RELA_TEXT)
+    let relaSize = shSize(obj, shoff, SEC_RELA_TEXT)
+    if ((symSize % 24) != 0 || (relaSize % 24) != 0) {
+        return LinkOut(List<int>(), "symbol or relocation table has a partial entry", List<string>())
+    }
+    var syms = List<LinkSym>()
+    var unresolved = List<string>()
+    var spi = 0
+    while (spi < symSize) {
+        let base = symOff + spi
+        let nameOff = rdU32(obj, base)
+        var name = ""
+        if (nameOff != 0) {
+            if (nameOff >= strSize) {
+                return LinkOut(List<int>(), "symbol name runs past .strtab", List<string>())
+            }
+            if (let some(nm) = strAt(obj, strOff, strOff + strSize, nameOff)) {
+                name = nm
+            } else {
+                return LinkOut(List<int>(), "symbol name is not NUL-terminated", List<string>())
+            }
+        }
+        let shndx = rdU16(obj, base + 6)
+        let value = rdU64(obj, base + 8)
+        var addr = 0
+        var defined = false
+        if (shndx == SEC_TEXT) {
+            if (!symValueOk(value, textSize)) {
+                return LinkOut(List<int>(), "text symbol value runs past .text", List<string>())
+            }
+            addr = objTextAddr + value
+            defined = true
+        } else if (shndx == SEC_RDATA) {
+            if (!symValueOk(value, rdataSize)) {
+                return LinkOut(List<int>(), "rdata symbol value runs past .rdata", List<string>())
+            }
+            addr = rdataVaddr + value
+            defined = true
+        } else if (shndx == SEC_DATA) {
+            if (!symValueOk(value, dataSize)) {
+                return LinkOut(List<int>(), "data symbol value runs past .data", List<string>())
+            }
+            addr = dataVaddr + value
+            defined = true
+        } else if (shndx == 0 && stubAddr.has(name)) {
+            addr = stubAddr[name]
+            defined = true
+        } else if (shndx != 0) {
+            return LinkOut(List<int>(), "symbol names an unsupported section", List<string>())
+        }
+        if (!defined && shndx == 0 && name != "") {
+            if (!hasUnresolved(unresolved, name)) {
+                unresolved.push(name)
+            }
+        }
+        syms.push(LinkSym(name, addr, defined))
+        spi = spi + 24
+    }
+    if (len(unresolved) > 0) {
+        return LinkOut(List<int>(), "unresolved symbols: " + joinNames(unresolved), unresolved)
+    }
+    if (symIndex(syms, "pickle_init") >= 0) {
+        return LinkOut(List<int>(), "symbol pickle_init is reserved for the library entry point", List<string>())
+    }
+
+    // The init thunk calls three definitions that every library object has.
+    let initAt = symIndex(syms, "pickle_runtime_init")
+    let beginAt = symIndex(syms, "pickle_library_begin")
+    let setupAt = symIndex(syms, "pkl_library_setup")
+    if (initAt < 0 || beginAt < 0 || setupAt < 0 || !syms[initAt].defined || !syms[beginAt].defined || !syms[setupAt].defined) {
+        return LinkOut(List<int>(), "missing library startup symbol", List<string>())
+    }
+    if (arch.arm64) {
+        let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
+        let sites = [4, 8, 16]
+        var pi = 0
+        while (pi < 3) {
+            let at = sites[pi]
+            if (!inRange(len(prefix), at, 4)) {
+                return LinkOut(List<int>(), "library init branch runs past the thunk", List<string>())
+            }
+            let pc = thunkAddr + at
+            if (!branchInRange(pc, targets[pi])) {
+                return LinkOut(List<int>(), "library init branch is out of range", List<string>())
+            }
+            wrU32(prefix, at, 0x94000000 | (((targets[pi] - pc) >> 2) & 0x3FFFFFF))
+            pi = pi + 1
+        }
+    } else {
+        let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
+        let sites = [5, 10, 19]
+        var pi = 0
+        while (pi < 3) {
+            let at = sites[pi]
+            if (!inRange(len(prefix), at, 4)) {
+                return LinkOut(List<int>(), "library init call runs past the thunk", List<string>())
+            }
+            let delta = targets[pi] - (thunkAddr + at + 4)
+            if (!rel32Fits(delta)) {
+                return LinkOut(List<int>(), "library init call is out of range", List<string>())
+            }
+            wrU32(prefix, at, delta)
+            pi = pi + 1
+        }
+    }
+
+    // Resolve each chosen name to a link-time address. The synthetic entry
+    // points at the thunk; every other name must be a defined object symbol.
+    var exported = List<LinkSym>()
+    for (c in chosen) {
+        if (c.name == "pickle_init") {
+            exported.push(LinkSym(c.name, thunkAddr, true))
+        } else {
+            let idx = symIndex(syms, c.symbol)
+            if (idx < 0 || !syms[idx].defined) {
+                return LinkOut(List<int>(), "export symbol " + c.symbol + " is missing or undefined", List<string>())
+            }
+            exported.push(LinkSym(c.name, syms[idx].addr, true))
+        }
+    }
+
+    // `.dynsym`: null entry, then one global function per export.
+    var dynsym = List<int>()
+    var z = 0
+    while (z < 24) {
+        dynsym.push(0)
+        z = z + 1
+    }
+    var di = 0
+    while (di < len(exported)) {
+        pushU32(dynsym, nameOffs[di])
+        pushU8(dynsym, 0x12) // STB_GLOBAL | STT_FUNC
+        pushU8(dynsym, 0)
+        pushU16(dynsym, 1)
+        pushU64(dynsym, exported[di].addr)
+        pushU64(dynsym, 0)
+        di = di + 1
+    }
+
+    // SysV hash: nbucket, nchain, buckets[], chains[].
+    var hash = List<int>()
+    pushU32(hash, nbucket)
+    pushU32(hash, nchain)
+    var hb = 0
+    while (hb < nbucket) {
+        pushU32(hash, 0)
+        hb = hb + 1
+    }
+    var hc = 0
+    while (hc < nchain) {
+        pushU32(hash, 0)
+        hc = hc + 1
+    }
+    var ei = 0
+    while (ei < len(exported)) {
+        let b = elfHash(exported[ei].name) % nbucket
+        let bo = 8 + 4 * b
+        var prev = hash[bo] | (hash[bo + 1] << 8) | (hash[bo + 2] << 16) | (hash[bo + 3] << 24)
+        let chainOff = 8 + 4 * nbucket + 4 * (ei + 1)
+        hash[chainOff] = prev & 0xFF
+        hash[chainOff + 1] = (prev >> 8) & 0xFF
+        hash[chainOff + 2] = (prev >> 16) & 0xFF
+        hash[chainOff + 3] = (prev >> 24) & 0xFF
+        hash[bo] = (ei + 1) & 0xFF
+        hash[bo + 1] = ((ei + 1) >> 8) & 0xFF
+        hash[bo + 2] = ((ei + 1) >> 16) & 0xFF
+        hash[bo + 3] = ((ei + 1) >> 24) & 0xFF
+        ei = ei + 1
+    }
+
+    // Read-only segment: object rdata, then the dynamic tables.
+    var rdata = List<int>()
+    var rd = 0
+    while (rd < rdataSize) {
+        rdata.push(obj[shOff(obj, shoff, SEC_RDATA) + rd])
+        rd = rd + 1
+    }
+    while (len(rdata) < dynstrOff) {
+        rdata.push(0)
+    }
+    appendBytes(rdata, dynstr)
+    while (len(rdata) < dynsymOff) {
+        rdata.push(0)
+    }
+    appendBytes(rdata, dynsym)
+    while (len(rdata) < hashOff) {
+        rdata.push(0)
+    }
+    appendBytes(rdata, hash)
+    while (len(rdata) < rdataTotal) {
+        rdata.push(0)
+    }
+
+    // Writable segment: object data, then the dynamic section.
+    var dyn = List<int>()
+    pushDyn(dyn, 4, rdataVaddr + hashOff)      // DT_HASH
+    pushDyn(dyn, 5, rdataVaddr + dynstrOff)    // DT_STRTAB
+    pushDyn(dyn, 6, rdataVaddr + dynsymOff)    // DT_SYMTAB
+    pushDyn(dyn, 10, len(dynstr))              // DT_STRSZ
+    pushDyn(dyn, 11, 24)                       // DT_SYMENT
+    pushDyn(dyn, 14, sonameOff)                // DT_SONAME
+    pushDyn(dyn, 0, 0)                         // DT_NULL
+    var dataBytes = List<int>()
+    var dbi = 0
+    while (dbi < dataSize) {
+        dataBytes.push(obj[shOff(obj, shoff, SEC_DATA) + dbi])
+        dbi = dbi + 1
+    }
+    while (len(dataBytes) < dynamicOff) {
+        dataBytes.push(0)
+    }
+    appendBytes(dataBytes, dyn)
+    let dataTotal = len(dataBytes)
+
+    // Copy and relocate the object text.
+    var text = List<int>()
+    appendBytes(text, prefix)
+    var ti = 0
+    while (ti < textSize) {
+        text.push(obj[shOff(obj, shoff, SEC_TEXT) + ti])
+        ti = ti + 1
+    }
+    var ri = 0
+    while (ri < relaSize) {
+        let base = relaOff + ri
+        let off = rdU64(obj, base)
+        let info = rdU64(obj, base + 8)
+        let symIdx = info >> 32
+        let typ = info & 0xFFFFFFFF
+        let addend = rdI64(obj, base + 16)
+        if (symIdx < 0 || symIdx >= len(syms)) {
+            return LinkOut(List<int>(), "relocation names symbol " + str(symIdx) + " outside the table", List<string>())
+        }
+        if (!syms[symIdx].defined) {
+            return LinkOut(List<int>(), "relocation names an undefined symbol", List<string>())
+        }
+        let s = syms[symIdx].addr
+        let field = objTextOff + off
+        let p = objTextAddr + off
+        if (arch.arm64) {
+            if (typ == 257) {
+                return LinkOut(List<int>(), "absolute relocation in .text is not allowed in a shared object", List<string>())
+            }
+            if (typ == 283) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "call relocation runs past .text", List<string>())
+                }
+                let delta = s + addend - p
+                if (delta < (0 - 0x8000000) || delta > 0x7FFFFFC || (delta & 3) != 0) {
+                    return LinkOut(List<int>(), "call relocation is out of range", List<string>())
+                }
+                let imm = (delta >> 2) & 0x3FFFFFF
+                wrU32(text, field, (rdU32(text, field) & 0xFC000000) | imm)
+            } else {
+                return LinkOut(List<int>(), "unsupported ARM64 relocation type " + str(typ), List<string>())
+            }
+        } else if (typ == 1) {
+            return LinkOut(List<int>(), "absolute relocation in .text is not allowed in a shared object", List<string>())
+        } else if (typ == 2) {
+            if (!inRange(textSize, off, 4)) {
+                return LinkOut(List<int>(), "PC-relative relocation runs past .text", List<string>())
+            }
+            let delta = s + addend - p
+            if (!rel32Fits(delta)) {
+                return LinkOut(List<int>(), "PC-relative relocation is out of range", List<string>())
+            }
+            wrU32(text, field, delta)
+        } else {
+            return LinkOut(List<int>(), "unsupported relocation type " + str(typ), List<string>())
+        }
+        ri = ri + 24
+    }
+
+    // Assemble the file. Segment offsets equal virtual addresses, so the
+    // loader can map each segment at an arbitrary base without further fixups.
+    var blob = List<int>()
+    var h = 0
+    while (h < SO_EHDR + SO_PHDR * SO_PHNUM) {
+        blob.push(0)
+        h = h + 1
+    }
+    padTo(blob, SO_PAGE)
+    appendBytes(blob, text)
+    padTo(blob, rdataFileOff)
+    appendBytes(blob, rdata)
+    padTo(blob, dataFileOff)
+    appendBytes(blob, dataBytes)
+
+    blob[0] = 0x7F
+    blob[1] = 0x45
+    blob[2] = 0x4C
+    blob[3] = 0x46
+    blob[4] = 2
+    blob[5] = 1
+    blob[6] = 1
+    setU16(blob, 16, 3)
+    setU16(blob, 18, arch.machine)
+    setU32(blob, 20, 1)
+    setU64(blob, 24, 0)
+    setU64(blob, 32, SO_EHDR)
+    setU64(blob, 40, 0)
+    setU32(blob, 48, 0)
+    setU16(blob, 52, SO_EHDR)
+    setU16(blob, 54, SO_PHDR)
+    setU16(blob, 56, SO_PHNUM)
+    setU16(blob, 58, 0)
+    setU16(blob, 60, 0)
+    setU16(blob, 62, 0)
+
+    writePhdr(blob, 64, 1, 5, 0, 0, textFileEnd, textFileEnd)
+    writePhdr(blob, 64 + SO_PHDR, 1, 4, rdataFileOff, rdataVaddr, rdataTotal, rdataTotal)
+    writePhdr(blob, 64 + SO_PHDR * 2, 1, 6, dataFileOff, dataVaddr, dataTotal, dataTotal)
+    writePhdr(blob, 64 + SO_PHDR * 3, 2, 6, dataFileOff + dynamicOff, dataVaddr + dynamicOff, len(dyn), len(dyn))
+    writePhdr(blob, 64 + SO_PHDR * 4, 0x6474E551, 6, 0, 0, 0, 0)
+
+    LinkOut(blob, "", List<string>())
+}
+
+fn linkElfSo(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
+    return linkElfSoArch(obj, x64Arch(), exports, soname)
+}
+
+fn linkElfSoArm64(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
+    return linkElfSoArch(obj, arm64Arch(), exports, soname)
+}

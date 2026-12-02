@@ -1,0 +1,271 @@
+module compiler.elfso_test
+
+import { IrExport, IrTy, emptyModule } from compiler.ir
+import { X64Func, X64Out, Reloc } from compiler.x64
+import { elfObjFor, elfObjForArm64 } from compiler.elf
+import { elfHash, sortSoExports, initThunkX64, initThunkArm64, linkElfSo, linkElfSoArm64 } from compiler.elfso
+
+fn u16At(bs: List<int>, off: int) -> int {
+    bs[off] | (bs[off + 1] << 8)
+}
+
+fn u32At(bs: List<int>, off: int) -> int {
+    bs[off] | (bs[off + 1] << 8) | (bs[off + 2] << 16) | (bs[off + 3] << 24)
+}
+
+fn u64At(bs: List<int>, off: int) -> int {
+    u32At(bs, off) + (u32At(bs, off + 4) << 32)
+}
+
+/// The function set every library object has: the three startup symbols the
+/// init thunk calls plus the exported function under test.
+fn soObject(addBytes: List<int>, addRelocs: List<Reloc>, arm64: bool) -> List<int> {
+    var fs = List<X64Func>()
+    fs.push(X64Func("pickle_runtime_init", retBytes(arm64), List<Reloc>(), 0, 0))
+    fs.push(X64Func("pickle_library_begin", retBytes(arm64), List<Reloc>(), 0, 0))
+    fs.push(X64Func("pkl_library_setup", retBytes(arm64), List<Reloc>(), 0, 0))
+    fs.push(X64Func("pickle_add", addBytes, addRelocs, 0, 0))
+    let m = emptyModule()
+    if (arm64) {
+        return elfObjForArm64(m, X64Out(fs))
+    }
+    elfObjFor(m, X64Out(fs))
+}
+
+fn retBytes(arm64: bool) -> List<int> {
+    if (arm64) {
+        return [0xC0, 0x03, 0x5F, 0xD6]
+    }
+    [0xC3]
+}
+
+fn addExport() -> List<IrExport> {
+    var es = List<IrExport>()
+    es.push(IrExport("pickle_add", "pickle_add", [IrTy.Int, IrTy.Int], IrTy.Int))
+    es
+}
+
+/// File offset of the first file-backed PT_LOAD that contains `v`.
+fn soFileOff(bs: List<int>, v: int) -> int {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == 1) {
+            let off = u64At(bs, base + 8)
+            let va = u64At(bs, base + 16)
+            let fsz = u64At(bs, base + 32)
+            if (v >= va && v < va + fsz) {
+                return off + (v - va)
+            }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn dynSegOff(bs: List<int>) -> int {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == 2) {
+            return u64At(bs, base + 8)
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn dynSegSize(bs: List<int>) -> int {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == 2) {
+            return u64At(bs, base + 32)
+        }
+        i = i + 1
+    }
+    0
+}
+
+/// Value of dynamic tag `want`, or -1 when it is absent.
+fn dynTag(bs: List<int>, off: int, size: int, want: int) -> int {
+    var i = 0
+    while (i + 16 <= size) {
+        let tag = u64At(bs, off + i)
+        if (tag == 0) {
+            return -1
+        }
+        if (tag == want) {
+            return u64At(bs, off + i + 8)
+        }
+        i = i + 16
+    }
+    -1
+}
+
+fn cStrAt(bs: List<int>, off: int) -> string {
+    var out = ""
+    var i = off
+    while (i < len(bs) && bs[i] != 0) {
+        out += "{bs[i] as char}"
+        i = i + 1
+    }
+    out
+}
+
+fn dynName(bs: List<int>, symOff: int, strOff: int, idx: int) -> string {
+    cStrAt(bs, strOff + u32At(bs, symOff + idx * 24))
+}
+
+/// True when the SysV hash chain for `name` reaches symbol index `idx`.
+fn hashReaches(bs: List<int>, hashOff: int, idx: int, name: string) -> bool {
+    let nbucket = u32At(bs, hashOff)
+    let buckets = hashOff + 8
+    let chains = buckets + 4 * nbucket
+    var cur = u32At(bs, buckets + 4 * (elfHash(name) % nbucket))
+    var hops = 0
+    while (cur != 0 && hops < 64) {
+        if (cur == idx) {
+            return true
+        }
+        cur = u32At(bs, chains + 4 * cur)
+        hops = hops + 1
+    }
+    false
+}
+
+fn rxContains(bs: List<int>, v: int) -> bool {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == 1) {
+            let flags = u32At(bs, base + 4)
+            let va = u64At(bs, base + 16)
+            let fsz = u64At(bs, base + 32)
+            if ((flags & 1) != 0 && (flags & 4) != 0 && v >= va && v < va + fsz) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+test fn elfso_hash_matches_sysv_vectors() {
+    expect(elfHash("")).toBe(0)
+    expect(elfHash("a")).toBe(97)
+    expect(elfHash("pickle_add")).toBe(36583428)
+    expect(elfHash("pickle_init")).toBe(48439076)
+}
+
+test fn elfso_exports_sort_and_reject_duplicates() {
+    var es = List<IrExport>()
+    es.push(IrExport("pickle_mul", "pickle_mul", List<IrTy>(), IrTy.Int))
+    es.push(IrExport("pickle_add", "pickle_add", List<IrTy>(), IrTy.Int))
+    if (let some(cs) = sortSoExports(es)) {
+        expect(len(cs)).toBe(3)
+        expect(cs[0].name).toBe("pickle_add")
+        expect(cs[1].name).toBe("pickle_init")
+        expect(cs[2].name).toBe("pickle_mul")
+    } else {
+        expect(1).toBe(0)
+    }
+    var dup = List<IrExport>()
+    dup.push(IrExport("a", "pickle_add", List<IrTy>(), IrTy.Int))
+    dup.push(IrExport("b", "pickle_add", List<IrTy>(), IrTy.Int))
+    expect(sortSoExports(dup)).not().toExist()
+    var reserved = List<IrExport>()
+    reserved.push(IrExport("pickle_init", "pickle_init", List<IrTy>(), IrTy.Int))
+    expect(sortSoExports(reserved)).not().toExist()
+}
+
+test fn elfso_rejects_zero_exports() {
+    let out = linkElfSo(soObject([0xC3], List<Reloc>(), false), List<IrExport>(), "test.so")
+    expect(out.error).toBe("a shared object needs at least one #[export] function")
+}
+
+test fn elfso_rejects_missing_export_symbol() {
+    var es = List<IrExport>()
+    es.push(IrExport("nope", "nope", List<IrTy>(), IrTy.Int))
+    let out = linkElfSo(soObject([0xC3], List<Reloc>(), false), es, "test.so")
+    expect(out.error).toBe("export symbol nope is missing or undefined")
+}
+
+test fn elfso_rejects_absolute_text_relocation() {
+    var rs = List<Reloc>()
+    rs.push(Reloc(0, "pickle_runtime_init", 1))
+    let out = linkElfSo(soObject([0, 0, 0, 0, 0, 0, 0, 0], rs, false), addExport(), "test.so")
+    expect(out.error).toBe("absolute relocation in .text is not allowed in a shared object")
+}
+
+test fn elfso_links_dynamic_tables_and_exports() {
+    let so = linkElfSo(soObject([0xC3], List<Reloc>(), false), addExport(), "test.so")
+    expect(so.error).toBe("")
+    expect(u16At(so.bytes, 16)).toBe(3)              // ET_DYN
+    expect(u16At(so.bytes, 18)).toBe(62)             // EM_X86_64
+    expect(u64At(so.bytes, 24)).toBe(0)              // e_entry
+    expect(u64At(so.bytes, 32)).toBe(64)             // e_phoff
+    expect(u64At(so.bytes, 40)).toBe(0)              // no sections
+    expect(u16At(so.bytes, 56)).toBe(5)              // EHDR + 4 phdrs
+    expect(u16At(so.bytes, 60)).toBe(0)              // e_shnum
+    let dOff = dynSegOff(so.bytes)
+    let dSize = dynSegSize(so.bytes)
+    expect(dOff > 0).toBe(true)
+    expect(dynTag(so.bytes, dOff, dSize, 4) > 0).toBe(true)   // DT_HASH
+    expect(dynTag(so.bytes, dOff, dSize, 5) > 0).toBe(true)   // DT_STRTAB
+    expect(dynTag(so.bytes, dOff, dSize, 6) > 0).toBe(true)   // DT_SYMTAB
+    expect(dynTag(so.bytes, dOff, dSize, 10) > 0).toBe(true)  // DT_STRSZ
+    expect(dynTag(so.bytes, dOff, dSize, 11)).toBe(24)        // DT_SYMENT
+    expect(dynTag(so.bytes, dOff, dSize, 22)).toBe(-1)        // no DT_TEXTREL
+    expect(dynTag(so.bytes, dOff, dSize, 12)).toBe(-1)        // no DT_INIT
+    expect(dynTag(so.bytes, dOff, dSize, 25)).toBe(-1)        // no DT_INIT_ARRAY
+    let hashOff = soFileOff(so.bytes, dynTag(so.bytes, dOff, dSize, 4))
+    let strOff = soFileOff(so.bytes, dynTag(so.bytes, dOff, dSize, 5))
+    let symOff = soFileOff(so.bytes, dynTag(so.bytes, dOff, dSize, 6))
+    expect(cStrAt(so.bytes, strOff + dynTag(so.bytes, dOff, dSize, 14))).toBe("test.so")
+    let nchain = u32At(so.bytes, hashOff + 4)
+    expect(nchain).toBe(3)
+    expect(dynName(so.bytes, symOff, strOff, 1)).toBe("pickle_add")
+    expect(dynName(so.bytes, symOff, strOff, 2)).toBe("pickle_init")
+    expect(so.bytes[symOff + 24 + 4]).toBe(0x12)              // GLOBAL FUNC
+    expect(u64At(so.bytes, symOff + 2 * 24 + 8)).toBe(0x1000)  // thunk at text start
+    expect(rxContains(so.bytes, u64At(so.bytes, symOff + 24 + 8))).toBe(true)
+    expect(hashReaches(so.bytes, hashOff, 1, "pickle_add")).toBe(true)
+    expect(hashReaches(so.bytes, hashOff, 2, "pickle_init")).toBe(true)
+}
+
+test fn elfso_links_arm64_thunk_without_relocations() {
+    let so = linkElfSoArm64(soObject(retBytes(true), List<Reloc>(), true), addExport(), "test.so")
+    expect(so.error).toBe("")
+    expect(u16At(so.bytes, 18)).toBe(183)            // EM_AARCH64
+    expect(u64At(so.bytes, 24)).toBe(0)
+    // `sub sp, sp, #16` then a patched `bl`.
+    expect(u32At(so.bytes, 0x1000)).toBe(0xD10043FF)
+    expect(u32At(so.bytes, 0x1004) & 0xFC000000).toBe(0x94000000)
+    let dOff = dynSegOff(so.bytes)
+    let dSize = dynSegSize(so.bytes)
+    let symOff = soFileOff(so.bytes, dynTag(so.bytes, dOff, dSize, 6))
+    expect(u64At(so.bytes, symOff + 2 * 24 + 8)).toBe(0x1000)
+}
+
+test fn elfso_init_thunks_have_expected_shape() {
+    let x = initThunkX64()
+    expect(len(x)).toBe(30)
+    expect(x[0]).toBe(0x48)
+    expect(x[1]).toBe(0x83)
+    expect(x[2]).toBe(0xEC)
+    expect(x[16]).toBe(0x74)
+    expect(x[17]).toBe(0x05)
+    let a = initThunkArm64()
+    expect(len(a)).toBe(32)
+    expect(u32At(a, 0)).toBe(0xD10043FF)
+    expect(u32At(a, 12) & 0xFF00001F).toBe(0x34000000)
+}
