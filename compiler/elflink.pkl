@@ -1,6 +1,6 @@
 module compiler.elflink
 
-import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64 } from compiler.elf
+import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64, pushU8, pushU16, pushU32, pushU64 } from compiler.elf
 import { A64Buf, COND_NE, branchInRange } from compiler.a64
 
 /// Link one `compiler.elf` relocatable object into a freestanding Linux
@@ -28,17 +28,24 @@ import { A64Buf, COND_NE, branchInRange } from compiler.a64
 ///   `memcpy`/`memset`  the two CRT builtins the code generator emits for
 ///                      aggregate copies and clears.
 ///
-/// There is no PT_INTERP, no `.dynamic`, no PLT and no libc. Every symbol the
-/// object leaves undefined is an error, except the stubs above. That is
-/// deliberate: a typo in a syscall wrapper must fail the link, not silently
-/// resolve to a system function that would reintroduce the C dependency.
+/// There is no PT_INTERP, no `.dynamic`, no PLT and no libc by default. Every
+/// symbol the object leaves undefined is an error, except the stubs above.
+/// That is deliberate: a typo in a syscall wrapper must fail the link, not
+/// silently resolve to a system function that would reintroduce the C
+/// dependency.
+///
+/// `#[extern]` declarations are the one opt-in exception. Each one adds a PLT
+/// stub, a GOT slot and a `JUMP_SLOT` relocation, plus `.interp`, `.dynstr`,
+/// `.dynsym`, `.hash`, `.rela.plt` and `.dynamic`; the image then asks the
+/// system loader for the declared library. An object with no import keeps the
+/// freestanding layout and is byte-for-byte unchanged.
 ///
 /// LAYOUT. A non-PIE `ET_EXEC` at 0x400000:
 ///
-///   file 0x0000  ELF header + three program headers
-///   file 0x1000  `_start`, the stubs, then the object's `.text` (R|X)
-///   next page    `.rdata` (R)
-///   next page    `.data`  (RW)
+///   file 0x0000  ELF header + three program headers, or six with imports
+///   file 0x1000  `_start`, the stubs, the object's `.text`, then the PLT (R|X)
+///   next page    `.rdata`, then the dynamic tables when needed (R)
+///   next page    `.data`, then the GOT and `.dynamic` when needed (RW)
 ///
 /// The first PT_LOAD starts at file offset 0 and includes the headers, so the
 /// kernel maps the whole RX span in one segment. `.rdata` and `.data` are
@@ -110,6 +117,147 @@ class LinkOut {
         this.bytes = b
         this.error = e
         this.unresolved = u
+    }
+}
+
+/// One dynamic import: the C symbol and the library that provides it. The
+/// object encodes the pair in one symbol name (`sqrt#libm.so.6`), so the
+/// linker stays the only component that knows about libraries.
+class ElfImport {
+    var name: string
+    var library: string
+    var raw: string
+
+    constructor(n: string, l: string, r: string) {
+        this.name = n
+        this.library = l
+        this.raw = r
+    }
+}
+
+/// Split an object symbol into its import name and library. Returns none for
+/// an ordinary symbol, including every linker stub.
+fn parseElfImport(raw: string) -> ElfImport? {
+    var nm = raw
+    if (len(nm) >= 6 && sliceRange(nm, 0, 6) == "__imp_") {
+        nm = sliceRange(nm, 6, len(nm))
+    }
+    var i = 0
+    while (i < len(nm)) {
+        if ((nm[i] as int) == 35) {
+            let n = sliceRange(nm, 0, i)
+            let lib = sliceRange(nm, i + 1, len(nm))
+            if (n == "" || lib == "") {
+                return none
+            }
+            return ElfImport(n, lib, raw)
+        }
+        i = i + 1
+    }
+    none
+}
+
+fn archHasStub(arch: LinkArch, name: string) -> bool {
+    for (s in arch.stubs) {
+        if (s.name == name) {
+            return true
+        }
+    }
+    false
+}
+
+/// SysV hash of one symbol name, the function `dlopen` uses with `DT_HASH`.
+fn elfHash(name: string) -> int {
+    var h = 0
+    var i = 0
+    while (i < len(name)) {
+        h = ((h << 4) + (name[i] as int)) & 0xFFFFFFFF
+        let g = h & 0xF0000000
+        if (g != 0) {
+            h = (h ^ (g >> 24)) & 0xFFFFFFFF
+            h = h & (0xFFFFFFFF - g)
+        }
+        i = i + 1
+    }
+    h & 0xFFFFFFFF
+}
+
+fn pushDyn(d: List<int>, tag: int, val: int) {
+    pushU64(d, tag)
+    pushU64(d, val)
+}
+
+/// Append `s` plus a NUL to a string table and return its offset.
+fn pushName(tab: List<int>, s: string) -> int {
+    let off = len(tab)
+    var i = 0
+    while (i < len(s)) {
+        tab.push(s[i] as int)
+        i = i + 1
+    }
+    tab.push(0)
+    off
+}
+
+/// The interpreter a dynamically linked image needs. These are the glibc
+/// paths every mainstream distribution ships for its native architecture.
+fn interpPath(arch: LinkArch) -> string {
+    if (arch.arm64) {
+        return "/lib/ld-linux-aarch64.so.1"
+    }
+    "/lib64/ld-linux-x86-64.so.2"
+}
+
+/// `jmp qword ptr [rip + disp]`, padded to the 16-byte PLT slot. The GOT slot
+/// starts out zero and the dynamic loader writes the resolved address into it
+/// before `_start` runs because the image requests `DF_BIND_NOW`.
+fn pltStubX64(disp: int) -> List<int> {
+    var b = List<int>()
+    pushU8(b, 0xFF)
+    pushU8(b, 0x25)
+    pushU32(b, disp & 0xFFFFFFFF)
+    while (len(b) < 16) {
+        pushU8(b, 0x90)
+    }
+    b
+}
+
+/// True when an `adrp` at `sa` can reach the page containing `ga`: the signed
+/// 21-bit page field spans -4 GiB through +4 GiB - 4 KiB.
+fn arm64PageInRange(sa: int, ga: int) -> bool {
+    let delta = arm64Page(ga) - arm64Page(sa)
+    delta >= (0 - 0x100000000) && delta <= 0xFFFFF000
+}
+
+/// `adrp x16, page(slot); ldr x16, [x16, #lo12]; br x16`, padded to the
+/// 16-byte PLT slot. `sa` and `ga` are the stub and slot virtual addresses.
+fn pltStubArm64(sa: int, ga: int) -> List<int> {
+    let delta = arm64Page(ga) - arm64Page(sa)
+    let imm = (delta >> 12) & 0x1FFFFF
+    var b = List<int>()
+    pushU32(b, 0x90000010 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5))
+    pushU32(b, 0xF9400210 | (((ga & 0xFFF) >> 3) << 10))
+    pushU32(b, 0xD61F0200)
+    pushU32(b, 0xD503201F)
+    b
+}
+
+/// Copy `src` into `dst` at `off`, growing `dst` with zeros when needed.
+fn placeBytes(dst: List<int>, off: int, src: List<int>) {
+    while (len(dst) < off + len(src)) {
+        dst.push(0)
+    }
+    var i = 0
+    while (i < len(src)) {
+        dst[off + i] = src[i]
+        i = i + 1
+    }
+}
+
+/// Grow `dst` with zeros until it is exactly `n` bytes long.
+fn padLen(dst: List<int>, n: int) {
+    while (len(dst) < n) {
+        dst.push(0)
     }
 }
 
@@ -823,6 +971,54 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     let rdataSize = shSize(obj, shoff, SEC_RDATA)
     let dataSize = shSize(obj, shoff, SEC_DATA)
 
+    // Read the symbol table once up front to discover `#[extern]` imports.
+    // Each import adds a PLT stub to `.text` and a GOT slot to `.data`, so the
+    // count has to be known before any address is fixed.
+    if (!sectionOk(obj, shoff, shnum, SEC_SYMTAB, 2) || !sectionOk(obj, shoff, shnum, SEC_STRTAB, 3) || !sectionOk(obj, shoff, shnum, SEC_RELA_TEXT, 4)) {
+        return LinkOut(List<int>(), "a table section runs past the object", List<string>())
+    }
+    let symOff = shOff(obj, shoff, SEC_SYMTAB)
+    let symSize = shSize(obj, shoff, SEC_SYMTAB)
+    let strOff = shOff(obj, shoff, SEC_STRTAB)
+    let strSize = shSize(obj, shoff, SEC_STRTAB)
+    let relaOff = shOff(obj, shoff, SEC_RELA_TEXT)
+    let relaSize = shSize(obj, shoff, SEC_RELA_TEXT)
+    if ((symSize % 24) != 0 || (relaSize % 24) != 0) {
+        return LinkOut(List<int>(), "symbol or relocation table has a partial entry", List<string>())
+    }
+    var imports = List<ElfImport>()
+    var ip = 0
+    while (ip < symSize) {
+        let ib = symOff + ip
+        let nameOff = rdU32(obj, ib)
+        var iname = ""
+        if (nameOff != 0) {
+            if (nameOff >= strSize) {
+                return LinkOut(List<int>(), "symbol name runs past .strtab", List<string>())
+            }
+            if (let some(nm) = strAt(obj, strOff, strOff + strSize, nameOff)) {
+                iname = nm
+            } else {
+                return LinkOut(List<int>(), "symbol name is not NUL-terminated", List<string>())
+            }
+        }
+        let ishndx = rdU16(obj, ib + 6)
+        if (ishndx == 0 && iname != "" && !archHasStub(arch, iname)) {
+            if (let some(imp) = parseElfImport(iname)) {
+                var seen = false
+                for (e in imports) {
+                    if (e.raw == imp.raw) {
+                        seen = true
+                    }
+                }
+                if (!seen) {
+                    imports.push(imp)
+                }
+            }
+        }
+        ip = ip + 24
+    }
+
     // The text prefix: entry point, then the stubs, then the object text.
     let textVaddr = BASE + TEXT_FILE_OFF
     let startAddr = textVaddr
@@ -842,30 +1038,184 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     }
     let objTextOff = len(prefix)
     let objTextAddr = textVaddr + objTextOff
-    let textTotal = objTextOff + textSize
+    let importCount = len(imports)
+    let pltOff = alignUp(objTextOff + textSize, 16)
+    let pltAddr = textVaddr + pltOff
+    var textTotal = objTextOff + textSize
+    if (importCount > 0) {
+        textTotal = pltOff + importCount * 16
+    }
     let textFileEnd = TEXT_FILE_OFF + textTotal
 
     let rdataFileOff = alignUp(textFileEnd, PAGE)
     let rdataVaddr = BASE + rdataFileOff
-    let dataFileOff = rdataFileOff + alignUp(maxInt(rdataSize, 1), PAGE)
+
+    // Dynamic metadata. The empty lists and the unchanged totals are what keep
+    // the freestanding image byte-for-byte identical when no import is present.
+    var interp = List<int>()
+    var dynstr = List<int>()
+    var dynsym = List<int>()
+    var hash = List<int>()
+    var rela = List<int>()
+    var needed = List<string>()
+    var neededOffs = List<int>()
+    var importAddr = Map<string, int>()
+    var plt = List<int>()
+    var dyn = List<int>()
+    var rdataTotal = rdataSize
+    var dataTotal = dataSize
+    var dynamicOff = 0
+    var dynamicBytes = 0
+    var gotVaddr = 0
+    var interpOff = 0
+    var dynstrOff = 0
+    var dynsymOff = 0
+    var hashOff = 0
+    var dynRelaOff = 0
+    var relaBytes = 0
+    if (importCount > 0) {
+        let ipath = interpPath(arch)
+        var ic = 0
+        while (ic < len(ipath)) {
+            interp.push(ipath[ic] as int)
+            ic = ic + 1
+        }
+        interp.push(0)
+        dynstr.push(0)
+        var importNameOff = List<int>()
+        for (imp in imports) {
+            importNameOff.push(pushName(dynstr, imp.name))
+        }
+        for (imp in imports) {
+            var have = false
+            for (l in needed) {
+                if (l == imp.library) {
+                    have = true
+                }
+            }
+            if (!have) {
+                needed.push(imp.library)
+                neededOffs.push(pushName(dynstr, imp.library))
+            }
+        }
+        let dynsymLen = 24 * (importCount + 1)
+        let nbucket = maxInt(1, importCount)
+        let nchain = importCount + 1
+        let hashLen = 8 + 4 * nbucket + 4 * nchain
+        relaBytes = 24 * importCount
+        interpOff = alignUp(rdataSize, 8)
+        dynstrOff = alignUp(interpOff + len(interp), 8)
+        dynsymOff = alignUp(dynstrOff + len(dynstr), 8)
+        hashOff = alignUp(dynsymOff + dynsymLen, 8)
+        dynRelaOff = alignUp(hashOff + hashLen, 8)
+        rdataTotal = alignUp(dynRelaOff + relaBytes, 8)
+        let dataFileOff = rdataFileOff + alignUp(maxInt(rdataTotal, 1), PAGE)
+        let dataVaddr = BASE + dataFileOff
+        let gotOff = alignUp(dataSize, 8)
+        gotVaddr = dataVaddr + gotOff
+        dynamicOff = alignUp(gotOff + 8 * importCount, 8)
+        dynamicBytes = 16 * (len(needed) + 11)
+        dataTotal = dynamicOff + dynamicBytes
+
+        // `.dynsym`: null entry, then one undefined global function per import.
+        var z = 0
+        while (z < 24) {
+            dynsym.push(0)
+            z = z + 1
+        }
+        var dsi = 0
+        while (dsi < importCount) {
+            pushU32(dynsym, importNameOff[dsi])
+            pushU8(dynsym, 0x12) // STB_GLOBAL | STT_FUNC
+            pushU8(dynsym, 0)
+            pushU16(dynsym, 0)   // SHN_UNDEF
+            pushU64(dynsym, 0)
+            pushU64(dynsym, 0)
+            dsi = dsi + 1
+        }
+
+        // SysV hash over the same entries.
+        pushU32(hash, nbucket)
+        pushU32(hash, nchain)
+        var hb = 0
+        while (hb < nbucket) {
+            pushU32(hash, 0)
+            hb = hb + 1
+        }
+        var hc = 0
+        while (hc < nchain) {
+            pushU32(hash, 0)
+            hc = hc + 1
+        }
+        var hi = 0
+        while (hi < importCount) {
+            let b = elfHash(imports[hi].name) % nbucket
+            let bo = 8 + 4 * b
+            let prev = hash[bo] | (hash[bo + 1] << 8) | (hash[bo + 2] << 16) | (hash[bo + 3] << 24)
+            let chainOff = 8 + 4 * nbucket + 4 * (hi + 1)
+            hash[chainOff] = prev & 0xFF
+            hash[chainOff + 1] = (prev >> 8) & 0xFF
+            hash[chainOff + 2] = (prev >> 16) & 0xFF
+            hash[chainOff + 3] = (prev >> 24) & 0xFF
+            hash[bo] = (hi + 1) & 0xFF
+            hash[bo + 1] = ((hi + 1) >> 8) & 0xFF
+            hash[bo + 2] = ((hi + 1) >> 16) & 0xFF
+            hash[bo + 3] = ((hi + 1) >> 24) & 0xFF
+            hi = hi + 1
+        }
+
+        // PLT stubs and the JUMP_SLOT relocations that fill their GOT slots.
+        var pi = 0
+        while (pi < importCount) {
+            let sa = pltAddr + pi * 16
+            let ga = gotVaddr + pi * 8
+            if (arch.arm64) {
+                if (!arm64PageInRange(sa, ga)) {
+                    return LinkOut(List<int>(), "GOT slot is out of range of its PLT stub", List<string>())
+                }
+                appendBytes(plt, pltStubArm64(sa, ga))
+            } else {
+                let disp = ga - (sa + 6)
+                if (!rel32Fits(disp)) {
+                    return LinkOut(List<int>(), "GOT slot is out of range of its PLT stub", List<string>())
+                }
+                appendBytes(plt, pltStubX64(disp))
+            }
+            importAddr[imports[pi].raw] = sa
+            pushU64(rela, ga)
+            var jt = 7 // R_X86_64_JUMP_SLOT
+            if (arch.arm64) {
+                jt = 1026 // R_AARCH64_JUMP_SLOT
+            }
+            pushU64(rela, ((pi + 1) << 32) | jt)
+            pushU64(rela, 0)
+            pi = pi + 1
+        }
+
+        var ni = 0
+        while (ni < len(needed)) {
+            pushDyn(dyn, 1, neededOffs[ni]) // DT_NEEDED
+            ni = ni + 1
+        }
+        pushDyn(dyn, 3, gotVaddr)                          // DT_PLTGOT
+        pushDyn(dyn, 4, rdataVaddr + hashOff)              // DT_HASH
+        pushDyn(dyn, 5, rdataVaddr + dynstrOff)            // DT_STRTAB
+        pushDyn(dyn, 6, rdataVaddr + dynsymOff)            // DT_SYMTAB
+        pushDyn(dyn, 10, len(dynstr))                      // DT_STRSZ
+        pushDyn(dyn, 11, 24)                               // DT_SYMENT
+        pushDyn(dyn, 20, 7)                                // DT_PLTREL = DT_RELA
+        pushDyn(dyn, 23, rdataVaddr + dynRelaOff)          // DT_JMPREL
+        pushDyn(dyn, 2, relaBytes)                         // DT_PLTRELSZ
+        pushDyn(dyn, 30, 8)                                // DT_FLAGS = DF_BIND_NOW
+        pushDyn(dyn, 0, 0)                                 // DT_NULL
+    }
+    var dataFileOff = rdataFileOff + alignUp(maxInt(rdataTotal, 1), PAGE)
     let dataVaddr = BASE + dataFileOff
 
     // Parse the symbol table. Section symbols and definitions are resolved
-    // now; undefined entries are filled from the linker stubs. Every table
-    // extent is checked before a single entry is read: a malformed object must
-    // fail the link, not fault the host compiler (the audit's C-07 class).
-    if (!sectionOk(obj, shoff, shnum, SEC_SYMTAB, 2) || !sectionOk(obj, shoff, shnum, SEC_STRTAB, 3) || !sectionOk(obj, shoff, shnum, SEC_RELA_TEXT, 4)) {
-        return LinkOut(List<int>(), "a table section runs past the object", List<string>())
-    }
-    let symOff = shOff(obj, shoff, SEC_SYMTAB)
-    let symSize = shSize(obj, shoff, SEC_SYMTAB)
-    let strOff = shOff(obj, shoff, SEC_STRTAB)
-    let strSize = shSize(obj, shoff, SEC_STRTAB)
-    let relaOff = shOff(obj, shoff, SEC_RELA_TEXT)
-    let relaSize = shSize(obj, shoff, SEC_RELA_TEXT)
-    if ((symSize % 24) != 0 || (relaSize % 24) != 0) {
-        return LinkOut(List<int>(), "symbol or relocation table has a partial entry", List<string>())
-    }
+    // now; undefined entries are filled from the linker stubs or, for an
+    // `#[extern]` import, from its PLT stub. Every table extent was checked
+    // above before a single entry is read.
     if (arch.arm64) {
         let pairErr = checkArm64PicPairs(obj, relaOff, relaSize)
         if (pairErr != "") {
@@ -913,6 +1263,11 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
             defined = true
         } else if (shndx == 0 && stubAddr.has(name)) {
             addr = stubAddr[name]
+            defined = true
+        } else if (shndx == 0 && importAddr.has(name)) {
+            // An `#[extern]` import resolves to its PLT stub, not to a library
+            // address: the stub is what the static `E8`/`bl` can reach.
+            addr = importAddr[name]
             defined = true
         } else if (shndx != 0) {
             // Only the three loadable sections and the undefined section are
@@ -1044,10 +1399,19 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
         ri = ri + 24
     }
 
+    if (importCount > 0) {
+        padLen(text, pltOff)
+        appendBytes(text, plt)
+    }
+
     // Assemble the file.
+    var phdrCount = PHDR_COUNT
+    if (importCount > 0) {
+        phdrCount = 6
+    }
     var blob = List<int>()
     var h = 0
-    while (h < EHDR_SIZE + PHDR_SIZE * PHDR_COUNT) {
+    while (h < EHDR_SIZE + PHDR_SIZE * phdrCount) {
         blob.push(0)
         h = h + 1
     }
@@ -1055,11 +1419,21 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     appendBytes(blob, text)
     padTo(blob, PAGE)
     let rdataStart = len(blob)
+    var rdata = List<int>()
     var rdi = 0
     while (rdi < rdataSize) {
-        blob.push(obj[shOff(obj, shoff, SEC_RDATA) + rdi])
+        rdata.push(obj[shOff(obj, shoff, SEC_RDATA) + rdi])
         rdi = rdi + 1
     }
+    if (importCount > 0) {
+        padLen(rdata, rdataTotal)
+        placeBytes(rdata, interpOff, interp)
+        placeBytes(rdata, dynstrOff, dynstr)
+        placeBytes(rdata, dynsymOff, dynsym)
+        placeBytes(rdata, hashOff, hash)
+        placeBytes(rdata, dynRelaOff, rela)
+    }
+    appendBytes(blob, rdata)
     // Reserve the whole `.rdata` page span, even when the section is empty, so
     // the data segment's file offset matches the address the symbols were
     // resolved against.
@@ -1067,11 +1441,17 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
         blob.push(0)
     }
     let dataStart = len(blob)
+    var data = List<int>()
     var di = 0
     while (di < dataSize) {
-        blob.push(obj[shOff(obj, shoff, SEC_DATA) + di])
+        data.push(obj[shOff(obj, shoff, SEC_DATA) + di])
         di = di + 1
     }
+    if (importCount > 0) {
+        padLen(data, dataTotal)
+        placeBytes(data, dynamicOff, dyn)
+    }
+    appendBytes(blob, data)
 
     // ELF header.
     blob[0] = 0x7F
@@ -1090,14 +1470,26 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     setU32(blob, 48, 0)
     setU16(blob, 52, EHDR_SIZE)
     setU16(blob, 54, PHDR_SIZE)
-    setU16(blob, 56, PHDR_COUNT)
+    setU16(blob, 56, phdrCount)
     setU16(blob, 58, 0)
     setU16(blob, 60, 0)
     setU16(blob, 62, 0)
 
-    writePhdr(blob, 64, 1, 5, 0, BASE, textFileEnd, textFileEnd)
-    writePhdr(blob, 64 + PHDR_SIZE, 1, 4, rdataStart, rdataVaddr, rdataSize, rdataSize)
-    writePhdr(blob, 64 + PHDR_SIZE * 2, 1, 6, dataStart, dataVaddr, dataSize, dataSize)
+    if (importCount > 0) {
+        // PT_INTERP points at the interpreter path inside `.rdata`; the three
+        // PT_LOADs cover text, read-only data and the writable GOT plus
+        // `.dynamic`. PT_GNU_STACK keeps the stack non-executable.
+        writePhdr(blob, 64, 3, 4, rdataStart + interpOff, rdataVaddr + interpOff, len(interp), len(interp))
+        writePhdr(blob, 64 + PHDR_SIZE, 1, 5, 0, BASE, textFileEnd, textFileEnd)
+        writePhdr(blob, 64 + PHDR_SIZE * 2, 1, 4, rdataStart, rdataVaddr, rdataTotal, rdataTotal)
+        writePhdr(blob, 64 + PHDR_SIZE * 3, 1, 6, dataStart, dataVaddr, dataTotal, dataTotal)
+        writePhdr(blob, 64 + PHDR_SIZE * 4, 2, 6, dataStart + dynamicOff, dataVaddr + dynamicOff, dynamicBytes, dynamicBytes)
+        writePhdr(blob, 64 + PHDR_SIZE * 5, 0x6474E551, 6, 0, 0, 0, 0)
+    } else {
+        writePhdr(blob, 64, 1, 5, 0, BASE, textFileEnd, textFileEnd)
+        writePhdr(blob, 64 + PHDR_SIZE, 1, 4, rdataStart, rdataVaddr, rdataSize, rdataSize)
+        writePhdr(blob, 64 + PHDR_SIZE * 2, 1, 6, dataStart, dataVaddr, dataSize, dataSize)
+    }
 
     LinkOut(blob, "", List<string>())
 }

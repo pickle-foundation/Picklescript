@@ -4,7 +4,7 @@ import * from compiler.ast
 import { Span, Diagnostic, DiagnosticSink } from compiler.diag
 import * from compiler.ty
 import { sizeOfTy } from compiler.target
-import { entryName } from compiler.resolvecore
+import { entryName, hasAttr } from compiler.resolvecore
 import * from compiler.resolvebag
 import * from compiler.checkbag
 import { entryGenerics } from compiler.resolvebag
@@ -114,6 +114,65 @@ fn isAbiScalar(t: Ty) -> bool {
         case Ty.Bool | Ty.Char | Ty.Byte | Ty.Int | Ty.Float -> true
         case _ -> false
     }
+}
+
+/// A type that may cross an `#[extern]` parameter boundary. The C ABI v1
+/// scalar set plus raw pointers; managed values (strings, lists, classes)
+/// have no stable C representation.
+fn isFfiParamTy(t: Ty) -> bool {
+    if (isAbiScalar(t)) {
+        return true
+    }
+    match (t) {
+        case Ty.Ptr(_) -> true
+        case _ -> false
+    }
+}
+
+/// A type that may cross an `#[extern]` return boundary.
+fn isFfiRetTy(t: Ty) -> bool {
+    if (t == Ty.Empty || t == Ty.None) {
+        return true
+    }
+    isFfiParamTy(t)
+}
+
+/// The optional third `#[extern(...)]` argument: the C integer width of the
+/// return value. `int` is 64-bit in Pickle, so a C `int` return needs an
+/// explicit narrowing instruction even though the source type is `int`.
+fn isFfiRetAbi(s: string) -> bool {
+    if (s == "u8" || s == "i8" || s == "u16" || s == "i16") {
+        return true
+    }
+    if (s == "u32" || s == "i32" || s == "u64" || s == "i64") {
+        return true
+    }
+    if (s == "usize" || s == "isize" || s == "ptr" || s == "f64" || s == "bool" || s == "void") {
+        return true
+    }
+    false
+}
+
+/// Whether a return ABI override is compatible with the declared Pickle type.
+fn ffiAbiMatches(t: Ty, abi: string) -> bool {
+    if (abi == "") {
+        return true
+    }
+    if (t == Ty.Empty || t == Ty.None) {
+        return abi == "void"
+    }
+    if (t == Ty.Float) {
+        return abi == "f64"
+    }
+    var isPtr = false
+    match (t) {
+        case Ty.Ptr(_) -> isPtr = true
+        case _ -> {}
+    }
+    if (isPtr) {
+        return abi == "ptr"
+    }
+    !(abi == "f64" || abi == "ptr" || abi == "void")
 }
 
 /// The `FnDecl` behind an item, when it is a top-level function.
@@ -265,6 +324,134 @@ fn checkExportAttribute(ck: Checker, item: Item, f: FnDecl, a: Attribute, itemId
     }
 }
 
+/// Read one plain string literal attribute argument, or `none` when the
+/// expression is not a single literal of text parts. The shape check has
+/// already reported anything else; this is the value read.
+fn externStringArg(arg: Expr) -> string? {
+    match (arg.kind) {
+        case ExprKind.Lit(lit) -> {
+            match (lit) {
+                case Lit.String(parts) -> {
+                    var plain = true
+                    var text = ""
+                    for (p in parts) {
+                        if (let StrPart.Text(t) = p) {
+                            text += t
+                        } else {
+                            plain = false
+                        }
+                    }
+                    if (plain && text != "") {
+                        return text
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        case _ -> {}
+    }
+    none
+}
+
+/// Validate `#[extern("library")]`, `#[extern("library", "symbol")]`, and the
+/// optional third return-width string. An extern declaration has no body; the
+/// emitter turns it into a trampoline that calls the imported symbol.
+fn checkExternAttribute(ck: Checker, item: Item, f: FnDecl, a: Attribute, itemIdx: int) {
+    if (len(a.args) < 1 || len(a.args) > 3) {
+        err(ck, a.span, "`#[extern(...)]` takes a library and optional symbol and return ABI strings")
+    }
+    var library = ""
+    if (len(a.args) >= 1) {
+        if (let some(s) = externStringArg(a.args[0])) {
+            library = s
+        } else {
+            err(ck, a.args[0].span, "`#[extern(...)]` requires a non-empty library string literal")
+        }
+    }
+    if (containsStr(library, "#")) {
+        err(ck, a.args[0].span, "`#[extern(...)]` library names cannot contain `#`")
+    }
+    var symbol = f.name
+    if (len(a.args) >= 2) {
+        if (let some(s) = externStringArg(a.args[1])) {
+            symbol = s
+        } else {
+            err(ck, a.args[1].span, "`#[extern(...)]` symbol must be a non-empty string literal")
+        }
+    }
+    if (!isAbiSymbol(symbol)) {
+        err(ck, a.span, "`#[extern(...)]` symbol must be a C identifier (letters, digits, underscore; not starting with a digit)")
+    }
+    if (len(a.args) >= 3) {
+        var abi = ""
+        if (let some(s) = externStringArg(a.args[2])) {
+            abi = s
+        } else {
+            err(ck, a.args[2].span, "`#[extern(...)]` return ABI must be a non-empty string literal")
+        }
+        if (abi != "" && !isFfiRetAbi(abi)) {
+            err(ck, a.args[2].span, "`#[extern(...)]` return ABI `" + abi + "` is not supported")
+        }
+        if (let some(info) = resolvedUserCallable(ck, f.name)) {
+            if (!ffiAbiMatches(info.ret, abi)) {
+                err(ck, a.args[2].span, "`#[extern(...)]` return ABI `" + abi + "` does not match the declared return type")
+            }
+        }
+    }
+    // A second `#[extern]` on one function would create two imports for one
+    // trampoline. Reject the duplicate instead of silently taking the first.
+    var priorExterns = 0
+    for (prevAttr in item.attrs) {
+        if (prevAttr.span.start == a.span.start) {
+            break
+        }
+        if (prevAttr.name == "extern") {
+            priorExterns = priorExterns + 1
+        }
+    }
+    if (priorExterns > 0) {
+        err(ck, a.span, "duplicate `#[extern]` attribute on the same function")
+    }
+    if (hasAttr(item.attrs, "export")) {
+        err(ck, a.span, "a function cannot be both `#[extern]` and `#[export]`")
+    }
+    if (hasAttr(item.attrs, "symbol")) {
+        err(ck, a.span, "`#[symbol]` cannot be combined with `#[extern]`; use the second extern argument")
+    }
+    if (hasAttr(item.attrs, "manualAlloc")) {
+        err(ck, a.span, "`#[manualAlloc]` cannot be used on an `#[extern]` declaration")
+    }
+    if (len(f.generics) > 0) {
+        err(ck, a.span, "`#[extern]` functions cannot be generic")
+    }
+    if (f.isAsync) {
+        err(ck, a.span, "`#[extern]` functions cannot be async")
+    }
+    // A body is rejected once, by `checkFnSignatureBodies`, which every
+    // function declaration passes through.
+    for (p in f.params) {
+        if (p.rest) {
+            err(ck, p.span, "`#[extern]` functions cannot take a rest parameter")
+        }
+        if (let some(_) = p.default) {
+            err(ck, p.span, "`#[extern]` parameters cannot have default values")
+        }
+        if (len(p.attrs) > 0) {
+            err(ck, p.span, "parameter attributes are not allowed on an `#[extern]` declaration")
+        }
+    }
+    if (let some(info) = resolvedUserCallable(ck, f.name)) {
+        for (p in info.params) {
+            if (!isFfiParamTy(p.ty)) {
+                err(ck, p.span, "`#[extern]` parameter `" + p.name + "` must be a scalar or raw pointer")
+            }
+        }
+        if (!isFfiRetTy(info.ret)) {
+            err(ck, f.span, "`#[extern]` return type must be void, a scalar, or a raw pointer")
+        }
+    }
+}
+
 
 
 
@@ -408,6 +595,12 @@ fn check(ck: Checker) {
                 }
             } else if (a.name == "export") {
                 err(ck, a.span, "`#[export]` is only allowed on functions")
+            } else if (a.name == "extern" && isFn && !isTest) {
+                if (let some(f) = itemFn(item)) {
+                    checkExternAttribute(ck, item, f, a, itemIdx)
+                }
+            } else if (a.name == "extern") {
+                err(ck, a.span, "`#[extern(...)]` is only allowed on functions")
             } else if (a.name == "tag") {
                 err(ck, a.span, "`#[tag(...)]` is only allowed on test items")
             } else {
@@ -580,6 +773,16 @@ fn checkFieldAttributes(ck: Checker, attrs: List<Attribute>, ty: Ty?, isStatic: 
 
 
 fn checkFnSignatureBodies(ck: Checker, f: FnDecl, attrs: List<Attribute>) {
+    let isExtern = hasAttr(attrs, "extern")
+    if (isExtern) {
+        if (let some(_) = f.body) {
+            err(ck, f.span, "an `#[extern]` declaration cannot have a body")
+        }
+    } else {
+        if (let none = f.body) {
+            err(ck, f.span, "function `" + f.name + "` needs a body")
+        }
+    }
     pushScope(ck)
     ck.fnGenerics = List<string>()
     for (g in f.generics) {

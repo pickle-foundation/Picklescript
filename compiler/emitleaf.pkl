@@ -8,7 +8,7 @@ module compiler.emitleaf
 
 import * from compiler.ast
 import { Diagnostic, DiagnosticSink, Span } from compiler.diag
-import { IrBlock, IrExport, IrFunc, IrGlobal, IrInstr, IrTerm, IrTy } from compiler.ir
+import { Callee, IrBinOp, IrBlock, IrConst, IrExport, IrFunc, IrGlobal, IrInstr, IrParam, IrTerm, IrTy } from compiler.ir
 import { ResolvedProgram } from compiler.resolvebag
 import * from compiler.ty
 import * from compiler.emitutil
@@ -108,6 +108,9 @@ fn registerFn(em: Emitter, f: FnDecl, isTest: bool, attrs: List<Attribute>) -> b
     if (hasRest) {
         return false
     }
+    if (let some(_) = itemExternSpec(attrs, f.name)) {
+        return registerExternFn(em, f, attrs)
+    }
     if (let some(info) = userCallable(em, f.name)) {
         var okParams = true
         for (p in info.params) {
@@ -134,6 +137,155 @@ fn registerFn(em: Emitter, f: FnDecl, isTest: bool, attrs: List<Attribute>) -> b
         em.fsource[fid] = FnSource.TopLevel(f)
         em.finfo[fid] = info
         recordExport(em, f, attrs, symbol, info)
+        var stys = List<Ty>()
+        for (p in info.params) {
+            stys.push(p.ty)
+        }
+        em.srcParamTys[fid] = stys
+        return true
+    }
+    false
+}
+
+/// The C return width for an extern declaration. An explicit third attribute
+/// argument wins; otherwise the declared Pickle type decides.
+fn ffiRetAbi(spec: ExternSpec, ret: Ty) -> string {
+    if (spec.abi != "") {
+        return spec.abi
+    }
+    if (ret == Ty.Bool) {
+        return "bool"
+    }
+    if (ret == Ty.Byte) {
+        return "u8"
+    }
+    if (ret == Ty.Char) {
+        return "u32"
+    }
+    if (ret == Ty.Int) {
+        return "i64"
+    }
+    if (ret == Ty.Float) {
+        return "f64"
+    }
+    match (ret) {
+        case Ty.Ptr(_) -> {
+            return "ptr"
+        }
+        case _ -> {}
+    }
+    "void"
+}
+
+/// Append the instructions that narrow a C return value to the declared
+/// Pickle type. C leaves the upper bits of narrow integer returns undefined,
+/// and a C `int` is 32-bit while Pickle's `int` is 64-bit.
+fn ffiNormalize(instrs: List<IrInstr>, dst: int, abi: string, next: int) -> int {
+    var n = next
+    if (abi == "u8" || abi == "bool") {
+        var mask = 255
+        if (abi == "bool") {
+            mask = 1
+        }
+        instrs.push(IrInstr.Const(n, IrConst.Int(mask)))
+        instrs.push(IrInstr.BinOp(dst, IrBinOp.BitAnd, dst, n))
+        n = n + 1
+    } else if (abi == "i8" || abi == "i16" || abi == "i32") {
+        var shift = 32
+        if (abi == "i8") {
+            shift = 56
+        } else if (abi == "i16") {
+            shift = 48
+        }
+        instrs.push(IrInstr.Const(n, IrConst.Int(shift)))
+        instrs.push(IrInstr.BinOp(n + 1, IrBinOp.Shl, dst, n))
+        instrs.push(IrInstr.BinOp(dst, IrBinOp.Shr, n + 1, n))
+        n = n + 2
+    } else if (abi == "u16") {
+        instrs.push(IrInstr.Const(n, IrConst.Int(65535)))
+        instrs.push(IrInstr.BinOp(dst, IrBinOp.BitAnd, dst, n))
+        n = n + 1
+    } else if (abi == "u32") {
+        instrs.push(IrInstr.Const(n, IrConst.Int(4294967295)))
+        instrs.push(IrInstr.BinOp(dst, IrBinOp.BitAnd, dst, n))
+        n = n + 1
+    }
+    n
+}
+
+/// Register an `#[extern]` declaration as a normal Pickle function whose body
+/// loads its parameters, calls the imported symbol, narrows the result, and
+/// returns it. Keeping the import behind an ordinary function means every
+/// existing call path and backend lowering works unchanged.
+fn registerExternFn(em: Emitter, f: FnDecl, attrs: List<Attribute>) -> bool {
+    if (let some(info) = userCallable(em, f.name)) {
+        let specO = itemExternSpec(attrs, f.name)
+        if (let none = specO) {
+            return false
+        }
+        var spec = ExternSpec("", f.name, "")
+        if (let some(s) = specO) {
+            spec = s
+        }
+        var ps = List<IrTy>()
+        var slots = List<IrTy>()
+        var params = List<IrParam>()
+        var ok = true
+        for (p in info.params) {
+            if (let some(t) = exportAbiTy(em, p.ty, p.span)) {
+                ps.push(t)
+            } else {
+                ok = false
+            }
+            if (let some(t) = mapTy(em, p.ty, p.span)) {
+                slots.push(t)
+                params.push(IrParam(p.name, t))
+            } else {
+                ok = false
+            }
+        }
+        var rt = IrTy.Unit
+        if (let some(t) = exportAbiTy(em, info.ret, f.span)) {
+            rt = t
+        } else {
+            ok = false
+        }
+        var trt = IrTy.Unit
+        if (let some(t) = mapTy(em, info.ret, f.span)) {
+            trt = t
+        } else {
+            ok = false
+        }
+        if (!ok) {
+            return false
+        }
+        let sym = "__imp_" + spec.symbol + "#" + spec.library
+        let exId = externId(em, sym, ps, rt)
+        var instrs = List<IrInstr>()
+        var args = List<int>()
+        var next = 0
+        var i = 0
+        while (i < len(params)) {
+            instrs.push(IrInstr.LoadSlot(next, i))
+            args.push(next)
+            next = next + 1
+            i = i + 1
+        }
+        var retv: int? = none
+        if (trt == IrTy.Unit) {
+            instrs.push(IrInstr.Call(none, Callee.Extern(exId), args))
+        } else {
+            let dst = next
+            next = next + 1
+            instrs.push(IrInstr.Call(dst, Callee.Extern(exId), args))
+            next = ffiNormalize(instrs, dst, ffiRetAbi(spec, info.ret), next)
+            retv = dst
+        }
+        let block = IrBlock(0, instrs, IrTerm.Return(retv))
+        let fid = len(em.irModule.funcs)
+        em.irModule.funcsByName[f.name] = fid
+        em.irModule.funcs.push(IrFunc(f.name, "pkl_ffi_" + f.name, params, trt, slots, 0, [block], false, false, itemTags(attrs)))
+        em.finfo[fid] = info
         var stys = List<Ty>()
         for (p in info.params) {
             stys.push(p.ty)

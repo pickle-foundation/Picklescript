@@ -3,7 +3,7 @@ module compiler.elfso
 import { IrExport } from compiler.ir
 import { branchInRange } from compiler.a64
 import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64, pushU32, pushU64, pushU8, pushU16 } from compiler.elf
-import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, shSize, strAt, alignUp, inRange, rel32Fits, sectionOk, symValueOk, hasUnresolved, joinNames, writePhdr, maxInt, x64Arch, arm64Arch, checkArm64PicPairs, patchArm64Adrp, patchArm64AddLo12 } from compiler.elflink
+import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, shSize, strAt, alignUp, inRange, rel32Fits, sectionOk, symValueOk, hasUnresolved, joinNames, writePhdr, maxInt, x64Arch, arm64Arch, checkArm64PicPairs, patchArm64Adrp, patchArm64AddLo12, ElfImport, parseElfImport, archHasStub, pushName, pltStubX64, pltStubArm64, arm64PageInRange, placeBytes, padLen, elfHash, pushDyn } from compiler.elflink
 
 /// Link one `compiler.elf` relocatable object into a self-contained ELF
 /// shared object (`ET_DYN`).
@@ -11,28 +11,31 @@ import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, s
 /// THE CONTRACT. The object is the same one the executable path links, so the
 /// artifact kind never changes code generation. The shared object keeps the
 /// linker-supplied runtime stubs (`pkl_syscall`, `pkl_cas`, `memcpy`, ...) but
-/// has no `_start`, no interpreter, no libc and no external dependencies.
-/// A host opens it with `dlopen`, resolves the exported names with `dlsym`,
-/// and calls the reserved `pickle_init` symbol before its first non-trivial
-/// export. `pickle_init` seeds the runtime and runs class/global/static setup
-/// exactly once; dlopen itself runs no Pickle code under the loader lock.
+/// has no `_start`, no interpreter and no libc unless an `#[extern]`
+/// declaration asks for one. A host opens it with `dlopen`, resolves the
+/// exported names with `dlsym`, and calls the reserved `pickle_init` symbol
+/// before its first non-trivial export. `pickle_init` seeds the runtime and
+/// runs class/global/static setup exactly once; dlopen itself runs no Pickle
+/// code under the loader lock.
 ///
 /// POSITION INDEPENDENCE. The image is linked at base zero. Every internal
-/// address is materialised PC-relative, so no dynamic relocation is needed and
-/// no page is writable and executable at the same time. An absolute address in
-/// `.text` is rejected: accepting one would force a text relocation, which
-/// hardened loaders refuse.
+/// address is materialised PC-relative, so no dynamic relocation is needed for
+/// internal code and no page is writable and executable at the same time. An
+/// absolute address in `.text` is rejected: accepting one would force a text
+/// relocation, which hardened loaders refuse. `#[extern]` imports add PLT
+/// stubs and `JUMP_SLOT` relocations, but the stubs stay PC-relative.
 ///
 /// SYMBOL LOOKUP. `.dynsym` contains exactly the `#[export]` names plus
-/// `pickle_init`. A SysV `.hash` table is present because `dlopen`/`dlsym`
-/// need a hash table to find a symbol; internal symbols are not exported.
+/// `pickle_init`, followed by any imported symbols. A SysV `.hash` table is
+/// present because `dlopen`/`dlsym` need a hash table to find a symbol;
+/// internal symbols are not exported.
 ///
 /// LAYOUT (all offsets equal virtual addresses because the base is zero):
 ///
 ///   file 0x0000  ELF header + five program headers
-///   file 0x1000  init thunk, runtime stubs, object `.text`   (R|X)
-///   next page    object `.rdata`, `.dynstr`, `.dynsym`, `.hash` (R)
-///   next page    object `.data`, `.dynamic`                  (RW)
+///   file 0x1000  init thunk, runtime stubs, object `.text`, PLT (R|X)
+///   next page    object `.rdata`, `.dynstr`, `.dynsym`, `.hash`, `.rela.plt` (R)
+///   next page    object `.data`, GOT, `.dynamic`                  (RW)
 ///
 /// PT_GNU_STACK marks the stack read-write, never executable.
 
@@ -180,22 +183,6 @@ fn initThunkArm64() -> List<int> {
     b
 }
 
-/// SysV hash of one symbol name, the function `dlopen` uses with `DT_HASH`.
-fn elfHash(name: string) -> int {
-    var h = 0
-    var i = 0
-    while (i < len(name)) {
-        h = ((h << 4) + (name[i] as int)) & 0xFFFFFFFF
-        let g = h & 0xF0000000
-        if (g != 0) {
-            h = (h ^ (g >> 24)) & 0xFFFFFFFF
-            h = h & (0xFFFFFFFF - g)
-        }
-        i = i + 1
-    }
-    h & 0xFFFFFFFF
-}
-
 fn symIndex(syms: List<LinkSym>, name: string) -> int {
     var i = 0
     while (i < len(syms)) {
@@ -205,11 +192,6 @@ fn symIndex(syms: List<LinkSym>, name: string) -> int {
         i = i + 1
     }
     -1
-}
-
-fn pushDyn(d: List<int>, tag: int, val: int) {
-    pushU64(d, tag)
-    pushU64(d, val)
 }
 
 /// Link `obj` as a shared object for `arch`. `soname` is metadata for the
@@ -248,6 +230,61 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     let rdataSize = shSize(obj, shoff, SEC_RDATA)
     let dataSize = shSize(obj, shoff, SEC_DATA)
 
+    // Parse the symbol table up front to discover `#[extern]` imports. Each
+    // import adds a PLT stub to `.text` and a GOT slot to `.data`, so the count
+    // has to be known before any address is fixed. Every table extent is
+    // checked before a single entry is read.
+    if (!sectionOk(obj, shoff, shnum, SEC_SYMTAB, 2) || !sectionOk(obj, shoff, shnum, SEC_STRTAB, 3) || !sectionOk(obj, shoff, shnum, SEC_RELA_TEXT, 4)) {
+        return LinkOut(List<int>(), "a table section runs past the object", List<string>())
+    }
+    let symOff = shOff(obj, shoff, SEC_SYMTAB)
+    let symSize = shSize(obj, shoff, SEC_SYMTAB)
+    let strOff = shOff(obj, shoff, SEC_STRTAB)
+    let strSize = shSize(obj, shoff, SEC_STRTAB)
+    let relaOff = shOff(obj, shoff, SEC_RELA_TEXT)
+    let relaSize = shSize(obj, shoff, SEC_RELA_TEXT)
+    if ((symSize % 24) != 0 || (relaSize % 24) != 0) {
+        return LinkOut(List<int>(), "symbol or relocation table has a partial entry", List<string>())
+    }
+    if (arch.arm64) {
+        let pairErr = checkArm64PicPairs(obj, relaOff, relaSize)
+        if (pairErr != "") {
+            return LinkOut(List<int>(), pairErr, List<string>())
+        }
+    }
+    var imports = List<ElfImport>()
+    var ip = 0
+    while (ip < symSize) {
+        let ib = symOff + ip
+        let nameOff = rdU32(obj, ib)
+        var iname = ""
+        if (nameOff != 0) {
+            if (nameOff >= strSize) {
+                return LinkOut(List<int>(), "symbol name runs past .strtab", List<string>())
+            }
+            if (let some(nm) = strAt(obj, strOff, strOff + strSize, nameOff)) {
+                iname = nm
+            } else {
+                return LinkOut(List<int>(), "symbol name is not NUL-terminated", List<string>())
+            }
+        }
+        let ishndx = rdU16(obj, ib + 6)
+        if (ishndx == 0 && iname != "" && !archHasStub(arch, iname)) {
+            if (let some(imp) = parseElfImport(iname)) {
+                var seen = false
+                for (e in imports) {
+                    if (e.raw == imp.raw) {
+                        seen = true
+                    }
+                }
+                if (!seen) {
+                    imports.push(imp)
+                }
+            }
+        }
+        ip = ip + 24
+    }
+
     // Prefix: the host entry point, then the freestanding runtime stubs. They
     // are pure register code and need no relocations.
     let textVaddr = SO_PAGE
@@ -270,7 +307,13 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     }
     let objTextOff = len(prefix)
     let objTextAddr = textVaddr + objTextOff
-    let textTotal = objTextOff + textSize
+    let importCount = len(imports)
+    let pltOff = alignUp(objTextOff + textSize, 16)
+    let pltAddr = textVaddr + pltOff
+    var textTotal = objTextOff + textSize
+    if (importCount > 0) {
+        textTotal = pltOff + importCount * 16
+    }
     let textFileEnd = SO_PAGE + textTotal
 
     // Export names are known before any symbol address is. Sort and validate
@@ -311,11 +354,33 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     }
     dynstr.push(0)
 
+    // Import names, then the libraries that provide them. Both live in the
+    // same string table; `DT_NEEDED` entries reference the library offsets.
+    var importNameOffs = List<int>()
+    for (imp in imports) {
+        importNameOffs.push(pushName(dynstr, imp.name))
+    }
+    var needed = List<string>()
+    var neededOffs = List<int>()
+    for (imp in imports) {
+        var have = false
+        for (l in needed) {
+            if (l == imp.library) {
+                have = true
+            }
+        }
+        if (!have) {
+            needed.push(imp.library)
+            neededOffs.push(pushName(dynstr, imp.library))
+        }
+    }
+
     let nsyms = len(chosen)
-    let nchain = nsyms + 1
-    let nbucket = maxInt(1, nsyms)
-    let dynsymLen = 24 * (nsyms + 1)
+    let nchain = nsyms + importCount + 1
+    let nbucket = maxInt(1, nsyms + importCount)
+    let dynsymLen = 24 * (nsyms + importCount + 1)
     let hashLen = 8 + 4 * nbucket + 4 * nchain
+    let relaBytes = 24 * importCount
 
     // Segment addresses. The image is linked at base zero, so a file offset is
     // the virtual address. `.rdata` symbols resolve against the start of the
@@ -325,32 +390,48 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     let dynstrOff = alignUp(rdataSize, 8)
     let dynsymOff = alignUp(dynstrOff + len(dynstr), 8)
     let hashOff = alignUp(dynsymOff + dynsymLen, 8)
-    let rdataTotal = alignUp(hashOff + hashLen, 8)
+    let dynRelaOff = alignUp(hashOff + hashLen, 8)
+    let rdataTotal = alignUp(dynRelaOff + relaBytes, 8)
     let dataFileOff = rdataFileOff + alignUp(maxInt(rdataTotal, 1), SO_PAGE)
     let dataVaddr = dataFileOff
-    let dynamicOff = alignUp(dataSize, 8)
+    let gotOff = alignUp(dataSize, 8)
+    let gotVaddr = dataVaddr + gotOff
+    let dynamicOff = alignUp(gotOff + 8 * importCount, 8)
+    var importAddr = Map<string, int>()
+
+    // PLT stubs and the JUMP_SLOT relocations that fill their GOT slots.
+    var plt = List<int>()
+    var rela = List<int>()
+    var pi = 0
+    while (pi < importCount) {
+        let sa = pltAddr + pi * 16
+        let ga = gotVaddr + pi * 8
+        if (arch.arm64) {
+            if (!arm64PageInRange(sa, ga)) {
+                return LinkOut(List<int>(), "GOT slot is out of range of its PLT stub", List<string>())
+            }
+            appendBytes(plt, pltStubArm64(sa, ga))
+        } else {
+            let disp = ga - (sa + 6)
+            if (!rel32Fits(disp)) {
+                return LinkOut(List<int>(), "GOT slot is out of range of its PLT stub", List<string>())
+            }
+            appendBytes(plt, pltStubX64(disp))
+        }
+        importAddr[imports[pi].raw] = sa
+        pushU64(rela, ga)
+        var jt = 7 // R_X86_64_JUMP_SLOT
+        if (arch.arm64) {
+            jt = 1026 // R_AARCH64_JUMP_SLOT
+        }
+        pushU64(rela, ((pi + 1 + nsyms) << 32) | jt)
+        pushU64(rela, 0)
+        pi = pi + 1
+    }
 
     // Parse the symbol table. Section symbols and definitions are resolved
-    // now; undefined entries are filled from the linker stubs. Every table
-    // extent is checked before a single entry is read.
-    if (!sectionOk(obj, shoff, shnum, SEC_SYMTAB, 2) || !sectionOk(obj, shoff, shnum, SEC_STRTAB, 3) || !sectionOk(obj, shoff, shnum, SEC_RELA_TEXT, 4)) {
-        return LinkOut(List<int>(), "a table section runs past the object", List<string>())
-    }
-    let symOff = shOff(obj, shoff, SEC_SYMTAB)
-    let symSize = shSize(obj, shoff, SEC_SYMTAB)
-    let strOff = shOff(obj, shoff, SEC_STRTAB)
-    let strSize = shSize(obj, shoff, SEC_STRTAB)
-    let relaOff = shOff(obj, shoff, SEC_RELA_TEXT)
-    let relaSize = shSize(obj, shoff, SEC_RELA_TEXT)
-    if ((symSize % 24) != 0 || (relaSize % 24) != 0) {
-        return LinkOut(List<int>(), "symbol or relocation table has a partial entry", List<string>())
-    }
-    if (arch.arm64) {
-        let pairErr = checkArm64PicPairs(obj, relaOff, relaSize)
-        if (pairErr != "") {
-            return LinkOut(List<int>(), pairErr, List<string>())
-        }
-    }
+    // now; undefined entries are filled from the linker stubs or, for an
+    // `#[extern]` import, from its PLT stub.
     var syms = List<LinkSym>()
     var unresolved = List<string>()
     var spi = 0
@@ -392,6 +473,9 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
             defined = true
         } else if (shndx == 0 && stubAddr.has(name)) {
             addr = stubAddr[name]
+            defined = true
+        } else if (shndx == 0 && importAddr.has(name)) {
+            addr = importAddr[name]
             defined = true
         } else if (shndx != 0) {
             return LinkOut(List<int>(), "symbol names an unsupported section", List<string>())
@@ -467,7 +551,9 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
         }
     }
 
-    // `.dynsym`: null entry, then one global function per export.
+    // `.dynsym`: null entry, one global function per export, then one
+    // undefined function per import. The import entries are what the
+    // `JUMP_SLOT` relocations name.
     var dynsym = List<int>()
     var z = 0
     while (z < 24) {
@@ -484,8 +570,19 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
         pushU64(dynsym, 0)
         di = di + 1
     }
+    var ii = 0
+    while (ii < importCount) {
+        pushU32(dynsym, importNameOffs[ii])
+        pushU8(dynsym, 0x12) // STB_GLOBAL | STT_FUNC
+        pushU8(dynsym, 0)
+        pushU16(dynsym, 0)   // SHN_UNDEF
+        pushU64(dynsym, 0)
+        pushU64(dynsym, 0)
+        ii = ii + 1
+    }
 
-    // SysV hash: nbucket, nchain, buckets[], chains[].
+    // SysV hash: nbucket, nchain, buckets[], chains[]. Both defined and
+    // undefined dynamic symbols are hashed, as a normal linker does.
     var hash = List<int>()
     pushU32(hash, nbucket)
     pushU32(hash, nchain)
@@ -515,6 +612,23 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
         hash[bo + 3] = ((ei + 1) >> 24) & 0xFF
         ei = ei + 1
     }
+    var hi = 0
+    while (hi < importCount) {
+        let symIdx = nsyms + 1 + hi
+        let b = elfHash(imports[hi].name) % nbucket
+        let bo = 8 + 4 * b
+        var prev = hash[bo] | (hash[bo + 1] << 8) | (hash[bo + 2] << 16) | (hash[bo + 3] << 24)
+        let chainOff = 8 + 4 * nbucket + 4 * symIdx
+        hash[chainOff] = prev & 0xFF
+        hash[chainOff + 1] = (prev >> 8) & 0xFF
+        hash[chainOff + 2] = (prev >> 16) & 0xFF
+        hash[chainOff + 3] = (prev >> 24) & 0xFF
+        hash[bo] = symIdx & 0xFF
+        hash[bo + 1] = (symIdx >> 8) & 0xFF
+        hash[bo + 2] = (symIdx >> 16) & 0xFF
+        hash[bo + 3] = (symIdx >> 24) & 0xFF
+        hi = hi + 1
+    }
 
     // Read-only segment: object rdata, then the dynamic tables.
     var rdata = List<int>()
@@ -535,18 +649,30 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
         rdata.push(0)
     }
     appendBytes(rdata, hash)
-    while (len(rdata) < rdataTotal) {
-        rdata.push(0)
-    }
+    padLen(rdata, dynRelaOff)
+    appendBytes(rdata, rela)
+    padLen(rdata, rdataTotal)
 
     // Writable segment: object data, then the dynamic section.
     var dyn = List<int>()
+    var ni = 0
+    while (ni < len(needed)) {
+        pushDyn(dyn, 1, neededOffs[ni])        // DT_NEEDED
+        ni = ni + 1
+    }
     pushDyn(dyn, 4, rdataVaddr + hashOff)      // DT_HASH
     pushDyn(dyn, 5, rdataVaddr + dynstrOff)    // DT_STRTAB
     pushDyn(dyn, 6, rdataVaddr + dynsymOff)    // DT_SYMTAB
     pushDyn(dyn, 10, len(dynstr))              // DT_STRSZ
     pushDyn(dyn, 11, 24)                       // DT_SYMENT
     pushDyn(dyn, 14, sonameOff)                // DT_SONAME
+    if (importCount > 0) {
+        pushDyn(dyn, 3, gotVaddr)              // DT_PLTGOT
+        pushDyn(dyn, 20, 7)                    // DT_PLTREL = DT_RELA
+        pushDyn(dyn, 23, rdataVaddr + dynRelaOff) // DT_JMPREL
+        pushDyn(dyn, 2, relaBytes)             // DT_PLTRELSZ
+        pushDyn(dyn, 30, 8)                    // DT_FLAGS = DF_BIND_NOW
+    }
     pushDyn(dyn, 0, 0)                         // DT_NULL
     var dataBytes = List<int>()
     var dbi = 0
@@ -629,6 +755,11 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
             return LinkOut(List<int>(), "unsupported relocation type " + str(typ), List<string>())
         }
         ri = ri + 24
+    }
+
+    if (importCount > 0) {
+        padLen(text, pltOff)
+        appendBytes(text, plt)
     }
 
     // Assemble the file. Segment offsets equal virtual addresses, so the
