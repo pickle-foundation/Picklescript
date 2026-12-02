@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- Native library artifacts. `pklc build --dll` requires `--target win` and
+  writes a PE DLL; `pklc build --so` requires `--target linux` or
+  `--target linux-arm64` and writes an ELF shared object. The default output is
+  `<base>.dll` or `<base>.so`, and `-o` overrides it. The runtime is linked
+  into the artifact, so 0.3.0 libraries are self-contained.
+
+- `#[export]` and `#[export("name")]` on top-level, non-generic, non-async
+  functions with scalar signatures. Export names must be C identifiers, and
+  `pickle_init` is reserved for the library entry point.
+
+- A host-callable `pickle_init` export. It runs the runtime seed and the module
+  setup exactly once, is idempotent, and returns 0 on success. A throw that
+  escapes the setup or an exported body is fatal: the library writes
+  `uncaught exception: <message>` to stderr and exits 1. A host must not
+  continue after such a call.
+
+- C ABI version 1. `int` crosses as `int64_t`, `float` as `double`, `bool` and
+  `byte` as `uint8_t`, `char` as `uint32_t`, and a `void` return as `void`.
+  Exported functions use the platform C calling convention. This is the
+  interoperability contract for DLL and shared-object hosts, not a C toolchain
+  dependency: building or using a library never invokes a C compiler. A `byte`
+  parameter is masked on entry, so a caller may leave the upper bits of the
+  argument register unspecified.
+
+- Generated `<artifact>.pki` and `<artifact>.h` beside every library. The
+  `.pki` manifest is the language-neutral interface. It has its own schema
+  version and carries the ABI version, artifact kind, target, and one record
+  per export. The header declares `PICKLE_ABI_VERSION`, then `pickle_init`,
+  then the exports in sorted order; it is a convenience for C and C++ hosts,
+  not a build requirement. A failed interface write leaves neither a new
+  header nor a partial manifest.
+
+- Position-independent code generation for x86-64 and AArch64. Shared objects
+  carry no absolute relocations in executable text. AArch64 materializes every
+  symbol address with an ADRP/ADD pair, and the linker checks the pairing and
+  the range before writing the image.
+
+- Windows DLLs export through a sorted `.edata` table with
+  `AddressOfEntryPoint` zero, so the loader runs no Pickle code under the
+  loader lock. ELF shared objects are `ET_DYN` with no entry point, separate
+  RX/R/RW segments, and a non-executable `PT_GNU_STACK`.
+
+### Fixed
+
+- The AArch64 `pickle_init` thunk now saves and restores `x30` around its
+  calls. Without it the first `bl` overwrote the link register and the thunk
+  returned into the middle of itself, hanging a real `dlopen` caller.
+
+- The source bundle pin now matches the library runtime tree. A release
+  compiler built with the old constant rejected its own embedded sources.
+
+### Notes
+
+- 0.3.0 exports scalars only. `Str`, `Ptr`, `Unit` parameters, generic
+  functions, and async exports are rejected before any interface text is
+  written. `void` is valid only as a return type.
+
+- Shared-runtime artifacts (`--shared-runtime`) and a source-free `pklc` are
+  deferred to 0.3.1 and 0.4. The artifact kind and the runtime linkage stay
+  independent, so the same source can gain a shared-runtime mode without
+  changing the export boundary.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
@@ -240,6 +306,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Windows x64 self-hosted PickleScript toolchain: compiler, CLI, package
   manager, test harness, PE linker, and the standalone `pklc` release driver.
 
-[Unreleased]: https://github.com/pickle-foundation/Picklescript/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/pickle-foundation/Picklescript/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.3.0
 [0.2.0]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.2.0
 [0.1.0]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.1.0

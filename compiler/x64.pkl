@@ -21,6 +21,11 @@ const SHADOW_TAG_SHIFT: int = 56
 /// throw can escape the program, so each one is where the backend reports it.
 const ENTRY_SYMBOL: string = "pickle_main"
 
+/// The synthesized module-setup entry point of a library. It is called by the
+/// host-callable `pickle_init` thunk, so an escaped throw has the same fate as
+/// one escaping an export: the process reports it and exits.
+const LIB_SETUP_SYMBOL: string = "pkl_library_setup"
+
 /// ABI: report a throw that escaped the program, and exit 1. A no-op when
 /// nothing escaped, so a program that threw nothing only pays a flag read.
 const EXC_UNCAUGHT: string = "pickle_exc_uncaught"
@@ -2233,6 +2238,12 @@ class X64Emitter {
     /// registers before the body can read the upper bits a C caller left
     /// unspecified.
     var abiByteParams: Map<int, bool>
+    /// True when this function is a boundary entry point: the executable
+    /// `pickle_main`, the library setup, or one of the `#[export]` bodies. A
+    /// throw that escapes one of those has left the program or the host
+    /// boundary, so the epilogue reports it and exits instead of returning a
+    /// value with the throw still pending.
+    var abiEscapedCheck: bool
     var mayGC: Map<string, bool>
     /// Functions reachable from `pickle_gc_poll`; see `computePollFree`.
     var pollFree: Map<string, bool>
@@ -2323,6 +2334,7 @@ class X64Emitter {
         this.failed = false
         this.abiByteParams = {0: true}
         this.abiByteParams.remove(0)
+        this.abiEscapedCheck = false
         this.mayGC = mayGC
         this.pollFree = pollFree
         this.plan = analyze(m, fun, mayGC, sysv)
@@ -3489,8 +3501,8 @@ class X64Emitter {
         }
     }
 
-    /// Report a throw that escaped the program. A no-op on every path out of a
-    /// function that is not the entry point.
+    /// Report a throw that escaped the program or the library boundary. A no-op
+    /// on every path out of a function that is not an entry point.
     ///
     /// This is deliberately *not* in the IR. The native emitter leaves the same
     /// job to the host, which calls `take_escaped_exception()` once
@@ -3498,15 +3510,17 @@ class X64Emitter {
     /// the self-host emitter byte-identical to the native one. A self-host
     /// module is its own host, so the backend puts the check on the entry
     /// function's returns instead, and the runtime is what actually consumes the
-    /// flag and renders the payload.
+    /// flag and renders the payload. A library has no host-side runtime: its
+    /// entry points are the setup preamble and the `#[export]` bodies, so those
+    /// returns carry the same check.
     ///
     /// Emitted before the frame is torn down, so the shadow frame is still live
     /// if reporting ever reaches an allocation, and before the return value is
-    /// loaded into `rax`, which the call would otherwise clobber. Only the
-    /// entry function's `Return` can carry an escape: a throw propagates out of
-    /// an ordinary function as a plain return, and its caller checks the flag.
+    /// loaded into `rax`, which the call would otherwise clobber. Only an entry
+    /// point's `Return` can carry an escape: a throw propagates out of an
+    /// ordinary function as a plain return, and its caller checks the flag.
     fn emitEscapedCheck() {
-        if (!(this.fun.symbol == ENTRY_SYMBOL)) {
+        if (!this.abiEscapedCheck) {
             return
         }
         this.cb.movabsReloc(10, EXC_UNCAUGHT)
@@ -6661,6 +6675,13 @@ class X64Emitter {
                 }
             }
             case IrTerm.Return(v) -> {
+                if (this.abiEscapedCheck || this.plan.shadowed) {
+                    // A deferred home write is still in rax. Materialise it
+                    // before the epilogue calls out: `pickle_exc_uncaught` and
+                    // `popShadow` clobber rax, so the load below would
+                    // otherwise read a slot that was never written.
+                    this.flushPend()
+                }
                 // `emitEscapedCheck`/`popShadow` are calls: whatever the last
                 // instruction left in rax/rcx is gone, so drop the forwarding
                 // caches before the return value is loaded. A call clobbers
@@ -6668,7 +6689,7 @@ class X64Emitter {
                 this.raxT = 0 - 1
                 this.raxW = 0
                 this.clobberRcx()
-                if (this.fun.symbol == ENTRY_SYMBOL || this.plan.shadowed) {
+                if (this.abiEscapedCheck || this.plan.shadowed) {
                     // These two helpers can emit a runtime call, which
                     // destroys xmm0/xmm1 along with the GPR caches above.
                     this.dropFx()
@@ -6809,6 +6830,15 @@ class X64Emitter {
     }
 }
 
+/// The set of internal symbols the linker exposes to a host.
+fn abiExportSymbols(exports: List<IrExport>) -> Map<string, bool> {
+    var out = Map<string, bool>()
+    for (e in exports) {
+        out[e.symbol] = true
+    }
+    out
+}
+
 /// Parameter indices per exported symbol whose C ABI type is `uint8_t`.
 /// `bool` and `byte` both record as `IrTy.Bool`; the prologue mask only acts
 /// on the parameters the IR actually widened to `Int`, so listing real bools
@@ -6838,6 +6868,7 @@ fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, sysv: bool, exports: Lis
     // is what keeps the generated code compact.
     let om = optimizeModule(m)
     let abiBytes = abiByteParamIndices(exports)
+    let abiExports = abiExportSymbols(exports)
     var funcs = List<X64Func>()
     let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
@@ -6846,6 +6877,9 @@ fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, sysv: bool, exports: Lis
         let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, sysv)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
+        }
+        if (om.funcs[i].symbol == ENTRY_SYMBOL || om.funcs[i].symbol == LIB_SETUP_SYMBOL || abiExports.has(om.funcs[i].symbol)) {
+            e.abiEscapedCheck = true
         }
         let f = e.emitFunc()
         var failed = false
