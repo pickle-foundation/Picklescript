@@ -63,6 +63,16 @@ fn isAbiSymbol(s: string) -> bool {
     !(first >= 48 && first <= 57)
 }
 
+/// C and C++ keywords, plus the alternative operator spellings. An export
+/// name is used verbatim in the generated header, so a keyword would produce a
+/// declaration no C or C++ compiler accepts. `#[symbol]` is not checked here:
+/// an object-file symbol may legally have a keyword name.
+const C_RESERVED_WORDS: string = " alignas alignof and and_eq asm atomic_cancel atomic_commit atomic_noexcept auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if import inline int long module mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq _Alignas _Alignof _Atomic _BitInt _Bool _Complex _Decimal128 _Decimal32 _Decimal64 _Generic _Imaginary _Noreturn _Static_assert _Thread_local typeof typeof_unqual "
+
+fn isCReservedWord(s: string) -> bool {
+    containsStr(C_RESERVED_WORDS, " " + s + " ")
+}
+
 
 
 fn unOpName(op: UnOp) -> string {
@@ -94,6 +104,161 @@ fn strPartsText(parts: List<StrPart>) -> string {
         out
     } else {
         ""
+    }
+}
+
+/// True when a checked type can cross the 0.3 C ABI boundary. Strings,
+/// collections, classes, enums and function values stay inside the library.
+fn isAbiScalar(t: Ty) -> bool {
+    match (t) {
+        case Ty.Bool | Ty.Char | Ty.Byte | Ty.Int | Ty.Float -> true
+        case _ -> false
+    }
+}
+
+/// The `FnDecl` behind an item, when it is a top-level function.
+fn itemFn(item: Item) -> FnDecl? {
+    match (item.kind) {
+        case ItemKind.Fn(f) -> f
+        case _ -> none
+    }
+}
+
+/// The C name declared by an item's `#[export]` attribute, if any. Shape
+/// checks belong to the attribute validator; this only reads the name for the
+/// duplicate scan.
+fn exportAttrName(item: Item, fnName: string) -> string? {
+    for (a in item.attrs) {
+        if (a.name != "export") {
+            continue
+        }
+        if (len(a.args) == 0) {
+            return fnName
+        }
+        if (len(a.args) == 1) {
+            match (a.args[0].kind) {
+                case ExprKind.Lit(lit) -> {
+                    match (lit) {
+                        case Lit.String(parts) -> {
+                            let text = strPartsText(parts)
+                            if (text != "") {
+                                return text
+                            }
+                        }
+                        case _ -> {}
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        return none
+    }
+    none
+}
+
+/// The resolved callable for a top-level function name, ignoring the synthetic
+/// table entries whose span is zero.
+fn resolvedUserCallable(ck: Checker, name: string) -> CallableInfo? {
+    if (let some(fns) = ck.resolved.fns.get(name)) {
+        var users = List<CallableInfo>()
+        for (c in fns) {
+            if (!(c.span.start == 0 && c.span.end == 0)) {
+                users.push(c)
+            }
+        }
+        if (len(users) == 1) {
+            return users[0]
+        }
+    }
+    none
+}
+
+/// Validate one `#[export]` attribute on a top-level function.
+///
+/// The 0.3 boundary is deliberately scalar-only, so a library cannot expose a
+/// managed value it has no ownership rules for yet. `itemIdx` is the item's
+/// position in the program, used to reject a duplicate before it becomes two
+/// identical PE or ELF export entries.
+fn checkExportAttribute(ck: Checker, item: Item, f: FnDecl, a: Attribute, itemIdx: int) {
+    if (len(a.args) > 1) {
+        err(ck, a.span, "`#[export]` takes at most one string literal")
+    }
+    var name = f.name
+    if (len(a.args) == 1) {
+        match (a.args[0].kind) {
+            case ExprKind.Lit(lit) -> {
+                match (lit) {
+                    case Lit.String(parts) -> {
+                        let text = strPartsText(parts)
+                        if (text == "") {
+                            err(ck, a.args[0].span, "`#[export(...)]` requires a non-empty string literal")
+                        } else {
+                            name = text
+                        }
+                    }
+                    case _ -> {
+                        err(ck, a.args[0].span, "`#[export(...)]` requires a non-empty string literal")
+                    }
+                }
+            }
+            case _ -> {
+                err(ck, a.args[0].span, "`#[export(...)]` requires a non-empty string literal")
+            }
+        }
+    }
+    if (!isAbiSymbol(name)) {
+        err(ck, a.span, "`#[export(...)]` must be a C identifier (letters, digits, underscore; not starting with a digit)")
+    }
+    if (isCReservedWord(name)) {
+        err(ck, a.span, "`#[export(...)]` name `" + name + "` is a C or C++ keyword")
+    }
+    // A second `#[export]` on the same function would give the emitter two
+    // boundary names for one body. Reject the extra attribute instead of
+    // silently recording only the first one.
+    var priorExports = 0
+    for (prevAttr in item.attrs) {
+        if (prevAttr.span.start == a.span.start) {
+            break
+        }
+        if (prevAttr.name == "export") {
+            priorExports = priorExports + 1
+        }
+    }
+    if (priorExports > 0) {
+        err(ck, a.span, "duplicate `#[export]` attribute on the same function")
+    }
+    if (len(f.generics) > 0) {
+        err(ck, a.span, "`#[export]` functions cannot be generic")
+    }
+    if (f.isAsync) {
+        err(ck, a.span, "`#[export]` functions cannot be async")
+    }
+    for (p in f.params) {
+        if (p.rest) {
+            err(ck, p.span, "`#[export]` functions cannot take a rest parameter")
+        }
+    }
+    var j = 0
+    while (j < itemIdx) {
+        let prev = ck.prog.items[j]
+        if (let some(pf) = itemFn(prev)) {
+            if (let some(pn) = exportAttrName(prev, pf.name)) {
+                if (pn == name) {
+                    err(ck, a.span, "duplicate export name `" + name + "`")
+                }
+            }
+        }
+        j = j + 1
+    }
+    if (let some(info) = resolvedUserCallable(ck, f.name)) {
+        for (p in info.params) {
+            if (!isAbiScalar(p.ty)) {
+                err(ck, p.span, "`#[export]` parameter `" + p.name + "` must be a scalar (int, float, bool, char, byte)")
+            }
+        }
+        if (!(info.ret == Ty.Empty || info.ret == Ty.None || isAbiScalar(info.ret))) {
+            err(ck, f.span, "`#[export]` return type must be void or a scalar")
+        }
     }
 }
 
@@ -167,6 +332,7 @@ fn collectExprTypes(prog: Program, resolved: ResolvedProgram, diags: DiagnosticS
 
 
 fn check(ck: Checker) {
+    var itemIdx = 0
     for (item in ck.prog.items) {
         let isFn = match (item.kind) {
             case ItemKind.Fn(_) -> true
@@ -233,6 +399,12 @@ fn check(ck: Checker) {
                         }
                     }
                 }
+            } else if (a.name == "export" && isFn && !isTest) {
+                if (let some(f) = itemFn(item)) {
+                    checkExportAttribute(ck, item, f, a, itemIdx)
+                }
+            } else if (a.name == "export") {
+                err(ck, a.span, "`#[export]` is only allowed on functions")
             } else if (a.name == "tag") {
                 err(ck, a.span, "`#[tag(...)]` is only allowed on test items")
             } else {
@@ -276,6 +448,7 @@ fn check(ck: Checker) {
                 checkAssignable(ck, ty, got, g.span, "global initializer")
             }
         }
+        itemIdx = itemIdx + 1
     }
     checkInterfaceConformance(ck)
 }
