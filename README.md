@@ -117,8 +117,43 @@ C. Its first line is `pki 1`, and the `abi` line carries the ABI version. The
 format has its own schema version so it can grow without silently changing the
 meaning of an older file.
 
-0.3.0 libraries are self-contained: the runtime is linked into the DLL or
-shared object. A shared-runtime mode is planned for 0.3.1.
+0.3.0 libraries link the Pickle runtime into the DLL or shared object, so
+they do not need a separate runtime library. A shared-runtime mode is planned
+for 0.3.1.
+
+### Calling C functions
+
+`#[extern("library")]` declares a function the linker resolves from a system
+library. The optional second string overrides the C symbol name, and the
+optional third string names a narrow return ABI:
+
+```pickle
+#[extern("kernel32.dll")]
+fn getTicks() -> int
+
+#[extern("libm.so.6", "sqrt")]
+fn cSqrt(x: float) -> float
+
+#[export]
+fn elapsed_ms() -> int {
+    getTicks()
+}
+```
+
+An `#[extern]` declaration has no body. Parameters and the return value use the
+same scalar boundary as exports, plus raw pointers. `int` is 64-bit, so a C
+function that returns a narrower integer must name that width in the third
+argument: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `usize`,
+`isize`, `ptr`, `f64`, `bool`, or `void`. The generated trampoline narrows or
+sign-extends the result to the declared Pickle type.
+
+On Windows the library is the DLL name (`kernel32.dll`, `ucrtbase.dll`). On
+Linux it is the SONAME the loader knows (`libc.so.6`, `libm.so.6`). Windows
+imports use the PE import table; ELF imports get a PLT stub, a GOT slot, a
+`JUMP_SLOT` relocation and a `DT_NEEDED` entry. An artifact with no imports
+keeps the freestanding layout. The host loader resolves imports when the
+program starts or the shared object is opened, so building still never invokes
+a C toolchain.
 
 ## Repository layout
 

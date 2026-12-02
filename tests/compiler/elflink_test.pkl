@@ -1,9 +1,10 @@
 module compiler.elflink_test
 
-import { strAt, sectionOk, symValueOk, linkElfExe } from compiler.elflink
-import { elfObjFor, SEC_DATA, setU16, setU32, setU64 } from compiler.elf
+import { strAt, sectionOk, symValueOk, linkElfExe, linkElfExeArm64, parseElfImport } from compiler.elflink
+import { elfObjFor, elfObjForArm64, SEC_DATA, setU16, setU32, setU64 } from compiler.elf
 import { emptyModule, IrGlobal, IrTy } from compiler.ir
-import { X64Func, X64Out } from compiler.x64
+import { X64Func, X64Out, Reloc } from compiler.x64
+import { REL_CALL26 } from compiler.a64
 
 /// Read an unsigned little-endian 64-bit word from `bs`.
 fn u64At(bs: List<int>, off: int) -> int {
@@ -183,4 +184,230 @@ test fn elf_link_rejects_a_misaligned_section_table() {
     setU64(b, 40, 65)
     let out = linkElfExe(b)
     expect(out.error).toBe("section header table is misaligned")
+}
+
+// ------------------------------------------------------------- FFI imports
+
+fn u16At(bs: List<int>, off: int) -> int {
+    bs[off] | (bs[off + 1] << 8)
+}
+
+fn u32At(bs: List<int>, off: int) -> int {
+    bs[off] | (bs[off + 1] << 8) | (bs[off + 2] << 16) | (bs[off + 3] << 24)
+}
+
+fn i32At(bs: List<int>, off: int) -> int {
+    let v = u32At(bs, off)
+    if (v >= 0x80000000) {
+        return v - 0x100000000
+    }
+    v
+}
+
+/// File offset of the first program header of `typ`, or -1.
+fn phEntry(bs: List<int>, typ: int) -> int {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == typ) {
+            return base
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// Translate a virtual address back to a file offset through the PT_LOADs.
+fn loadFileOff(bs: List<int>, v: int) -> int {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == 1) {
+            let off = u64At(bs, base + 8)
+            let va = u64At(bs, base + 16)
+            let fsz = u64At(bs, base + 32)
+            if (v >= va && v < va + fsz) {
+                return off + (v - va)
+            }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn cStrAt(bs: List<int>, off: int) -> string {
+    var out = ""
+    var i = off
+    while (i < len(bs) && bs[i] != 0) {
+        out += "{bs[i] as char}"
+        i = i + 1
+    }
+    out
+}
+
+/// Value of dynamic tag `want`, or -1 when it is absent or the table ends.
+fn dynTag(bs: List<int>, off: int, size: int, want: int) -> int {
+    var i = 0
+    while (i + 16 <= size) {
+        let tag = u64At(bs, off + i)
+        if (tag == 0) {
+            return -1
+        }
+        if (tag == want) {
+            return u64At(bs, off + i + 8)
+        }
+        i = i + 16
+    }
+    -1
+}
+
+/// A minimal executable object with the three runtime hooks and one call in
+/// `pickle_main` to `callSym`.
+fn exeObject(callSym: string, arm64: bool) -> List<int> {
+    var fs = List<X64Func>()
+    if (arm64) {
+        fs.push(X64Func("pickle_runtime_init", [0xC0, 0x03, 0x5F, 0xD6], List<Reloc>(), 0, 0))
+        fs.push(X64Func("pickle_main", [0x00, 0x00, 0x00, 0x94, 0xC0, 0x03, 0x5F, 0xD6], [Reloc(0, callSym, REL_CALL26)], 0, 0))
+        fs.push(X64Func("pickle_flush", [0xC0, 0x03, 0x5F, 0xD6], List<Reloc>(), 0, 0))
+        return elfObjForArm64(emptyModule(), X64Out(fs))
+    }
+    fs.push(X64Func("pickle_runtime_init", [0xC3], List<Reloc>(), 0, 0))
+    fs.push(X64Func("pickle_main", [0xE8, 0, 0, 0, 0, 0xC3], [Reloc(1, callSym, 4)], 0, 0))
+    fs.push(X64Func("pickle_flush", [0xC3], List<Reloc>(), 0, 0))
+    elfObjFor(emptyModule(), X64Out(fs))
+}
+
+test fn parse_elf_import_splits_the_symbol_and_library() {
+    if (let some(imp) = parseElfImport("sqrt#libm.so.6")) {
+        expect(imp.name).toBe("sqrt")
+        expect(imp.library).toBe("libm.so.6")
+        expect(imp.raw).toBe("sqrt#libm.so.6")
+    } else {
+        expect(1).toBe(0)
+    }
+    if (let some(imp) = parseElfImport("__imp_GetTickCount64#kernel32.dll")) {
+        expect(imp.name).toBe("GetTickCount64")
+        expect(imp.library).toBe("kernel32.dll")
+    } else {
+        expect(1).toBe(0)
+    }
+    expect(parseElfImport("memcpy")).not().toExist()
+    expect(parseElfImport("#libc.so.6")).not().toExist()
+    expect(parseElfImport("getpid#")).not().toExist()
+}
+
+test fn elf_exe_links_a_libc_import_on_x64() {
+    let out = linkElfExe(exeObject("getpid#libc.so.6", false))
+    expect(out.error).toBe("")
+    let bs = out.bytes
+    expect(u16At(bs, 56)).toBe(6)
+
+    let interp = phEntry(bs, 3)
+    expect(interp >= 0).toBe(true)
+    expect(cStrAt(bs, u64At(bs, interp + 8))).toBe("/lib64/ld-linux-x86-64.so.2")
+
+    let dyn = phEntry(bs, 2)
+    expect(dyn >= 0).toBe(true)
+    let dynOff = u64At(bs, dyn + 8)
+    let dynSize = u64At(bs, dyn + 32)
+    let strtab = dynTag(bs, dynOff, dynSize, 5)
+    let symtab = dynTag(bs, dynOff, dynSize, 6)
+    expect(cStrAt(bs, loadFileOff(bs, strtab) + dynTag(bs, dynOff, dynSize, 1))).toBe("libc.so.6")
+    expect(dynTag(bs, dynOff, dynSize, 2)).toBe(24)
+    expect(dynTag(bs, dynOff, dynSize, 20)).toBe(7)
+    expect(dynTag(bs, dynOff, dynSize, 30)).toBe(8)
+
+    let symFile = loadFileOff(bs, symtab)
+    expect(cStrAt(bs, loadFileOff(bs, strtab) + u32At(bs, symFile + 24))).toBe("getpid")
+    expect(u16At(bs, symFile + 24 + 6)).toBe(0)
+
+    // The PLT stub is the last 16 bytes of the RX segment.
+    let rx = phEntry(bs, 1)
+    let stubAddr = u64At(bs, rx + 16) + u64At(bs, rx + 32) - 16
+    let stubOff = loadFileOff(bs, stubAddr)
+    expect(bs[stubOff]).toBe(0xFF)
+    expect(bs[stubOff + 1]).toBe(0x25)
+    let gotAddr = stubAddr + 6 + i32At(bs, stubOff + 2)
+
+    // The JUMP_SLOT relocation fills that exact GOT slot from `.dynsym[1]`.
+    let relFile = loadFileOff(bs, dynTag(bs, dynOff, dynSize, 23))
+    expect(u64At(bs, relFile)).toBe(gotAddr)
+    let info = u64At(bs, relFile + 8)
+    expect(info & 0xFFFFFFFF).toBe(7)
+    expect(info >> 32).toBe(1)
+
+    // The object's direct call lands on the stub, not on a library address.
+    var found = false
+    var scan = u64At(bs, rx + 8)
+    let scanEnd = scan + u64At(bs, rx + 32)
+    while (scan + 5 <= scanEnd) {
+        if (bs[scan] == 0xE8) {
+            let target = u64At(bs, rx + 16) + (scan - u64At(bs, rx + 8)) + 5 + i32At(bs, scan + 1)
+            if (target == stubAddr) {
+                found = true
+            }
+        }
+        scan = scan + 1
+    }
+    expect(found).toBe(true)
+}
+
+test fn elf_exe_links_a_libc_import_on_arm64() {
+    let out = linkElfExeArm64(exeObject("getpid#libc.so.6", true))
+    expect(out.error).toBe("")
+    let bs = out.bytes
+    expect(u16At(bs, 56)).toBe(6)
+
+    let interp = phEntry(bs, 3)
+    expect(interp >= 0).toBe(true)
+    expect(cStrAt(bs, u64At(bs, interp + 8))).toBe("/lib/ld-linux-aarch64.so.1")
+
+    let dyn = phEntry(bs, 2)
+    expect(dyn >= 0).toBe(true)
+    let dynOff = u64At(bs, dyn + 8)
+    let dynSize = u64At(bs, dyn + 32)
+    let strtab = dynTag(bs, dynOff, dynSize, 5)
+    expect(cStrAt(bs, loadFileOff(bs, strtab) + dynTag(bs, dynOff, dynSize, 1))).toBe("libc.so.6")
+    expect(dynTag(bs, dynOff, dynSize, 2)).toBe(24)
+    expect(dynTag(bs, dynOff, dynSize, 20)).toBe(7)
+    expect(dynTag(bs, dynOff, dynSize, 30)).toBe(8)
+
+    let rx = phEntry(bs, 1)
+    let stubAddr = u64At(bs, rx + 16) + u64At(bs, rx + 32) - 16
+    let stubOff = loadFileOff(bs, stubAddr)
+    let w0 = u32At(bs, stubOff)
+    let w1 = u32At(bs, stubOff + 4)
+    let w2 = u32At(bs, stubOff + 8)
+    expect(w0 & 0x9F00001F).toBe(0x90000010) // adrp x16
+    expect(w1 & 0xFFC003FF).toBe(0xF9400210) // ldr x16, [x16, #:lo12:]
+    expect(w2).toBe(0xD61F0200)              // br x16
+
+    let imm = ((w0 >> 29) & 3) | (((w0 >> 5) & 0x7FFFF) << 2)
+    let page = (stubAddr & 0xFFFFF000) + (imm << 12)
+    let gotAddr = page + (((w1 >> 10) & 0xFFF) << 3)
+    let relFile = loadFileOff(bs, dynTag(bs, dynOff, dynSize, 23))
+    expect(u64At(bs, relFile)).toBe(gotAddr)
+    let info = u64At(bs, relFile + 8)
+    expect(info & 0xFFFFFFFF).toBe(1026)
+    expect(info >> 32).toBe(1)
+
+    // The object's `bl` lands on the stub.
+    var found = false
+    var scan = u64At(bs, rx + 8)
+    let scanEnd = scan + u64At(bs, rx + 32)
+    while (scan + 4 <= scanEnd) {
+        let w = u32At(bs, scan)
+        if ((w & 0xFC000000) == 0x94000000) {
+            let target = u64At(bs, rx + 16) + (scan - u64At(bs, rx + 8)) + ((w & 0x3FFFFFF) << 2)
+            if (target == stubAddr) {
+                found = true
+            }
+        }
+        scan = scan + 4
+    }
+    expect(found).toBe(true)
 }

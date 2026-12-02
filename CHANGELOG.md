@@ -43,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not a build requirement. A failed interface write leaves neither a new
   header nor a partial manifest.
 
+- `#[extern("library")]` declarations call C functions from a system library.
+  The optional second string overrides the symbol name and the optional third
+  string names a narrow integer return ABI. Imports use the PE import table on
+  Windows and a PLT/GOT with `DT_NEEDED` on Linux; the runtime stays linked
+  into the artifact. The boundary matches C ABI version 1 and adds raw
+  pointers. `int` remains 64-bit, so a C function returning a 32-bit or
+  narrower integer names that width explicitly.
+
 - Position-independent code generation for x86-64 and AArch64. Shared objects
   carry no absolute relocations in executable text. AArch64 materializes every
   symbol address with an ADRP/ADD pair, and the linker checks the pairing and

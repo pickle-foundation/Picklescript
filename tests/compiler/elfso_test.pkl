@@ -2,9 +2,10 @@ module compiler.elfso_test
 
 import { IrExport, IrTy, IrGlobal, emptyModule } from compiler.ir
 import { X64Func, X64Out, Reloc } from compiler.x64
+import { REL_CALL26 } from compiler.a64
 import { elfObjFor, elfObjForArm64 } from compiler.elf
-import { elfHash, sortSoExports, initThunkX64, initThunkArm64, linkElfSo, linkElfSoArm64 } from compiler.elfso
-import { patchArm64Adrp, patchArm64AddLo12 } from compiler.elflink
+import { sortSoExports, initThunkX64, initThunkArm64, linkElfSo, linkElfSoArm64 } from compiler.elfso
+import { patchArm64Adrp, patchArm64AddLo12, elfHash } from compiler.elflink
 
 fn u16At(bs: List<int>, off: int) -> int {
     bs[off] | (bs[off + 1] << 8)
@@ -351,4 +352,129 @@ test fn elfso_arm64_adrp_patch_checks_range() {
     var c = [0x10, 0x02, 0x00, 0x91]
     patchArm64AddLo12(c, 0, 0x123456, 0)
     expect(u32At(c, 0)).toBe(0x91115A10)
+}
+
+// ------------------------------------------------------------- FFI imports
+
+fn i32At(bs: List<int>, off: int) -> int {
+    let v = u32At(bs, off)
+    if (v >= 0x80000000) {
+        return v - 0x100000000
+    }
+    v
+}
+
+fn phdrAt(bs: List<int>, typ: int) -> int {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == typ) {
+            return base
+        }
+        i = i + 1
+    }
+    -1
+}
+
+test fn elfso_links_a_libc_import_on_x64() {
+    var rs = List<Reloc>()
+    rs.push(Reloc(1, "getpid#libc.so.6", 4))
+    let so = linkElfSo(soObject([0xE8, 0, 0, 0, 0, 0xC3], rs, false), addExport(), "test.so")
+    expect(so.error).toBe("")
+    let bs = so.bytes
+    let dyn = dynSegOff(bs)
+    let dynSize = dynSegSize(bs)
+    let strtab = soFileOff(bs, dynTag(bs, dyn, dynSize, 5))
+    let symtab = soFileOff(bs, dynTag(bs, dyn, dynSize, 6))
+    expect(cStrAt(bs, strtab + dynTag(bs, dyn, dynSize, 1))).toBe("libc.so.6")
+    expect(dynTag(bs, dyn, dynSize, 2)).toBe(24)
+    expect(dynTag(bs, dyn, dynSize, 20)).toBe(7)
+    expect(dynTag(bs, dyn, dynSize, 30)).toBe(8)
+    expect(dynTag(bs, dyn, dynSize, 3) >= 0).toBe(true)
+
+    // Exports are sorted, so `.dynsym[3]` is the first import.
+    expect(dynName(bs, symtab, strtab, 3)).toBe("getpid")
+    expect(u16At(bs, symtab + 3 * 24 + 6)).toBe(0)
+
+    let rx = phdrAt(bs, 1)
+    let stubAddr = u64At(bs, rx + 32) - 16
+    let stubOff = soFileOff(bs, stubAddr)
+    expect(bs[stubOff]).toBe(0xFF)
+    expect(bs[stubOff + 1]).toBe(0x25)
+    let gotAddr = stubAddr + 6 + i32At(bs, stubOff + 2)
+
+    let relFile = soFileOff(bs, dynTag(bs, dyn, dynSize, 23))
+    expect(u64At(bs, relFile)).toBe(gotAddr)
+    let info = u64At(bs, relFile + 8)
+    expect(info & 0xFFFFFFFF).toBe(7)
+    expect(info >> 32).toBe(3)
+
+    var found = false
+    var scan = u64At(bs, rx + 8)
+    let scanEnd = scan + u64At(bs, rx + 32)
+    while (scan + 5 <= scanEnd) {
+        if (bs[scan] == 0xE8) {
+            let target = u64At(bs, rx + 16) + (scan - u64At(bs, rx + 8)) + 5 + i32At(bs, scan + 1)
+            if (target == stubAddr) {
+                found = true
+            }
+        }
+        scan = scan + 1
+    }
+    expect(found).toBe(true)
+}
+
+test fn elfso_links_a_libc_import_on_arm64() {
+    var rs = List<Reloc>()
+    rs.push(Reloc(0, "getpid#libc.so.6", REL_CALL26))
+    let so = linkElfSoArm64(soObject([0x00, 0x00, 0x00, 0x94, 0xC0, 0x03, 0x5F, 0xD6], rs, true), addExport(), "test.so")
+    expect(so.error).toBe("")
+    let bs = so.bytes
+    let dyn = dynSegOff(bs)
+    let dynSize = dynSegSize(bs)
+    let strtab = soFileOff(bs, dynTag(bs, dyn, dynSize, 5))
+    let symtab = soFileOff(bs, dynTag(bs, dyn, dynSize, 6))
+    expect(cStrAt(bs, strtab + dynTag(bs, dyn, dynSize, 1))).toBe("libc.so.6")
+    expect(dynTag(bs, dyn, dynSize, 2)).toBe(24)
+    expect(dynTag(bs, dyn, dynSize, 20)).toBe(7)
+    expect(dynTag(bs, dyn, dynSize, 30)).toBe(8)
+    expect(dynTag(bs, dyn, dynSize, 3) >= 0).toBe(true)
+
+    expect(dynName(bs, symtab, strtab, 3)).toBe("getpid")
+    expect(u16At(bs, symtab + 3 * 24 + 6)).toBe(0)
+
+    let rx = phdrAt(bs, 1)
+    let stubAddr = u64At(bs, rx + 32) - 16
+    let stubOff = soFileOff(bs, stubAddr)
+    let w0 = u32At(bs, stubOff)
+    let w1 = u32At(bs, stubOff + 4)
+    expect(w0 & 0x9F00001F).toBe(0x90000010)
+    expect(w1 & 0xFFC003FF).toBe(0xF9400210)
+    expect(u32At(bs, stubOff + 8)).toBe(0xD61F0200)
+
+    let imm = ((w0 >> 29) & 3) | (((w0 >> 5) & 0x7FFFF) << 2)
+    let page = (stubAddr & 0xFFFFF000) + (imm << 12)
+    let gotAddr = page + (((w1 >> 10) & 0xFFF) << 3)
+    let relFile = soFileOff(bs, dynTag(bs, dyn, dynSize, 23))
+    expect(u64At(bs, relFile)).toBe(gotAddr)
+    let info = u64At(bs, relFile + 8)
+    expect(info & 0xFFFFFFFF).toBe(1026)
+    expect(info >> 32).toBe(3)
+
+    var found = false
+    var scan = u64At(bs, rx + 8)
+    let scanEnd = scan + u64At(bs, rx + 32)
+    while (scan + 4 <= scanEnd) {
+        let w = u32At(bs, scan)
+        if ((w & 0xFC000000) == 0x94000000) {
+            let target = u64At(bs, rx + 16) + (scan - u64At(bs, rx + 8)) + ((w & 0x3FFFFFF) << 2)
+            if (target == stubAddr) {
+                found = true
+            }
+        }
+        scan = scan + 4
+    }
+    expect(found).toBe(true)
 }
