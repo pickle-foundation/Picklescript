@@ -3,7 +3,7 @@ module compiler.elfso
 import { IrExport } from compiler.ir
 import { branchInRange } from compiler.a64
 import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64, pushU32, pushU64, pushU8, pushU16 } from compiler.elf
-import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, shSize, strAt, alignUp, inRange, rel32Fits, sectionOk, symValueOk, hasUnresolved, joinNames, writePhdr, maxInt, x64Arch, arm64Arch } from compiler.elflink
+import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, shSize, strAt, alignUp, inRange, rel32Fits, sectionOk, symValueOk, hasUnresolved, joinNames, writePhdr, maxInt, x64Arch, arm64Arch, checkArm64PicPairs, patchArm64Adrp, patchArm64AddLo12 } from compiler.elflink
 
 /// Link one `compiler.elf` relocatable object into a self-contained ELF
 /// shared object (`ET_DYN`).
@@ -138,12 +138,17 @@ fn initThunkX64() -> List<int> {
 /// The AArch64 form. `cbz w0` skips the setup call when `pickle_library_begin`
 /// says the module was already initialized. Branch displacements are patched
 /// at offsets 4, 8 and 16.
+///
+/// Unlike x86-64, where `call` pushes the return address, AArch64 `bl` writes
+/// the next instruction into `x30`. A thunk that makes calls without saving
+/// `x30` returns to its own last call site and loops forever, so the entry
+/// saves `x30` and the exit restores it before `ret`.
 fn initThunkArm64() -> List<int> {
     var b = List<int>()
-    b.push(0xFF)
-    b.push(0x43)
-    b.push(0x00)
-    b.push(0xD1)
+    b.push(0xFE)
+    b.push(0x0F)
+    b.push(0x1F)
+    b.push(0xF8)
     b.push(0x00)
     b.push(0x00)
     b.push(0x00)
@@ -164,10 +169,10 @@ fn initThunkArm64() -> List<int> {
     b.push(0x00)
     b.push(0x80)
     b.push(0x52)
-    b.push(0xFF)
-    b.push(0x43)
-    b.push(0x00)
-    b.push(0x91)
+    b.push(0xFE)
+    b.push(0x07)
+    b.push(0x41)
+    b.push(0xF8)
     b.push(0xC0)
     b.push(0x03)
     b.push(0x5F)
@@ -339,6 +344,12 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     let relaSize = shSize(obj, shoff, SEC_RELA_TEXT)
     if ((symSize % 24) != 0 || (relaSize % 24) != 0) {
         return LinkOut(List<int>(), "symbol or relocation table has a partial entry", List<string>())
+    }
+    if (arch.arm64) {
+        let pairErr = checkArm64PicPairs(obj, relaOff, relaSize)
+        if (pairErr != "") {
+            return LinkOut(List<int>(), pairErr, List<string>())
+        }
     }
     var syms = List<LinkSym>()
     var unresolved = List<string>()
@@ -588,6 +599,18 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
                 }
                 let imm = (delta >> 2) & 0x3FFFFFF
                 wrU32(text, field, (rdU32(text, field) & 0xFC000000) | imm)
+            } else if (typ == 275) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "adrp relocation runs past .text", List<string>())
+                }
+                if (!patchArm64Adrp(text, field, s, addend, p)) {
+                    return LinkOut(List<int>(), "adrp relocation is out of range", List<string>())
+                }
+            } else if (typ == 277) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "add lo12 relocation runs past .text", List<string>())
+                }
+                patchArm64AddLo12(text, field, s, addend)
             } else {
                 return LinkOut(List<int>(), "unsupported ARM64 relocation type " + str(typ), List<string>())
             }

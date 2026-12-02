@@ -1,9 +1,10 @@
 module compiler.elfso_test
 
-import { IrExport, IrTy, emptyModule } from compiler.ir
+import { IrExport, IrTy, IrGlobal, emptyModule } from compiler.ir
 import { X64Func, X64Out, Reloc } from compiler.x64
 import { elfObjFor, elfObjForArm64 } from compiler.elf
 import { elfHash, sortSoExports, initThunkX64, initThunkArm64, linkElfSo, linkElfSoArm64 } from compiler.elfso
+import { patchArm64Adrp, patchArm64AddLo12 } from compiler.elflink
 
 fn u16At(bs: List<int>, off: int) -> int {
     bs[off] | (bs[off + 1] << 8)
@@ -37,6 +38,22 @@ fn retBytes(arm64: bool) -> List<int> {
         return [0xC0, 0x03, 0x5F, 0xD6]
     }
     [0xC3]
+}
+
+/// An ARM64 library object with one writable global at offset zero of
+/// `.data`, so an ADRP/ADD pair can be checked against a known address.
+fn soObjectData(addBytes: List<int>, addRelocs: List<Reloc>) -> List<int> {
+    var fs = List<X64Func>()
+    // `pickle_add` comes first so relocation offsets 0 and 4 land in the
+    // function the test inspects; the init thunk finds the startup symbols by
+    // name wherever they are.
+    fs.push(X64Func("pickle_add", addBytes, addRelocs, 0, 0))
+    fs.push(X64Func("pickle_runtime_init", retBytes(true), List<Reloc>(), 0, 0))
+    fs.push(X64Func("pickle_library_begin", retBytes(true), List<Reloc>(), 0, 0))
+    fs.push(X64Func("pkl_library_setup", retBytes(true), List<Reloc>(), 0, 0))
+    let m = emptyModule()
+    m.globals.push(IrGlobal("pkl_global_x", IrTy.Int, true, [0, 0, 0, 0, 0, 0, 0, 0]))
+    elfObjForArm64(m, X64Out(fs))
 }
 
 fn addExport() -> List<IrExport> {
@@ -159,6 +176,21 @@ fn rxContains(bs: List<int>, v: int) -> bool {
     false
 }
 
+/// Base virtual address of the writable PT_LOAD.
+fn rwBase(bs: List<int>) -> int {
+    let phoff = u64At(bs, 32)
+    let phnum = u16At(bs, 56)
+    var i = 0
+    while (i < phnum) {
+        let base = phoff + i * 56
+        if (u32At(bs, base) == 1 && (u32At(bs, base + 4) & 2) != 0) {
+            return u64At(bs, base + 16)
+        }
+        i = i + 1
+    }
+    -1
+}
+
 test fn elfso_hash_matches_sysv_vectors() {
     expect(elfHash("")).toBe(0)
     expect(elfHash("a")).toBe(97)
@@ -247,8 +279,8 @@ test fn elfso_links_arm64_thunk_without_relocations() {
     expect(so.error).toBe("")
     expect(u16At(so.bytes, 18)).toBe(183)            // EM_AARCH64
     expect(u64At(so.bytes, 24)).toBe(0)
-    // `sub sp, sp, #16` then a patched `bl`.
-    expect(u32At(so.bytes, 0x1000)).toBe(0xD10043FF)
+    // `str x30, [sp, #-16]!` then a patched `bl`.
+    expect(u32At(so.bytes, 0x1000)).toBe(0xF81F0FFE)
     expect(u32At(so.bytes, 0x1004) & 0xFC000000).toBe(0x94000000)
     let dOff = dynSegOff(so.bytes)
     let dSize = dynSegSize(so.bytes)
@@ -266,6 +298,57 @@ test fn elfso_init_thunks_have_expected_shape() {
     expect(x[17]).toBe(0x05)
     let a = initThunkArm64()
     expect(len(a)).toBe(32)
-    expect(u32At(a, 0)).toBe(0xD10043FF)
+    expect(u32At(a, 0)).toBe(0xF81F0FFE)   // str x30, [sp, #-16]!
     expect(u32At(a, 12) & 0xFF00001F).toBe(0x34000000)
+    expect(u32At(a, 24)).toBe(0xF84107FE)  // ldr x30, [sp], #16
+    expect(u32At(a, 28)).toBe(0xD65F03C0)  // ret
+}
+
+test fn elfso_patches_arm64_adrp_add_to_data() {
+    var rs = List<Reloc>()
+    rs.push(Reloc(0, "pkl_global_x", 7))
+    rs.push(Reloc(4, "pkl_global_x", 8))
+    let so = linkElfSoArm64(soObjectData([0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x00, 0x91, 0xC0, 0x03, 0x5F, 0xD6], rs), addExport(), "test.so")
+    expect(so.error).toBe("")
+    let dOff = dynSegOff(so.bytes)
+    let dSize = dynSegSize(so.bytes)
+    let symOff = soFileOff(so.bytes, dynTag(so.bytes, dOff, dSize, 6))
+    let faddr = u64At(so.bytes, symOff + 24 + 8)
+    let foff = soFileOff(so.bytes, faddr)
+    let w0 = u32At(so.bytes, foff)
+    let w1 = u32At(so.bytes, foff + 4)
+    let imm = ((w0 >> 29) & 3) | (((w0 >> 5) & 0x7FFFF) << 2)
+    var pageOff = (imm & 0x1FFFFF) << 12
+    if ((imm & 0x100000) != 0) {
+        pageOff = pageOff - 0x80000000
+    }
+    let target = (faddr / 0x1000) * 0x1000 + pageOff + ((w1 >> 10) & 0xFFF)
+    expect(target).toBe(rwBase(so.bytes))
+    expect(w1 & 0xFFC003FF).toBe(0x91000210)
+}
+
+test fn elfso_rejects_unpaired_arm64_adrp_or_add() {
+    var adrpOnly = List<Reloc>()
+    adrpOnly.push(Reloc(0, "pkl_global_x", 7))
+    let a = linkElfSoArm64(soObjectData([0x10, 0x00, 0x00, 0x90, 0xC0, 0x03, 0x5F, 0xD6], adrpOnly), addExport(), "test.so")
+    expect(a.error).toBe("adrp is not followed by its matching add")
+    var addOnly = List<Reloc>()
+    addOnly.push(Reloc(0, "pkl_global_x", 8))
+    let b = linkElfSoArm64(soObjectData([0x10, 0x02, 0x00, 0x91, 0xC0, 0x03, 0x5F, 0xD6], addOnly), addExport(), "test.so")
+    expect(b.error).toBe("add lo12 has no preceding adrp")
+}
+
+test fn elfso_arm64_adrp_patch_checks_range() {
+    var b = [0x10, 0x00, 0x00, 0x90]
+    // A delta of exactly +4 GiB is one page past the largest positive
+    // immediate; -4 GiB is the smallest valid page delta.
+    expect(patchArm64Adrp(b, 0, 0x100000000, 0, 0)).toBe(false)
+    expect(patchArm64Adrp(b, 0, 0xFFFFF000, 0, 0)).toBe(true)
+    expect(patchArm64Adrp(b, 0, 0, 0, 0x100000000)).toBe(true)
+    expect(patchArm64Adrp(b, 0, 0, 0, 0x100001000)).toBe(false)
+    expect(patchArm64Adrp(b, 0, 0x123450, 0, 0x1000)).toBe(true)
+    expect(u32At(b, 0)).toBe(0xD0000910)
+    var c = [0x10, 0x02, 0x00, 0x91]
+    patchArm64AddLo12(c, 0, 0x123456, 0)
+    expect(u32At(c, 0)).toBe(0x91115A10)
 }
