@@ -204,6 +204,68 @@ fn rel32Fits(v: int) -> bool {
     v >= (0 - 0x80000000) && v <= 0x7FFFFFFF
 }
 
+/// The page containing `v`. Addresses in these images are non-negative, so
+/// truncating division is the page floor.
+fn arm64Page(v: int) -> int {
+    (v / 0x1000) * 0x1000
+}
+
+/// Patch an `adrp` immediate with `page(symbol + addend) - page(field)`.
+/// Returns false when the page delta does not fit the signed 21-bit field:
+/// minus 2^20 pages through plus 2^20-1 pages, or -4 GiB to +4 GiB - 4 KiB.
+fn patchArm64Adrp(b: List<int>, field: int, s: int, addend: int, p: int) -> bool {
+    let delta = arm64Page(s + addend) - arm64Page(p)
+    if (delta < (0 - 0x100000000) || delta > 0xFFFFF000) {
+        return false
+    }
+    let imm = (delta >> 12) & 0x1FFFFF
+    let w = rdU32(b, field)
+    wrU32(b, field, (w & 0x9F00001F) | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5))
+    true
+}
+
+/// Patch the imm12 field of the `add Xd, Xn, #:lo12:sym` that follows an
+/// `adrp`.
+fn patchArm64AddLo12(b: List<int>, field: int, s: int, addend: int) {
+    let imm = (s + addend) & 0xFFF
+    let w = rdU32(b, field)
+    wrU32(b, field, (w & 0xFFC003FF) | (imm << 10))
+}
+
+/// Enforce the ADRP/ADD contract before either is applied: an `adrp`
+/// relocation at `off` must be followed immediately by an ADD_ABS_LO12_NC
+/// relocation at `off + 4` naming the same symbol, and a standalone ADD is
+/// invalid. Returns an empty string when every pair is well formed.
+fn checkArm64PicPairs(obj: List<int>, relaOff: int, relaSize: int) -> string {
+    var pending = false
+    var prevOff = 0
+    var prevSym = 0
+    var i = 0
+    while (i < relaSize) {
+        let off = rdU64(obj, relaOff + i)
+        let info = rdU64(obj, relaOff + i + 8)
+        let symIdx = info >> 32
+        let typ = info & 0xFFFFFFFF
+        if (pending) {
+            if (typ != 277 || off != prevOff + 4 || symIdx != prevSym) {
+                return "adrp is not followed by its matching add"
+            }
+            pending = false
+        } else if (typ == 275) {
+            pending = true
+            prevOff = off
+            prevSym = symIdx
+        } else if (typ == 277) {
+            return "add lo12 has no preceding adrp"
+        }
+        i = i + 24
+    }
+    if (pending) {
+        return "adrp is not followed by its matching add"
+    }
+    ""
+}
+
 /// True when section `idx` has a header inside the table and its payload has
 /// exactly the type this linker expects. `SHT_NOBITS` (8) is never accepted
 /// for a section the linker reads from the file: a NOBITS `.text`, `.symtab`,
@@ -804,6 +866,12 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
     if ((symSize % 24) != 0 || (relaSize % 24) != 0) {
         return LinkOut(List<int>(), "symbol or relocation table has a partial entry", List<string>())
     }
+    if (arch.arm64) {
+        let pairErr = checkArm64PicPairs(obj, relaOff, relaSize)
+        if (pairErr != "") {
+            return LinkOut(List<int>(), pairErr, List<string>())
+        }
+    }
     var syms = List<LinkSym>()
     var unresolved = List<string>()
     var spi = 0
@@ -941,6 +1009,18 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
                 }
                 let imm = (delta >> 2) & 0x3FFFFFF
                 wrU32(text, field, (rdU32(text, field) & 0xFC000000) | imm)
+            } else if (typ == 275) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "adrp relocation runs past .text", List<string>())
+                }
+                if (!patchArm64Adrp(text, field, s, addend, p)) {
+                    return LinkOut(List<int>(), "adrp relocation is out of range", List<string>())
+                }
+            } else if (typ == 277) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "add lo12 relocation runs past .text", List<string>())
+                }
+                patchArm64AddLo12(text, field, s, addend)
             } else {
                 return LinkOut(List<int>(), "unsupported ARM64 relocation type " + str(typ), List<string>())
             }
