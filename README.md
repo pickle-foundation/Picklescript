@@ -56,6 +56,63 @@ The committed seed and `build.ps1` target Windows x86-64. Linux x86-64 has been 
 
 See [CHANGELOG.md](CHANGELOG.md) for the latest platform and test status.
 
+## Native libraries
+
+`pklc build` can emit a library instead of an executable:
+
+| Flag | Required target | Default output |
+|---|---|---|
+| `--dll` | `win` | `<base>.dll` |
+| `--so` | `linux`, `linux-arm64` | `<base>.so` |
+
+Mark a top-level function with `#[export]` or `#[export("c_name")]` to expose
+it. Export names must be C identifiers, and `pickle_init` is reserved.
+
+```pickle
+module bridge
+
+#[export("pickle_add")]
+fn add(a: int, b: int) -> int {
+    a + b
+}
+```
+
+```powershell
+pklc build --dll bridge.pkl -o bridge.dll
+pklc build --so --target linux bridge.pkl
+pklc build --so --target linux-arm64 bridge.pkl
+```
+
+Each build writes `<artifact>.h` and `<artifact>.pki` next to the library. The
+header declares `PICKLE_ABI_VERSION`, `int32_t pickle_init(void);`, and the
+exports in sorted order. Include the header and call `pickle_init` once before
+the first export. It is idempotent and returns 0 on success. A throw that
+escapes setup or an exported body is fatal to the host process: the library
+writes `uncaught exception: <message>` to stderr and exits 1.
+
+The 0.3.0 boundary is scalar-only:
+
+| PickleScript | C |
+|---|---|
+| `int` | `int64_t` |
+| `float` | `double` |
+| `bool` | `uint8_t` |
+| `byte` | `uint8_t` |
+| `char` | `uint32_t` |
+| `void` return | `void` |
+
+A `byte` parameter is masked on entry, so a C caller may leave the upper bits
+of the argument register unspecified. `Str`, `Ptr`, and `Unit` parameters are
+rejected before any interface text is written.
+
+The `.pki` file is a line-oriented manifest for tools that do not want to
+parse C. Its first line is `pki 1`, and the `abi` line carries the C ABI
+version. The format has its own schema version so it can grow without
+silently changing the meaning of an older file.
+
+0.3.0 libraries are self-contained: the runtime is linked into the DLL or
+shared object. A shared-runtime mode is planned for 0.3.1.
+
 ## Repository layout
 
 - `compiler/` - compiler source, including the lexer, resolver, type checker, x86-64 and AArch64 backends, and PE/COFF and ELF linkers.
@@ -79,7 +136,7 @@ This rebuilds the test drivers using the committed seed, then runs:
 - The compiler tests in `tests/compiler/*_test.pkl` (29 modules).
 - The runtime assertion tests in `tests/runtime/*_test.pkl` (52 modules).
 
-A full run usually takes around 15–20 minutes on a desktop.
+A full run usually takes around 15-20 minutes on a desktop.
 
 ## Build a test driver manually
 
