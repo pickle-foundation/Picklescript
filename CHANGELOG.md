@@ -29,15 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - C ABI version 1. `int` crosses as `int64_t`, `float` as `double`, `bool` and
   `byte` as `uint8_t`, `char` as `uint32_t`, and a `void` return as `void`.
-  Exported functions use the platform C calling convention. A `byte`
+  Exported functions use the platform C calling convention. This is the
+  interoperability contract for DLL and shared-object hosts, not a C toolchain
+  dependency: building or using a library never invokes a C compiler. A `byte`
   parameter is masked on entry, so a caller may leave the upper bits of the
   argument register unspecified.
 
-- Generated `<artifact>.h` and `<artifact>.pki` beside every library. The
-  header declares `PICKLE_ABI_VERSION`, then `pickle_init`, then the exports
-  in sorted order. The `.pki` manifest has its own schema version and carries
-  the ABI version, artifact kind, target, and one record per export. A failed
-  interface write leaves neither a new header nor a partial manifest.
+- Generated `<artifact>.pki` and `<artifact>.h` beside every library. The
+  `.pki` manifest is the language-neutral interface. It has its own schema
+  version and carries the ABI version, artifact kind, target, and one record
+  per export. The header declares `PICKLE_ABI_VERSION`, then `pickle_init`,
+  then the exports in sorted order; it is a convenience for C and C++ hosts,
+  not a build requirement. A failed interface write leaves neither a new
+  header nor a partial manifest.
 
 - Position-independent code generation for x86-64 and AArch64. Shared objects
   carry no absolute relocations in executable text. AArch64 materializes every
