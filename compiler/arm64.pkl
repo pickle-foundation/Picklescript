@@ -1,9 +1,9 @@
 module compiler.arm64
 
 import { Diagnostic, DiagnosticSink, Span } from compiler.diag
-import { Callee, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
+import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
 import { optimizeModule } from compiler.irop
-import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, constTy, callRet, defTy, isShadowApiFn, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK } from compiler.x64
+import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, constTy, callRet, defTy, isShadowApiFn, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices } from compiler.x64
 import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE } from compiler.a64
 
 /// The ARM64 backend.
@@ -303,6 +303,11 @@ class A64Emitter {
     var m: IrModule
     var fun: IrFunc
     var diags: DiagnosticSink
+    /// Parameter indices whose C ABI type is `uint8_t` while the IR type is the
+    /// widened `Int` (a `byte`). The prologue masks those incoming argument
+    /// registers before the body can read the upper bits a C caller left
+    /// unspecified.
+    var abiByteParams: Map<int, bool>
     var mayGC: Map<string, bool>
     /// Functions reachable from `pickle_gc_poll`; see `computePollFree`.
     var pollFree: Map<string, bool>
@@ -319,6 +324,8 @@ class A64Emitter {
         this.m = m
         this.fun = fun
         this.diags = diags
+        this.abiByteParams = {0: true}
+        this.abiByteParams.remove(0)
         this.mayGC = mayGC
         this.pollFree = pollFree
         this.plan = a64Analyze(m, fun, mayGC)
@@ -647,6 +654,16 @@ class A64Emitter {
         }
     }
 
+    /// True when parameter `i` crosses the C boundary as `uint8_t` but is the
+    /// widened int in IR. A real bool parameter is already seeded at its
+    /// natural width, so only the Int case needs an explicit mask.
+    fn abiByteParam(i: int) -> bool {
+        if (i < len(this.fun.params) && this.abiByteParams.has(i)) {
+            return this.abiByteParams[i] && this.fun.params[i].ty == IrTy.Int
+        }
+        false
+    }
+
     fn seedParams() {
         var ptys: List<IrTy> = []
         for (p in this.fun.params) {
@@ -665,6 +682,10 @@ class A64Emitter {
             if (r >= 0) {
                 let k = this.kOfSlot(i)
                 let w = tyWidth(ptys[i])
+                if (this.abiByteParam(i)) {
+                    this.b.movImm(17, 255)
+                    this.b.andReg(r, r, 17)
+                }
                 this.frameAddr(16, k)
                 if (isFloatTy(ptys[i])) {
                     this.b.strD(r, 16, 0)
@@ -692,6 +713,10 @@ class A64Emitter {
                 } else {
                     this.paramAddr(16, off)
                     this.b.ldrX(17, 16, 0)
+                    if (this.abiByteParam(i)) {
+                        this.b.movImm(16, 255)
+                        this.b.andReg(17, 17, 16)
+                    }
                     this.frameAddr(16, k)
                     let w = tyWidth(ptys[i])
                     if (w == 8) {
@@ -1282,14 +1307,18 @@ class A64Emitter {
 /// Lower a module for ARM64 Linux. The result uses the shared `X64Out` shape,
 /// so `compiler.elf.elfObjForArm64` can write the object without knowing the
 /// instruction set.
-fn arm64LowerModule(m: IrModule, diags: DiagnosticSink) -> X64Out? {
+fn arm64LowerModuleEx(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>) -> X64Out? {
     let om = optimizeModule(m)
+    let abiBytes = abiByteParamIndices(exports)
     let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
     var funcs = List<X64Func>()
     var i = 0
     while (i < len(om.funcs)) {
         let e = A64Emitter(om, om.funcs[i], diags, mayGC, pollFree)
+        if (abiBytes.has(om.funcs[i].symbol)) {
+            e.abiByteParams = abiBytes[om.funcs[i].symbol]
+        }
         match (e.emitFunc()) {
             case some(xf) -> funcs.push(xf)
             case none -> {
@@ -1299,4 +1328,8 @@ fn arm64LowerModule(m: IrModule, diags: DiagnosticSink) -> X64Out? {
         i = i + 1
     }
     X64Out(funcs)
+}
+
+fn arm64LowerModule(m: IrModule, diags: DiagnosticSink) -> X64Out? {
+    arm64LowerModuleEx(m, diags, List<IrExport>())
 }

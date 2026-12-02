@@ -1,7 +1,7 @@
 module compiler.x64
 
 import { Diagnostic, DiagnosticSink, Span } from compiler.diag
-import { Callee, IrBlock, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
+import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
 import { optimizeModule } from compiler.irop
 import { sliceRange } from std.text.format
 
@@ -714,6 +714,34 @@ class CB {
         }
         this.u8(0x89)
         this.u8(0xC0 | ((src & 7) << 3) | (dst & 7))
+    }
+
+    /// `movzx dst32, src8`: zero-extend the low byte of `src` into the 32-bit
+    /// register named by `dst`. Writing the 32-bit destination also clears the
+    /// upper half of the 64-bit register, which is what makes a byte argument
+    /// safe: the C caller may leave anything in the rest of the argument
+    /// register. The 8-bit source field needs a bare REX for SPL/BPL/SIL/DIL,
+    /// exactly as `movRR` does.
+    fn movzx8(dst: int, src: int) {
+        var ext = 0
+        var needRex = false
+        if (dst >= 8) {
+            ext = ext | 0x04
+            needRex = true
+        }
+        if (src >= 8) {
+            ext = ext | 0x01
+            needRex = true
+        }
+        if ((src & 7) >= 4) {
+            needRex = true
+        }
+        if (needRex) {
+            this.u8(0x40 | ext)
+        }
+        this.u8(0x0F)
+        this.u8(0xB6)
+        this.u8(0xC0 | ((dst & 7) << 3) | (src & 7))
     }
 
     /// Load the address of `sym` into `reg`.
@@ -2200,6 +2228,11 @@ class X64Emitter {
     var sysv: bool
     var diags: DiagnosticSink
     var fun: IrFunc
+    /// Parameter indices whose C ABI type is `uint8_t` while the IR type is the
+    /// widened `Int` (a `byte`). The prologue masks those incoming argument
+    /// registers before the body can read the upper bits a C caller left
+    /// unspecified.
+    var abiByteParams: Map<int, bool>
     var mayGC: Map<string, bool>
     /// Functions reachable from `pickle_gc_poll`; see `computePollFree`.
     var pollFree: Map<string, bool>
@@ -2288,6 +2321,8 @@ class X64Emitter {
         this.fun = fun
         this.diags = diags
         this.failed = false
+        this.abiByteParams = {0: true}
+        this.abiByteParams.remove(0)
         this.mayGC = mayGC
         this.pollFree = pollFree
         this.plan = analyze(m, fun, mayGC, sysv)
@@ -3480,6 +3515,16 @@ class X64Emitter {
         this.cb.u8(0xD2)
     }
 
+    /// True when parameter `i` crosses the C boundary as `uint8_t` but is the
+    /// widened int in IR. A real bool parameter is already seeded at its
+    /// natural width, so only the Int case needs an explicit mask.
+    fn abiByteParam(i: int) -> bool {
+        if (i < len(this.fun.params) && this.abiByteParams.has(i)) {
+            return this.abiByteParams[i] && this.fun.params[i].ty == IrTy.Int
+        }
+        false
+    }
+
     fn seedParams() {
         var ptys: List<IrTy> = []
         for (p in this.fun.params) {
@@ -3513,6 +3558,29 @@ class X64Emitter {
                         this.cb.ld(0, 64, 0 - (base + 8 * s))
                         this.cb.st(0, 64, k)
                     }
+                }
+            } else if (this.abiByteParam(i)) {
+                // `byte` is an Int in the IR but `uint8_t` at the C boundary.
+                // Mask before the value reaches its home: a host may leave
+                // anything in the upper 56 bits of the argument register, and
+                // the body reads the parameter as a 64-bit int.
+                if (this.plan.slotReg.has(i)) {
+                    let rg = this.plan.slotReg[i]
+                    if (r >= 0) {
+                        this.cb.movzx8(rg, this.argReg(r))
+                    } else {
+                        this.cb.ld(rg, 64, 0 - (base + 8 * s))
+                        this.cb.movzx8(rg, rg)
+                    }
+                } else {
+                    let k = this.kOfSlot(i)
+                    if (r >= 0) {
+                        this.cb.movzx8(0, this.argReg(r))
+                    } else {
+                        this.cb.ld(0, 64, 0 - (base + 8 * s))
+                        this.cb.movzx8(0, 0)
+                    }
+                    this.cb.st(0, 64, k)
                 }
             } else if (this.plan.slotReg.has(i)) {
                 // The parameter's home is a pinned register for the whole body.
@@ -6741,17 +6809,44 @@ class X64Emitter {
     }
 }
 
-fn x64LowerModule(m: IrModule, diags: DiagnosticSink, sysv: bool) -> X64Out? {
+/// Parameter indices per exported symbol whose C ABI type is `uint8_t`.
+/// `bool` and `byte` both record as `IrTy.Bool`; the prologue mask only acts
+/// on the parameters the IR actually widened to `Int`, so listing real bools
+/// here is harmless and keeps the record's shape simple.
+fn abiByteParamIndices(exports: List<IrExport>) -> Map<string, Map<int, bool>> {
+    var out = Map<string, Map<int, bool>>()
+    for (e in exports) {
+        var ps = Map<int, bool>()
+        var i = 0
+        while (i < len(e.params)) {
+            if (e.params[i] == IrTy.Bool) {
+                ps[i] = true
+            }
+            i = i + 1
+        }
+        out[e.symbol] = ps
+    }
+    out
+}
+
+/// Lower a module that may become a shared library. `exports` is the ABI view
+/// of the `#[export]` functions; it makes the prologue mask `byte` parameters
+/// to their C width. An executable lowering passes an empty list.
+fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, sysv: bool, exports: List<IrExport>) -> X64Out? {
     // Constant folding, load CSE, copy propagation and DCE first: the emitter
     // lowers every instruction literally, so removing the redundant ones here
     // is what keeps the generated code compact.
     let om = optimizeModule(m)
+    let abiBytes = abiByteParamIndices(exports)
     var funcs = List<X64Func>()
     let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
     var i = 0
     while (i < len(om.funcs)) {
         let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, sysv)
+        if (abiBytes.has(om.funcs[i].symbol)) {
+            e.abiByteParams = abiBytes[om.funcs[i].symbol]
+        }
         let f = e.emitFunc()
         var failed = false
         match (f) {
@@ -6764,6 +6859,10 @@ fn x64LowerModule(m: IrModule, diags: DiagnosticSink, sysv: bool) -> X64Out? {
         i = i + 1
     }
     X64Out(funcs)
+}
+
+fn x64LowerModule(m: IrModule, diags: DiagnosticSink, sysv: bool) -> X64Out? {
+    x64LowerModuleEx(m, diags, sysv, List<IrExport>())
 }
 
 class HexBuf {
