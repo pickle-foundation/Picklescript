@@ -74,13 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Improved runtime performance on both backends. `int` and `byte` list
   elements, class fields, and enum payloads now use tagged immediate storage
   when the value fits, instead of allocating a box per value; values outside
-  the immediate window still fall back to boxed storage. Map growth tracks
-  occupancy, class allocation uses the managed arena, and class predicates no
-  longer allocate a closure per call. The x64 and AArch64 emitters inline
-  constant-slot field reads and writes, class and enum checks, scalar list
-  access, and tagged stores, so the common paths stay in the function body.
-  Functions whose only potentially collecting call is a fatal panic no longer
-  push a shadow frame on entry.
+  the immediate window still fall back to boxed storage. A single-payload enum
+  variant travels as one immediate word, so construction, tag reads, equality,
+  and map keys skip the heap. Map growth tracks occupancy, class allocation
+  uses the managed arena, and class predicates no longer allocate a closure
+  per call. The x64 and AArch64 emitters inline constant-slot field reads and
+  writes, class and enum checks, scalar list access, and tagged stores, so the
+  common paths stay in the function body. Functions whose only potentially
+  collecting call is a fatal panic no longer push a shadow frame on entry.
 
 ### Fixed
 

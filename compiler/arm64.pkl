@@ -4,7 +4,7 @@ import { Diagnostic, DiagnosticSink, Span } from compiler.diag
 import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
 import { optimizeModule } from compiler.irop
 import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, isShadowApiFn, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, ENTRY_SYMBOL, LIB_SETUP_SYMBOL } from compiler.x64
-import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE } from compiler.a64
+import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE, COND_HI } from compiler.a64
 
 /// The ARM64 backend.
 ///
@@ -1063,6 +1063,12 @@ class A64Emitter {
         let done = this.newLabel()
         let slow = this.newLabel()
         this.loadTmp(0, 64, objT)
+        // An immediate enum is a value, not an object: a stray setter is a
+        // silent no-op, exactly like the runtime body.
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        this.emitBcond(COND_EQ, done)
         this.b.movImm(1, index)
         this.loadTmp(2, 64, valT)
         this.b.ldrX(3, 0, 16)
@@ -1083,11 +1089,25 @@ class A64Emitter {
         this.starts[done] = this.b.size()
     }
 
-    /// `pickle_enum_tag(obj)` inlined: the tag is payload word 0 at byte 24.
-    /// Like the runtime body it does not test for null.
+    /// `pickle_enum_tag(obj)` inlined: an immediate enum decodes its tag from
+    /// the word itself, a heap enum loads payload word 0 at byte 24. Like the
+    /// runtime body it does not test for null.
     fn emitInlineEnumTag(d: int, objT: int) {
+        let immL = this.newLabel()
+        let done = this.newLabel()
         this.loadTmp(0, 64, objT)
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        this.emitBcond(COND_EQ, immL)
         this.b.ldrX(0, 0, 24)
+        this.emitB(done)
+        this.starts[immL] = this.b.size()
+        this.b.movImm(1, 4)
+        this.b.lsrv(0, 0, 1)
+        this.b.movImm(1, 0xFF)
+        this.b.andReg(0, 0, 1)
+        this.starts[done] = this.b.size()
         this.storeTmp(d, 0, 64)
     }
 
@@ -1214,17 +1234,37 @@ class A64Emitter {
 
     /// `pickle_enum_field(obj, index)` inlined for a constant index. The tag
     /// occupies byte 24, so fields begin at byte 32 and the count guard is
-    /// `size < 40 + 8*index`.
+    /// `size < 40 + 8*index`. An immediate enum answers field 0 with its
+    /// tagged payload and every other index with null.
     fn emitInlineEnumField(d: int, objT: int, index: int) {
+        let immL = this.newLabel()
         let isNull = this.newLabel()
         let done = this.newLabel()
         this.loadTmp(0, 64, objT)
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        if (index == 0) {
+            this.emitBcond(COND_EQ, immL)
+        } else {
+            this.emitBcond(COND_EQ, isNull)
+        }
         this.b.ldrX(1, 0, 16)
         this.b.movImm(2, 40 + 8 * index)
         this.b.cmpReg(1, 2)
         this.emitBcond(COND_LT, isNull)
         this.b.ldrX(0, 0, 32 + 8 * index)
         this.emitB(done)
+        if (index == 0) {
+            this.starts[immL] = this.b.size()
+            // x0 = (payload << 1) | 1, the tagged scalar spelling.
+            this.b.movImm(1, 12)
+            this.b.asrv(0, 0, 1)
+            this.b.movImm(1, 1)
+            this.b.lslv(0, 0, 1)
+            this.b.addImm(0, 0, 1)
+            this.emitB(done)
+        }
         this.starts[isNull] = this.b.size()
         this.b.movz(0, 0, 0)
         this.starts[done] = this.b.size()
@@ -1235,6 +1275,12 @@ class A64Emitter {
     fn emitInlineEnumSetField(objT: int, index: int, valT: int) {
         let done = this.newLabel()
         this.loadTmp(0, 64, objT)
+        // An immediate enum is a value, not an object: a stray setter is a
+        // silent no-op, exactly like the runtime body.
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        this.emitBcond(COND_EQ, done)
         this.b.ldrX(1, 0, 16)
         this.b.movImm(2, 40 + 8 * index)
         this.b.cmpReg(1, 2)
@@ -1242,6 +1288,43 @@ class A64Emitter {
         this.loadTmp(3, 64, valT)
         this.b.strX(3, 0, 32 + 8 * index)
         this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_enum_new_int(tag, value)` inlined: a one-field enum whose
+    /// payload is an `int`/`byte` becomes an immediate word when the tag fits
+    /// one byte and the value fits the signed 52-bit payload window. Anything
+    /// else falls back to the runtime entry point, which builds the heap form
+    /// with the same tagged-scalar field the setter would have written.
+    fn emitInlineEnumNewInt(d: int, tagT: int, valT: int) {
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, tagT)
+        this.loadTmp(2, 64, valT)
+        // tag <= 255, unsigned (negative tags are caught too)
+        this.b.movImm(1, 255)
+        this.b.cmpReg(0, 1)
+        this.emitBcond(COND_HI, slow)
+        // value >= -2^51
+        this.b.movImm(1, 0 - 2251799813685248)
+        this.b.cmpReg(2, 1)
+        this.emitBcond(COND_LT, slow)
+        // value <= 2^51 - 1
+        this.b.movImm(1, 2251799813685247)
+        this.b.cmpReg(2, 1)
+        this.emitBcond(COND_GT, slow)
+        // x0 = (value << 12) | (tag << 4) | 0xA
+        this.b.movImm(1, 12)
+        this.b.lslv(2, 2, 1)
+        this.b.movImm(1, 4)
+        this.b.lslv(0, 0, 1)
+        this.b.orrReg(2, 2, 0)
+        this.b.addImm(0, 2, 0xA)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.movReg(1, 2)
+        this.b.callSym("pickle_enum_new_int")
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
     }
 
     /// `pickle_class_new(classId, slotCount)` inlined for a constant class id
@@ -1452,6 +1535,15 @@ class A64Emitter {
                             return
                         }
                     }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_enum_new_int" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineEnumNewInt(dd, args[0], args[1])
+                    return
                 }
                 case none -> {}
             }
