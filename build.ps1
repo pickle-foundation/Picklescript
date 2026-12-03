@@ -22,6 +22,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Compiling the compiler does not need the automatic collector, and running it
+# here spends most of the build in mark/sweep. Match tools\selfhost.ps1 so the
+# normal build path and the self-host path measure the same compiler work.
+$env:PKL_NO_AUTO_GC = "1"
+Remove-Item Env:AUTO_GC -ErrorAction SilentlyContinue
 $Root = $PSScriptRoot
 
 trap {

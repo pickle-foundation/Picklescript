@@ -4018,7 +4018,15 @@ fn spreadStaticCall(em: Emitter, e: Expr, span: Span, fid: int, pty: List<Ty>, r
     while (k < rMissing) {
         var idx = intConst(em, k)
         var raw = externCallT1(em, "pickle_list_get", [IrTy.Ptr, IrTy.Int], IrTy.Ptr, [spV, idx])
-        externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [xs, raw])
+        var targetRep = ElemRep.ptr()
+        if (let some(tr) = elemRep(em, pty[m + k], spArg.span)) {
+            targetRep = tr
+        }
+        var pushed = raw
+        if (targetRep.isPtr && !erep.isPtr) {
+            pushed = listSlotAsPtr(em, erep, raw)
+        }
+        externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [xs, pushed])
         k = k + 1
     }
     var callArgs = List<int>()
@@ -5639,6 +5647,28 @@ fn enumCtor(em: Emitter, e: Expr, t: EnumTable, name: string, args: List<CallArg
     }
     var tag = temp(em)
     instr(em, IrInstr.Const(tag, IrConst.Int(vi)))
+    // A variant with exactly one `int`/`byte` payload is representable as an
+    // immediate enum word: tag and value travel in one register-sized value
+    // and construction allocates nothing. The fused entry point keeps the
+    // heap form for oversized values, so the observable layout is unchanged.
+    if (!spread && n == 1 && listIntElem(ftypes[0])) {
+        var a = args[0]
+        var repO = elemRep(em, ftypes[0], e.span)
+        if (let some(rep) = repO) {
+            var vO = expr(em, a.value)
+            if (let some(v) = vO) {
+                var vt = Ty.Unknown
+                if (let some(vt2) = tyOf(em, a.value.span)) {
+                    vt = vt2
+                }
+                var packedO = packForPointerBoundary(em, rep, v, vt, e.span)
+                if (let some(packed) = packedO) {
+                    return externCallT1(em, "pickle_enum_new_int", [IrTy.Int, IrTy.Int], IrTy.Ptr, [tag, packed])
+                }
+            }
+        }
+        return none
+    }
     var count = temp(em)
     instr(em, IrInstr.Const(count, IrConst.Int(n)))
     var obj = externCallT1(em, "pickle_enum_new", [IrTy.Int, IrTy.Int], IrTy.Ptr, [tag, count])
@@ -5656,13 +5686,17 @@ fn enumCtor(em: Emitter, e: Expr, t: EnumTable, name: string, args: List<CallArg
                 }
                 var packed = packForPointerBoundary(em, rep, v, vt, e.span)
                 if (let some(packed) = packed) {
-                    var boxed = boxForStore(em, rep, packed, elemIr(ft))
-                    if (let some(boxed) = boxed) {
-                        var idx = temp(em)
-                        instr(em, IrInstr.Const(idx, IrConst.Int(i2)))
-                        externCallVoid(em, "pickle_enum_set_field", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, idx, boxed])
+                    var idx = temp(em)
+                    instr(em, IrInstr.Const(idx, IrConst.Int(i2)))
+                    if (listIntElem(ft)) {
+                        externCallVoid(em, "pickle_enum_set_field_int", [IrTy.Ptr, IrTy.Int, IrTy.Int], [obj, idx, packed])
                     } else {
-                        return none
+                        var boxed = boxForStore(em, rep, packed, elemIr(ft))
+                        if (let some(boxed) = boxed) {
+                            externCallVoid(em, "pickle_enum_set_field", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, idx, boxed])
+                        } else {
+                            return none
+                        }
                     }
                 } else {
                     return none
@@ -5741,10 +5775,20 @@ fn enumCtor(em: Emitter, e: Expr, t: EnumTable, name: string, args: List<CallArg
         while (k < missing) {
             var idx = intConst(em, k)
             var raw = externCallT1(em, "pickle_list_get", [IrTy.Ptr, IrTy.Int], IrTy.Ptr, [spV, idx])
-            // List elements are already boxed/pointer-shaped exactly like
-            // enum payload fields, so the raw element can be stored as-is.
+            var targetRepO = elemRep(em, ftypes[spreadAt + k], spArg.span)
+            if (let none = targetRepO) {
+                return none
+            }
+            var targetRep = ElemRep.ptr()
+            if (let some(tr) = targetRepO) {
+                targetRep = tr
+            }
+            var stored = raw
+            if (targetRep.isPtr && !erep.isPtr) {
+                stored = listSlotAsPtr(em, erep, raw)
+            }
             var fi = intConst(em, spreadAt + k)
-            externCallVoid(em, "pickle_enum_set_field", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, fi, raw])
+            externCallVoid(em, "pickle_enum_set_field", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, fi, stored])
             k = k + 1
         }
         term(em, IrTerm.Branch(join))
@@ -7003,6 +7047,14 @@ fn listMethodCall(em: Emitter, e: Expr, object: Expr, name: string, args: List<C
                     bad(em, e.span, "`push` takes one argument")
                     return none
                 }
+                if (listIntElem(elem)) {
+                    var v = expr(em, args[0].value)
+                    if (let some(v) = v) {
+                        externCallVoid(em, "pickle_list_push_int", [IrTy.Ptr, IrTy.Int], [obj, v])
+                        return unitTemp(em)
+                    }
+                    return none
+                }
                 var rp = elemRep(em, elem, e.span)
                 if (let some(rep) = rp) {
                     var v = expr(em, args[0].value)
@@ -7059,6 +7111,18 @@ fn listMethodCall(em: Emitter, e: Expr, object: Expr, name: string, args: List<C
             case "insert" -> {
                 if (!(len(args) == 2)) {
                     bad(em, e.span, "`insert` takes an index and a value")
+                    return none
+                }
+                if (listIntElem(elem)) {
+                    var index = expr(em, args[0].value)
+                    if (let some(index) = index) {
+                        var v = expr(em, args[1].value)
+                        if (let some(v) = v) {
+                            externCallVoid(em, "pickle_list_insert_int", [IrTy.Ptr, IrTy.Int, IrTy.Int], [obj, index, v])
+                            return unitTemp(em)
+                        }
+                        return none
+                    }
                     return none
                 }
                 var rp = elemRep(em, elem, e.span)
@@ -7592,17 +7656,21 @@ fn listMapFilterCall(em: Emitter, e: Expr, obj: int, name: string, f: Expr, elem
         term(em, IrTerm.Branch(pushId))
     }
     em.cur = pushId
-    var pushed = raw
-    if (!isFilter) {
-        var w0 = optionWrap(em, dst, prt, e.span)
-        if (let none = w0) {
-            return none
+    if (!isFilter && listIntElem(prt)) {
+        externCallVoid(em, "pickle_list_push_int", [IrTy.Ptr, IrTy.Int], [out, dst])
+    } else {
+        var pushed = raw
+        if (!isFilter) {
+            var w0 = optionWrap(em, dst, prt, e.span)
+            if (let none = w0) {
+                return none
+            }
+            if (let some(w) = w0) {
+                pushed = w
+            }
         }
-        if (let some(w) = w0) {
-            pushed = w
-        }
+        externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [out, pushed])
     }
-    externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [out, pushed])
     term(em, IrTerm.Branch(nextId))
     em.cur = nextId
     var c = load(em, idxSlot)
@@ -10432,9 +10500,8 @@ fn boundMethodValue(em: Emitter, e: Expr, object: Expr) -> int? {
     var obj = externCallT1(em, "pickle_class_new", [IrTy.Int, IrTy.Int], IrTy.Ptr, [cidT, nT])
     var addr = temp(em)
     instr(em, IrInstr.Const(addr, IrConst.FuncAddr(tramp)))
-    var boxed = externCallT1(em, "pickle_box_i64", [IrTy.Int], IrTy.Ptr, [addr])
     var zero = intConst(em, 0)
-    externCallVoid(em, "pickle_obj_slot_set", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, zero, boxed])
+    externCallVoid(em, "pickle_obj_slot_set_int", [IrTy.Ptr, IrTy.Int, IrTy.Int], [obj, zero, addr])
     var recv = 0
     if (let some(r) = expr(em, object)) {
         recv = r
@@ -10556,15 +10623,19 @@ fn arrayLiteral(em: Emitter, e: Expr, items: List<Expr>) -> int? {
                 case _ -> {
                     var v = expr(em, it)
                     if (let some(v) = v) {
-                        var pushO = elemStoreValue(em, it.span, v, elemTy, rep)
-                        if (let none = pushO) {
-                            return none
+                        if (listIntElem(elemTy)) {
+                            externCallVoid(em, "pickle_list_push_int", [IrTy.Ptr, IrTy.Int], [list, v])
+                        } else {
+                            var pushO = elemStoreValue(em, it.span, v, elemTy, rep)
+                            if (let none = pushO) {
+                                return none
+                            }
+                            var pushV = 0
+                            if (let some(pv) = pushO) {
+                                pushV = pv
+                            }
+                            externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [list, pushV])
                         }
-                        var pushV = 0
-                        if (let some(pv) = pushO) {
-                            pushV = pv
-                        }
-                        externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [list, pushV])
                     } else {
                         return none
                     }
@@ -10643,7 +10714,11 @@ fn spreadPushList(em: Emitter, list: int, rep: ElemRep, elemTy: Ty, inner: Expr,
     var i2 = load(em, idxSlot)
     var src = load(em, srcSlot)
     var raw = externCallT1(em, "pickle_list_get", [IrTy.Ptr, IrTy.Int], IrTy.Ptr, [src, i2])
-    externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [list, raw])
+    var pushed = raw
+    if (rep.isPtr && !irep.isPtr) {
+        pushed = listSlotAsPtr(em, irep, raw)
+    }
+    externCallVoid(em, "pickle_list_push", [IrTy.Ptr, IrTy.Ptr], [list, pushed])
     term(em, IrTerm.Branch(nextId))
     em.cur = nextId
     var c2 = load(em, idxSlot)

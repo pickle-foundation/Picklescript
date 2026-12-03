@@ -3,8 +3,8 @@ module compiler.arm64
 import { Diagnostic, DiagnosticSink, Span } from compiler.diag
 import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
 import { optimizeModule } from compiler.irop
-import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, constTy, callRet, defTy, isShadowApiFn, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, ENTRY_SYMBOL, LIB_SETUP_SYMBOL } from compiler.x64
-import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE } from compiler.a64
+import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, isShadowApiFn, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, ENTRY_SYMBOL, LIB_SETUP_SYMBOL } from compiler.x64
+import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE, COND_HI } from compiler.a64
 
 /// The ARM64 backend.
 ///
@@ -96,6 +96,10 @@ class A64Plan {
     var tempCell: Map<int, int>
     var tempK: Map<int, int>
     var types: Map<int, IrTy>
+    /// Integer constants by destination temp. The inline helpers need the
+    /// class id, slot index, or field count at compile time, the same table
+    /// `x64.FnPlan` keeps.
+    var constVals: Map<int, int>
 
     constructor(
         ncells: int,
@@ -106,7 +110,8 @@ class A64Plan {
         slotK: List<int>,
         tempCell: Map<int, int>,
         tempK: Map<int, int>,
-        types: Map<int, IrTy>
+        types: Map<int, IrTy>,
+        constVals: Map<int, int>
     ) {
         this.ncells = ncells
         this.shadowBytes = shadowBytes
@@ -117,6 +122,7 @@ class A64Plan {
         this.tempCell = tempCell
         this.tempK = tempK
         this.types = types
+        this.constVals = constVals
     }
 
     fn slotHome(s: int) -> int? {
@@ -147,12 +153,18 @@ class A64Plan {
 fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>) -> A64Plan {
     var types: Map<int, IrTy> = {0: IrTy.Unit}
     types.remove(0)
+    var constVals: Map<int, int> = {0: 0}
+    constVals.remove(0)
     var allTemps: List<int> = []
     for (blk in fun.blocks) {
         for (ins in blk.instrs) {
             match (ins) {
                 case IrInstr.Const(d, cst) -> {
                     types[d] = constTy(cst)
+                    match (cst) {
+                        case IrConst.Int(v) -> constVals[d] = v
+                        case _ -> {}
+                    }
                     allTemps.push(d)
                 }
                 case IrInstr.UnOp(d, op, v) -> {
@@ -284,7 +296,7 @@ fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>) -> A64Plan {
     }
     let totalK = a64AlignUp(used, 16)
     let shadowed = ncells > 0 && mayGC.has(fun.name) && !isShadowApiFn(fun.name, fun.symbol)
-    A64Plan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types)
+    A64Plan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals)
 }
 
 /// One local branch placeholder: the instruction offset and the block id it
@@ -322,11 +334,17 @@ class A64Emitter {
     var b: A64Buf
     var fixes: List<A64Fix>
     var starts: Map<int, int>
-    var spawnCapable: int
+    /// True when this image can create a second Pickle thread; see
+    /// `moduleCallsSpawn`. Only a spawn-capable image pays for the loop
+    /// back-edge safepoints.
+    var spawnCapable: bool
     var loopHeads: Map<int, bool>
     var loopHeadsComputed: bool
+    /// Label allocator for the inline fast paths. Inline labels are negative so
+    /// they can never collide with a block id.
+    var inlineLab: int
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool) {
         this.m = m
         this.fun = fun
         this.diags = diags
@@ -335,16 +353,17 @@ class A64Emitter {
         this.abiEscapedCheck = false
         this.mayGC = mayGC
         this.pollFree = pollFree
+        this.spawnCapable = spawnCapable
         this.plan = a64Analyze(m, fun, mayGC)
         this.failed = false
         this.b = A64Buf()
         this.fixes = List<A64Fix>()
         this.starts = {0: 0}
         this.starts.remove(0)
-        this.spawnCapable = 0 - 1
         this.loopHeads = {0: false}
         this.loopHeads.remove(0)
         this.loopHeadsComputed = false
+        this.inlineLab = 0
     }
 
     fn fail(msg: string) {
@@ -484,6 +503,24 @@ class A64Emitter {
         this.fixes.push(A64Fix(off, target))
     }
 
+    /// Emit a conditional branch to an inline/fixup label.
+    fn emitBcond(cond: int, target: int) {
+        let off = this.b.bCond(cond)
+        this.fixes.push(A64Fix(off, target))
+    }
+
+    /// Emit `cbz` to an inline/fixup label.
+    fn emitCbz(reg: int, target: int) {
+        let off = this.b.cbz(reg)
+        this.fixes.push(A64Fix(off, target))
+    }
+
+    fn newLabel() -> int {
+        let l = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        l
+    }
+
     fn patchFixes() {
         for (fx in this.fixes) {
             match (this.starts.get(fx.target)) {
@@ -502,32 +539,6 @@ class A64Emitter {
                 case none -> this.fail("unknown branch target " + str(fx.target))
             }
         }
-    }
-
-    /// Is the whole module spawn-capable? The loop safepoint is only needed
-    /// when another thread can collect while this one runs; a single-threaded
-    /// program never polls.
-    fn moduleMaySpawn() -> bool {
-        if (this.spawnCapable >= 0) {
-            return this.spawnCapable != 0
-        }
-        var found = false
-        for (e in this.m.externs) {
-            if (e.symbol == "pickle_thread_spawn") {
-                found = true
-            }
-        }
-        for (f in this.m.funcs) {
-            if (f.symbol == "pickle_thread_spawn") {
-                found = true
-            }
-        }
-        if (found) {
-            this.spawnCapable = 1
-        } else {
-            this.spawnCapable = 0
-        }
-        found
     }
 
     fn closesCycle(src: int, dst: int, pos: Map<int, int>) -> bool {
@@ -555,7 +566,7 @@ class A64Emitter {
     }
 
     fn isLoopHeader(id: int) -> bool {
-        if (!this.moduleMaySpawn()) {
+        if (!this.spawnCapable) {
             return false
         }
         if (this.pollFree.has(this.fun.symbol)) {
@@ -935,6 +946,463 @@ class A64Emitter {
         }
     }
 
+    /// `abiManagedAlloc(size)`'s bump-pointer path for a constant small size.
+    /// The object address is left in x0; a request that does not fit, or a
+    /// parallel-mode arena whose capacity is zeroed, branches to `slow` with
+    /// the caller's arguments untouched. Mirrors the x64 inline: sizes here are
+    /// already 8-aligned and within `MANAGED_MAX_BUMP`.
+    fn inlineArenaAllocConst(size: int, slow: int) {
+        this.lit(16, "pkl_global_managedArenaUsed")
+        this.b.ldrX(2, 16, 0)
+        this.lit(16, "pkl_global_managedArenaCap")
+        this.b.ldrX(3, 16, 0)
+        this.b.movImm(4, size)
+        this.b.addReg(4, 2, 4)
+        this.b.cmpReg(4, 3)
+        this.emitBcond(COND_GT, slow)
+        this.lit(16, "pkl_global_managedArenaBase")
+        this.b.ldrX(5, 16, 0)
+        this.b.addReg(0, 5, 2)
+        this.lit(16, "pkl_global_managedArenaUsed")
+        this.b.strX(4, 16, 0)
+    }
+
+    /// `pickle_class_is(obj, cid)` inlined for a constant, non-negative class
+    /// id: null check, then one header compare. A descendant test falls back to
+    /// the runtime parent walk with both arguments already in place.
+    fn emitInlineClassIs(d: int, objT: int, cid: int) {
+        let isTrue = this.newLabel()
+        let isFalse = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.emitCbz(0, isFalse)
+        this.b.ldrX(1, 0, 8)
+        this.b.movImm(2, cid)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_EQ, isTrue)
+        this.b.movImm(1, cid)
+        this.b.callSym("pickle_class_is")
+        this.emitB(done)
+        this.starts[isTrue] = this.b.size()
+        this.b.movz(0, 1, 0)
+        this.emitB(done)
+        this.starts[isFalse] = this.b.size()
+        this.b.movz(0, 0, 0)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 8)
+    }
+
+    /// `pickle_obj_slot_get(obj, slot)` inlined for a constant slot. The bound
+    /// is `size < 32 + 8*slot`, the folded form of the runtime's
+    /// `slot > (size - 32) / 8` guard; the payload starts at byte 24, so slot 0
+    /// is `[obj+24]`.
+    fn emitInlineObjSlotGet(d: int, objT: int, slot: int) {
+        let isNull = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.emitCbz(0, isNull)
+        this.b.ldrX(1, 0, 16)
+        this.b.movImm(2, 32 + 8 * slot)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_LT, isNull)
+        this.b.ldrX(0, 0, 24 + 8 * slot)
+        this.emitB(done)
+        this.starts[isNull] = this.b.size()
+        this.b.movz(0, 0, 0)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_obj_slot_set(obj, slot, value)` inlined for a constant slot.
+    /// Out-of-range and null objects are silent no-ops, like the runtime body.
+    fn emitInlineObjSlotSet(objT: int, slot: int, valT: int) {
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.emitCbz(0, done)
+        this.b.ldrX(1, 0, 16)
+        this.b.movImm(2, 32 + 8 * slot)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_LT, done)
+        this.loadTmp(3, 64, valT)
+        this.b.strX(3, 0, 24 + 8 * slot)
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_obj_slot_set_int(obj, slot, value)` inlined for a constant
+    /// slot. Same null/size guard as the generic setter, then the exact
+    /// tag-window test; an out-of-window value re-enters the runtime body with
+    /// all three arguments still in x0/x1/x2.
+    fn emitInlineObjSlotSetInt(objT: int, slot: int, valT: int) {
+        let done = this.newLabel()
+        let slow = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.b.movImm(1, slot)
+        this.loadTmp(2, 64, valT)
+        this.emitCbz(0, done)
+        this.b.ldrX(3, 0, 16)
+        this.b.movImm(4, 32 + 8 * slot)
+        this.b.cmpReg(3, 4)
+        this.emitBcond(COND_LT, done)
+        this.b.movImm(5, 1)
+        this.b.lslv(3, 2, 5)
+        this.b.asrv(3, 3, 5)
+        this.b.cmpReg(3, 2)
+        this.emitBcond(COND_NE, slow)
+        this.b.lslv(3, 2, 5)
+        this.b.addImm(3, 3, 1)
+        this.b.strX(3, 0, 24 + 8 * slot)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.callSym("pickle_obj_slot_set_int")
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_enum_set_field_int(obj, index, value)` inlined for a constant
+    /// index, with the same tagged-window fallback.
+    fn emitInlineEnumSetFieldInt(objT: int, index: int, valT: int) {
+        let done = this.newLabel()
+        let slow = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        // An immediate enum is a value, not an object: a stray setter is a
+        // silent no-op, exactly like the runtime body.
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        this.emitBcond(COND_EQ, done)
+        this.b.movImm(1, index)
+        this.loadTmp(2, 64, valT)
+        this.b.ldrX(3, 0, 16)
+        this.b.movImm(4, 40 + 8 * index)
+        this.b.cmpReg(3, 4)
+        this.emitBcond(COND_LT, done)
+        this.b.movImm(5, 1)
+        this.b.lslv(3, 2, 5)
+        this.b.asrv(3, 3, 5)
+        this.b.cmpReg(3, 2)
+        this.emitBcond(COND_NE, slow)
+        this.b.lslv(3, 2, 5)
+        this.b.addImm(3, 3, 1)
+        this.b.strX(3, 0, 32 + 8 * index)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.callSym("pickle_enum_set_field_int")
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_enum_tag(obj)` inlined: an immediate enum decodes its tag from
+    /// the word itself, a heap enum loads payload word 0 at byte 24. Like the
+    /// runtime body it does not test for null.
+    fn emitInlineEnumTag(d: int, objT: int) {
+        let immL = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        this.emitBcond(COND_EQ, immL)
+        this.b.ldrX(0, 0, 24)
+        this.emitB(done)
+        this.starts[immL] = this.b.size()
+        this.b.movImm(1, 4)
+        this.b.lsrv(0, 0, 1)
+        this.b.movImm(1, 0xFF)
+        this.b.andReg(0, 0, 1)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_list_get(list, index)` inlined: signed lower-bound guard, then
+    /// the length check, then one element load. The data pointer is word 5 at
+    /// byte 40; out-of-range answers null exactly like the runtime body.
+    fn emitInlineListGet(d: int, listT: int, indexT: int) {
+        let isNull = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, listT)
+        this.loadTmp(1, 64, indexT)
+        // if (index < 0) -> null
+        this.b.cmpImm(1, 0)
+        this.emitBcond(COND_LT, isNull)
+        // if (index >= len) -> null
+        this.b.ldrX(2, 0, 24)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_GE, isNull)
+        // data[index] with an eight-byte stride
+        this.b.ldrX(2, 0, 40)
+        this.b.movImm(3, 3)
+        this.b.lslv(1, 1, 3)
+        this.b.addReg(0, 2, 1)
+        this.b.ldrX(0, 0, 0)
+        this.emitB(done)
+        this.starts[isNull] = this.b.size()
+        this.b.movz(0, 0, 0)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_list_set_int(list, index, value)` inlined. The bounds rules
+    /// match the runtime body; the fast path tags the scalar as
+    /// `(v << 1) | 1`, and a value outside the tagged window falls back to the
+    /// runtime entry point, which boxes it.
+    fn emitInlineListSetInt(listT: int, indexT: int, valT: int) {
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, listT)
+        this.loadTmp(1, 64, indexT)
+        this.loadTmp(2, 64, valT)
+        // if (index < 0) return
+        this.b.cmpImm(1, 0)
+        this.emitBcond(COND_LT, done)
+        // if (index >= len) return
+        this.b.ldrX(3, 0, 24)
+        this.b.cmpReg(1, 3)
+        this.emitBcond(COND_GE, done)
+        // if ((v << 1) >> 1 != v) slow
+        this.b.movImm(5, 1)
+        this.b.movImm(7, 3)
+        this.b.lslv(3, 2, 5)
+        this.b.asrv(3, 3, 5)
+        this.b.cmpReg(3, 2)
+        this.emitBcond(COND_NE, slow)
+        // tag = (v << 1) | 1; data[index] = tag
+        this.b.lslv(3, 2, 5)
+        this.b.addImm(3, 3, 1)
+        this.b.ldrX(4, 0, 40)
+        this.b.lslv(1, 1, 7)
+        this.b.addReg(4, 4, 1)
+        this.b.strX(3, 4, 0)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.callSym("pickle_list_set_int")
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_list_push_int(list, value)`'s append fast path. A list with
+    /// spare capacity and an in-window value stores one tagged word and bumps
+    /// the length; anything else re-enters the runtime body with both
+    /// arguments intact.
+    fn emitInlineListPushInt(listT: int, valT: int) {
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, listT)
+        this.loadTmp(1, 64, valT)
+        this.b.movImm(5, 1)
+        this.b.movImm(7, 3)
+        // if ((v << 1) >> 1 != v) slow
+        this.b.lslv(2, 1, 5)
+        this.b.asrv(2, 2, 5)
+        this.b.cmpReg(2, 1)
+        this.emitBcond(COND_NE, slow)
+        // if (len >= cap) slow
+        this.b.ldrX(2, 0, 24)
+        this.b.ldrX(3, 0, 32)
+        this.b.cmpReg(2, 3)
+        this.emitBcond(COND_GE, slow)
+        // tag = (v << 1) | 1; data[len] = tag; len = len + 1
+        this.b.lslv(4, 1, 5)
+        this.b.addImm(4, 4, 1)
+        this.b.ldrX(3, 0, 40)
+        this.b.lslv(6, 2, 7)
+        this.b.addReg(3, 3, 6)
+        this.b.strX(4, 3, 0)
+        this.b.addImm(2, 2, 1)
+        this.b.strX(2, 0, 24)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.callSym("pickle_list_push_int")
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_unbox_i64` / `pickle_unbox_char` inlined. A slot word with bit 0
+    /// set is a tagged scalar and decodes with one arithmetic shift; anything
+    /// else is the ordinary box, whose payload is word 3 at byte 24. Both forms
+    /// are unchecked, matching the runtime body's null behaviour.
+    fn emitInlineUnbox(d: int, objT: int) {
+        let tagged = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.b.movImm(2, 1)
+        this.b.andReg(2, 0, 2)
+        this.emitCbnz(2, tagged)
+        this.b.ldrX(0, 0, 24)
+        this.emitB(done)
+        this.starts[tagged] = this.b.size()
+        this.b.movImm(2, 1)
+        this.b.asrv(0, 0, 2)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_enum_field(obj, index)` inlined for a constant index. The tag
+    /// occupies byte 24, so fields begin at byte 32 and the count guard is
+    /// `size < 40 + 8*index`. An immediate enum answers field 0 with its
+    /// tagged payload and every other index with null.
+    fn emitInlineEnumField(d: int, objT: int, index: int) {
+        let immL = this.newLabel()
+        let isNull = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        if (index == 0) {
+            this.emitBcond(COND_EQ, immL)
+        } else {
+            this.emitBcond(COND_EQ, isNull)
+        }
+        this.b.ldrX(1, 0, 16)
+        this.b.movImm(2, 40 + 8 * index)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_LT, isNull)
+        this.b.ldrX(0, 0, 32 + 8 * index)
+        this.emitB(done)
+        if (index == 0) {
+            this.starts[immL] = this.b.size()
+            // x0 = (payload << 1) | 1, the tagged scalar spelling.
+            this.b.movImm(1, 12)
+            this.b.asrv(0, 0, 1)
+            this.b.movImm(1, 1)
+            this.b.lslv(0, 0, 1)
+            this.b.addImm(0, 0, 1)
+            this.emitB(done)
+        }
+        this.starts[isNull] = this.b.size()
+        this.b.movz(0, 0, 0)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_enum_set_field(obj, index, value)` inlined for a constant index.
+    fn emitInlineEnumSetField(objT: int, index: int, valT: int) {
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        // An immediate enum is a value, not an object: a stray setter is a
+        // silent no-op, exactly like the runtime body.
+        this.b.movImm(1, 0xF)
+        this.b.andReg(1, 0, 1)
+        this.b.cmpImm(1, 0xA)
+        this.emitBcond(COND_EQ, done)
+        this.b.ldrX(1, 0, 16)
+        this.b.movImm(2, 40 + 8 * index)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_LT, done)
+        this.loadTmp(3, 64, valT)
+        this.b.strX(3, 0, 32 + 8 * index)
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_enum_new_int(tag, value)` inlined: a one-field enum whose
+    /// payload is an `int`/`byte` becomes an immediate word when the tag fits
+    /// one byte and the value fits the signed 52-bit payload window. Anything
+    /// else falls back to the runtime entry point, which builds the heap form
+    /// with the same tagged-scalar field the setter would have written.
+    fn emitInlineEnumNewInt(d: int, tagT: int, valT: int) {
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, tagT)
+        this.loadTmp(2, 64, valT)
+        // tag <= 255, unsigned (negative tags are caught too)
+        this.b.movImm(1, 255)
+        this.b.cmpReg(0, 1)
+        this.emitBcond(COND_HI, slow)
+        // value >= -2^51
+        this.b.movImm(1, 0 - 2251799813685248)
+        this.b.cmpReg(2, 1)
+        this.emitBcond(COND_LT, slow)
+        // value <= 2^51 - 1
+        this.b.movImm(1, 2251799813685247)
+        this.b.cmpReg(2, 1)
+        this.emitBcond(COND_GT, slow)
+        // x0 = (value << 12) | (tag << 4) | 0xA
+        this.b.movImm(1, 12)
+        this.b.lslv(2, 2, 1)
+        this.b.movImm(1, 4)
+        this.b.lslv(0, 0, 1)
+        this.b.orrReg(2, 2, 0)
+        this.b.addImm(0, 2, 0xA)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.movReg(1, 2)
+        this.b.callSym("pickle_enum_new_int")
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_class_new(classId, slotCount)` inlined for a constant class id
+    /// and a small constant slot count. Header and payload are the ones
+    /// `runtime/abi_class.pkl` writes: next 0, class id, `max(32, 24+8*n)`, then
+    /// zeroed slots at byte 24. Registration stays a call: it is rare enough
+    /// relative to construction and it owns the collection point.
+    fn emitInlineClassNew(d: int, idT: int, countT: int) {
+        let cid = this.plan.constVals[idT]
+        let count = this.plan.constVals[countT]
+        var size = 24 + 8 * count
+        if (size < 32) {
+            size = 32
+        }
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.inlineArenaAllocConst(size, slow)
+        this.b.movz(17, 0, 0)
+        this.b.strX(17, 0, 0)
+        this.b.movImm(17, cid)
+        this.b.strX(17, 0, 8)
+        this.b.movImm(17, size)
+        this.b.strX(17, 0, 16)
+        var i = 0
+        while (i < count) {
+            this.b.strX(31, 0, 24 + 8 * i)
+            i = i + 1
+        }
+        // Publish before the registration call: it may collect, and the
+        // destination temp's shadow cell is the object's root.
+        this.storeTmp(d, 0, 64)
+        this.loadTmp(0, 64, d)
+        this.b.callSym("pkl_abiEngineRegister")
+        this.loadTmp(0, 64, d)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.loadTmp(0, 64, idT)
+        this.b.movImm(1, count)
+        this.b.callSym("pickle_class_new")
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_enum_new(tag, count)` inlined for a small constant field count.
+    /// Enum layout: next 0, class 7, `32+8*n`, tag at byte 24, zeroed fields at
+    /// byte 32.
+    fn emitInlineEnumNew(d: int, tagT: int, countT: int) {
+        let count = this.plan.constVals[countT]
+        let size = 32 + 8 * count
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.inlineArenaAllocConst(size, slow)
+        this.b.movz(17, 0, 0)
+        this.b.strX(17, 0, 0)
+        this.b.movImm(17, 7)
+        this.b.strX(17, 0, 8)
+        this.b.movImm(17, size)
+        this.b.strX(17, 0, 16)
+        this.loadTmp(1, 64, tagT)
+        this.b.strX(1, 0, 24)
+        var i = 0
+        while (i < count) {
+            this.b.strX(31, 0, 32 + 8 * i)
+            i = i + 1
+        }
+        this.storeTmp(d, 0, 64)
+        this.loadTmp(0, 64, d)
+        this.b.callSym("pkl_abiEngineRegister")
+        this.loadTmp(0, 64, d)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.loadTmp(0, 64, tagT)
+        this.b.movImm(1, count)
+        this.b.callSym("pickle_enum_new")
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 64)
+    }
+
     fn emitMem(ins: IrInstr) {
         match (ins) {
             case IrInstr.LoadSlot(d, s) -> {
@@ -1024,6 +1492,185 @@ class A64Emitter {
         if (len(args) > len(ptys)) {
             this.fail("call to `" + sum + "` has " + str(len(args)) + " argument(s), but the callee takes " + str(len(ptys)))
             return
+        }
+        // The same hot externs x64 lowers inline. Every argument that decides
+        // the layout (class id, slot index, field count) is a compile-time
+        // constant at the emitted sites; anything else keeps the runtime body.
+        if (sum == "pickle_class_is" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let c = this.plan.constVals[args[1]]
+                        if (c >= 0) {
+                            this.emitInlineClassIs(dd, args[0], c)
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_class_new" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[0]) && this.plan.constVals.has(args[1])) {
+                        let cid = this.plan.constVals[args[0]]
+                        let c = this.plan.constVals[args[1]]
+                        if (cid >= 10 && c >= 0 && c <= 12) {
+                            this.emitInlineClassNew(dd, args[0], args[1])
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_enum_new" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let c = this.plan.constVals[args[1]]
+                        if (c >= 0 && c <= 8) {
+                            this.emitInlineEnumNew(dd, args[0], args[1])
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_enum_new_int" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineEnumNewInt(dd, args[0], args[1])
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_obj_slot_get" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 4000) {
+                            this.emitInlineObjSlotGet(dd, args[0], s)
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_obj_slot_set" && len(args) == 3) {
+            match (d) {
+                case none -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 4000) {
+                            this.emitInlineObjSlotSet(args[0], s, args[2])
+                            return
+                        }
+                    }
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_obj_slot_set_int" && len(args) == 3) {
+            match (d) {
+                case none -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 4000) {
+                            this.emitInlineObjSlotSetInt(args[0], s, args[2])
+                            return
+                        }
+                    }
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_enum_tag" && len(args) == 1) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineEnumTag(dd, args[0])
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_list_get" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineListGet(dd, args[0], args[1])
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_list_set_int" && len(args) == 3) {
+            this.emitInlineListSetInt(args[0], args[1], args[2])
+            return
+        }
+        if (sum == "pickle_list_push_int" && len(args) == 2 && ret == IrTy.Unit) {
+            match (d) {
+                case none -> {
+                    this.emitInlineListPushInt(args[0], args[1])
+                    return
+                }
+                case some(_) -> {}
+            }
+        }
+        if ((sum == "pickle_unbox_i64" || sum == "pickle_unbox_char") && len(args) == 1) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineUnbox(dd, args[0])
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_enum_field" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 4000) {
+                            this.emitInlineEnumField(dd, args[0], s)
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_enum_set_field" && len(args) == 3) {
+            match (d) {
+                case none -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 4000) {
+                            this.emitInlineEnumSetField(args[0], s, args[2])
+                            return
+                        }
+                    }
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_enum_set_field_int" && len(args) == 3) {
+            match (d) {
+                case none -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 4000) {
+                            this.emitInlineEnumSetFieldInt(args[0], s, args[2])
+                            return
+                        }
+                    }
+                }
+                case some(_) -> {}
+            }
         }
         let n = len(args)
         let locs = a64ArgLocs(ptys)
@@ -1253,13 +1900,28 @@ class A64Emitter {
         }
     }
 
-    fn lowerTerm(t: IrTerm) {
+    fn lowerTerm(t: IrTerm, nextId: int) {
         match (t) {
-            case IrTerm.Branch(target) -> this.emitB(target)
+            case IrTerm.Branch(target) -> {
+                // Falling into the next emitted block needs no branch at all.
+                if (target != nextId) {
+                    this.emitB(target)
+                }
+            }
             case IrTerm.BranchIf(c, tn, el) -> {
                 this.loadTmp(0, 8, c)
-                this.emitCbnz(0, tn)
-                this.emitB(el)
+                if (tn == el) {
+                    if (tn != nextId) {
+                        this.emitB(tn)
+                    }
+                } else if (el == nextId) {
+                    this.emitCbnz(0, tn)
+                } else if (tn == nextId) {
+                    this.emitCbz(0, el)
+                } else {
+                    this.emitCbnz(0, tn)
+                    this.emitB(el)
+                }
             }
             case IrTerm.Return(v) -> {
                 // The call is placed before the return value is loaded, because
@@ -1292,7 +1954,43 @@ class A64Emitter {
         this.prologue()
         this.seedParams()
         this.pushShadow()
-        for (blk in this.fun.blocks) {
+        var pos = {0: 0}
+        pos.remove(0)
+        var pi = 0
+        for (b in this.fun.blocks) {
+            pos[b.id] = pi
+            pi = pi + 1
+        }
+        // Emit only blocks reachable from the entry. A join block left behind
+        // two returning arms has no predecessor and would otherwise become
+        // dead bytes plus a backward branch after the final `ret`.
+        var reach = {0: false}
+        reach.remove(0)
+        var work: List<int> = [0]
+        while (len(work) > 0) {
+            let cur = work.pop()
+            if (!reach.has(cur) && pos.has(cur)) {
+                reach[cur] = true
+                match (this.fun.blocks[pos[cur]].term) {
+                    case IrTerm.Branch(target) -> work.push(target)
+                    case IrTerm.BranchIf(_, tn, el) -> {
+                        work.push(tn)
+                        work.push(el)
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        var order: List<int> = []
+        for (b in this.fun.blocks) {
+            if (reach.has(b.id)) {
+                order.push(b.id)
+            }
+        }
+        var oi = 0
+        while (oi < len(order)) {
+            let blk = this.fun.blocks[pos[order[oi]]]
+            let nextId = if (oi + 1 < len(order)) { order[oi + 1] } else { 0 - 1 }
             this.starts[blk.id] = this.b.size()
             if (this.isLoopHeader(blk.id)) {
                 this.emitGcPoll()
@@ -1300,7 +1998,8 @@ class A64Emitter {
             for (ins in blk.instrs) {
                 this.lowerInstr(ins)
             }
-            this.lowerTerm(blk.term)
+            this.lowerTerm(blk.term, nextId)
+            oi = oi + 1
         }
         if (this.failed) {
             return none
@@ -1322,10 +2021,11 @@ fn arm64LowerModuleEx(m: IrModule, diags: DiagnosticSink, exports: List<IrExport
     let abiExports = abiExportSymbols(exports)
     let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
+    let spawnCapable = moduleCallsSpawn(om)
     var funcs = List<X64Func>()
     var i = 0
     while (i < len(om.funcs)) {
-        let e = A64Emitter(om, om.funcs[i], diags, mayGC, pollFree)
+        let e = A64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }

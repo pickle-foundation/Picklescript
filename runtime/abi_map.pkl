@@ -66,7 +66,7 @@ module runtime.abi_map
 import { PICKLE_CLASS_MAP, PICKLE_CLASS_STRING, PICKLE_CLASS_LIST, PICKLE_CLASS_ENUM } from runtime.object
 import { PICKLE_CLASS_TUPLE, PICKLE_CLASS_BOX_INT, PICKLE_CLASS_BOX_FLOAT } from runtime.object
 import { PICKLE_CLASS_BOX_BOOL, PICKLE_CLASS_BOX_CHAR } from runtime.object
-import { HEADER, MAP_LEN_OFF, MAP_CAP_OFF, MAP_ENTRIES_OFF, MAP_OBJECT_SIZE, MAP_MIRROR_OFF, MAP_ALLOC_SIZE, MAP_BLOOM_OFF } from runtime.layout
+import { HEADER, MAP_LEN_OFF, MAP_CAP_OFF, MAP_ENTRIES_OFF, MAP_OBJECT_SIZE, MAP_MIRROR_OFF, MAP_OCC_OFF, MAP_ALLOC_SIZE, MAP_BLOOM_OFF } from runtime.layout
 import { LIST_LEN_OFF, LIST_DATA_OFF, ENUM_TAG_OFF, ENUM_FIELDS_OFF, TUPLE_LEN_OFF } from runtime.layout
 import { boxBits } from runtime.abi_box
 import { abiListNew, abiListPush } from runtime.abi_list
@@ -78,6 +78,7 @@ import { abiStrCmp, byteAt, SIZE_WORD, FLAG_HEAP, FLAG_HASH } from runtime.abi_s
 // backing, never registered.
 import { abiRawAlloc, abiManagedAlloc, abiRegisterObject, parallelMode } from runtime.abi_raw
 import { sysTlsAlloc, sysTlsGet, sysTlsSet, sysHeapAlloc } from runtime.abi_sys
+import { isImmEnumWord, immEnumTag, immEnumPayload, immEnumField0 } from runtime.abi_enum
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -117,6 +118,7 @@ const LEN_WORD: int = MAP_LEN_OFF / 8
 const CAP_WORD: int = MAP_CAP_OFF / 8
 const ENTRIES_WORD: int = MAP_ENTRIES_OFF / 8
 const MIRROR_WORD: int = MAP_MIRROR_OFF / 8
+const OCC_WORD: int = MAP_OCC_OFF / 8
 const LIST_LEN_WORD: int = LIST_LEN_OFF / 8
 const LIST_DATA_WORD: int = LIST_DATA_OFF / 8
 const ENUM_TAG_WORD: int = ENUM_TAG_OFF / 8
@@ -406,6 +408,23 @@ fn isBuiltin(classId: int) -> bool {
 fn deepHash(obj: *int, path: *int, depth: int, flag: *int) -> int {
     unsafe {
         var addr = obj as int
+        // A tagged scalar hashes exactly like the box it stands in for, so a
+        // list that mixes the two spellings still hashes by value.
+        if ((addr & 1) != 0) {
+            var th = FNV_OFFSET
+            th = mix(th, PICKLE_CLASS_BOX_INT)
+            th = mix(th, addr >> 1)
+            return th
+        }
+        // An immediate enum hashes exactly like the heap enum it stands in
+        // for: class id, tag, then the tagged scalar field.
+        if (isImmEnumWord(addr)) {
+            var ih = mix(FNV_OFFSET, PICKLE_CLASS_ENUM)
+            ih = mix(ih, immEnumTag(addr))
+            var ith = mix(FNV_OFFSET, PICKLE_CLASS_BOX_INT)
+            ith = mix(ith, immEnumPayload(addr))
+            return mix(ih, ith)
+        }
         if (isNoneKey(addr)) {
             return GOLDEN
         }
@@ -522,6 +541,13 @@ fn keyHash(key: *int) -> int {
         if (isNoneKey(addr)) {
             return GOLDEN
         }
+        if (isImmEnumWord(addr)) {
+            var ih = mix(FNV_OFFSET, PICKLE_CLASS_ENUM)
+            ih = mix(ih, immEnumTag(addr))
+            var ith = mix(FNV_OFFSET, PICKLE_CLASS_BOX_INT)
+            ith = mix(ith, immEnumPayload(addr))
+            return mix(ih, ith)
+        }
         var classId = key[1]
         if (classId == PICKLE_CLASS_STRING) {
             return fnv1aStr(key)
@@ -560,6 +586,47 @@ fn deepEq(a: *int, b: *int, path: *int, depth: int) -> int {
         var aa = a as int
         var bb = b as int
         if (aa == bb) { return CMP_EQUAL }
+        // Tagged scalars compare by the integer they carry. The mixed spelling
+        // (one tagged slot, one real box) can appear after a list grows from a
+        // literal path into a scanned path, so it has to compare by value too.
+        if ((aa & 1) != 0 || (bb & 1) != 0) {
+            if ((aa & 1) != 0 && (bb & 1) != 0) {
+                if ((aa >> 1) == (bb >> 1)) { return CMP_EQUAL }
+                return CMP_DIFF
+            }
+            var tagged = aa
+            var other = b
+            if ((bb & 1) != 0) {
+                tagged = bb
+                other = a
+            }
+            if (other[1] == PICKLE_CLASS_BOX_INT) {
+                if ((tagged >> 1) == boxBits(other)) { return CMP_EQUAL }
+            }
+            return CMP_DIFF
+        }
+        // An immediate enum is a value with no pointer header. Compare it
+        // structurally, including against the heap form of the same variant.
+        var aimm = isImmEnumWord(aa)
+        var bimm = isImmEnumWord(bb)
+        if (aimm || bimm) {
+            if (aimm && bimm) {
+                if (immEnumTag(aa) != immEnumTag(bb)) { return CMP_DIFF }
+                if (immEnumPayload(aa) != immEnumPayload(bb)) { return CMP_DIFF }
+                return CMP_EQUAL
+            }
+            var heap = a
+            var imm = aa
+            if (bimm) {
+                heap = b
+                imm = bb
+            }
+            if (((heap as int) & 7) != 0) { return CMP_DIFF }
+            if (heap[1] != PICKLE_CLASS_ENUM) { return CMP_DIFF }
+            if (heap[ENUM_TAG_WORD] != immEnumTag(imm)) { return CMP_DIFF }
+            if (enumFieldCount(heap) != 1) { return CMP_DIFF }
+            return deepEq(heap[ENUM_FIELDS_WORD] as *int, immEnumField0(imm), path, depth + 1)
+        }
         // A `none` (null or marker) equals only itself.
         if (isNoneKey(aa)) {
             if (isNoneKey(bb)) { return CMP_EQUAL }
@@ -738,6 +805,43 @@ fn keyEq(a: *int, b: *int) -> bool {
         var aa = a as int
         var bb = b as int
         if (aa == bb) { return true }
+        // Tagged scalar slots compare by value, including the mixed spelling
+        // where one side is still a real `BOX_INT`.
+        if ((aa & 1) != 0 || (bb & 1) != 0) {
+            if ((aa & 1) != 0 && (bb & 1) != 0) {
+                return (aa >> 1) == (bb >> 1)
+            }
+            var tagged = aa
+            var other = b
+            if ((bb & 1) != 0) {
+                tagged = bb
+                other = a
+            }
+            if (other[1] == PICKLE_CLASS_BOX_INT) {
+                return (tagged >> 1) == boxBits(other)
+            }
+            return false
+        }
+        // An immediate enum is a value with no pointer header. Compare it
+        // structurally, including against the heap form of the same variant.
+        var aimm = isImmEnumWord(aa)
+        var bimm = isImmEnumWord(bb)
+        if (aimm || bimm) {
+            if (aimm && bimm) {
+                return immEnumTag(aa) == immEnumTag(bb) && immEnumPayload(aa) == immEnumPayload(bb)
+            }
+            var heap = a
+            var imm = aa
+            if (bimm) {
+                heap = b
+                imm = bb
+            }
+            if (((heap as int) & 7) != 0) { return false }
+            if (heap[1] != PICKLE_CLASS_ENUM) { return false }
+            if (heap[ENUM_TAG_WORD] != immEnumTag(imm)) { return false }
+            if (enumFieldCount(heap) != 1) { return false }
+            return keyEq(heap[ENUM_FIELDS_WORD] as *int, immEnumField0(imm))
+        }
         // A `none` key equals only itself.
         if (isNoneKey(aa) || isNoneKey(bb)) { return false }
 
@@ -904,12 +1008,13 @@ fn occupiedCount(entries: *int, cap: int) -> int {
 
 /// Does the table need to grow before the next insert? Mirrors `needs_grow`:
 /// at `(occupied + 1) >= cap * MAX_LOAD`, where `occupied` counts live entries
-/// AND tombstones. The count is derived by scanning the table, so the map
-/// header keeps the reference's three payload words.
+/// AND tombstones. The count lives in the runtime-private word 7 and is updated
+/// by every insert, so this check is O(1). `occupiedCount` remains the
+/// reference scan used by the tests to verify the word.
 fn needsGrow(map: *int) -> bool {
     unsafe {
         var cap = map[CAP_WORD]
-        var occupied = occupiedCount(map[ENTRIES_WORD] as *int, cap)
+        var occupied = map[OCC_WORD]
         return (occupied as float + 1.0) >= (cap as float * MAX_LOAD)
     }
 }
@@ -969,7 +1074,9 @@ fn rehash(oldEntries: *int, oldCap: int, newCap: int) -> *int {
                 // which is nearly every rehashed key; reading it avoids
                 // `keyHash`'s class dispatch and deep-key entry checks.
                 var h = 0
-                if (kp[1] == PICKLE_CLASS_STRING && (kp[SIZE_WORD] & FLAG_HASH) != 0) {
+                if (isImmEnumWord(k)) {
+                    h = keyHash(kp)
+                } else if (kp[1] == PICKLE_CLASS_STRING && (kp[SIZE_WORD] & FLAG_HASH) != 0) {
                     h = kp[0]
                 } else {
                     h = keyHash(kp)
@@ -1016,6 +1123,7 @@ fn mapNew(cap: int) -> *int {
         obj[CAP_WORD] = c
         obj[ENTRIES_WORD] = mapTableNew(c) as int
         obj[MIRROR_WORD] = obj[ENTRIES_WORD]
+        obj[OCC_WORD] = 0
         abiRegisterObject(obj as int)
         return obj
     }
@@ -1036,12 +1144,14 @@ fn mapSet(map: *int, key: *int, value: *int) -> *int {
             map[ENTRIES_WORD] = rehash(map[ENTRIES_WORD] as *int, map[CAP_WORD], newCap) as int
             map[MIRROR_WORD] = map[ENTRIES_WORD]
             map[CAP_WORD] = newCap
+            map[OCC_WORD] = map[LEN_WORD]
         }
         var entries = map[ENTRIES_WORD] as *int
         var fr = findSlot(entries, map[CAP_WORD], k as *int, h)
         var found = (fr & 1) != 0
         var slot = fr - (fr & 1)
         var old = entries[slot + 1] as *int
+        var wasEmpty = entries[slot] == KEY_EMPTY
         entries[slot] = k
         entries[slot + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1051,6 +1161,9 @@ fn mapSet(map: *int, key: *int, value: *int) -> *int {
         bb[bit2 >> 6] = bb[bit2 >> 6] | (1 << (bit2 & 63))
         if (!found) {
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
         }
         return old
     }
@@ -1199,7 +1312,12 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
         var h = GOLDEN
         var kStr = false
         if (k != KEY_NONE) {
-            var cid = kp[1]
+            var cid = 0
+            if (isImmEnumWord(k)) {
+                cid = PICKLE_CLASS_ENUM
+            } else {
+                cid = kp[1]
+            }
             if (cid == PICKLE_CLASS_STRING) {
                 var sf = kp[SIZE_WORD]
                 if ((sf & FLAG_HASH) != 0) {
@@ -1253,8 +1371,8 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
                 h = keyHash(kp)
             }
         }
-        // `needsGrow` derives occupancy by scanning the table, because the map
-        // header has no occupancy word. The scan is the reference's own cost.
+        // Occupancy is a maintained word now; growth stays O(1) for every key
+        // kind, including the composite keys this general body handles.
         if (needsGrow(map)) {
             mapGrowThenSet(map, k as *int, value)
             return
@@ -1317,6 +1435,7 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
                 }
             }
         }
+        var wasEmpty = entries[target] == KEY_EMPTY
         entries[target] = k
         entries[target + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1326,6 +1445,9 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
         bb[bit2 >> 6] = bb[bit2 >> 6] | (1 << (bit2 & 63))
         if (!found) {
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
         }
     }
 }
@@ -1369,6 +1491,7 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
                 mapGrowThenSet(map, key, value)
                 return
             }
+            var wasEmpty = ck == KEY_EMPTY
             ce[cs] = k
             ce[cs + 1] = value as int
             var ch = llHash
@@ -1378,6 +1501,9 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
             var cbit2 = (ch >> 8) & 255
             cbb[cbit2 >> 6] = cbb[cbit2 >> 6] | (1 << (cbit2 & 63))
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
             return
         }
         if (k == KEY_NONE) {
@@ -1385,6 +1511,10 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
             return
         }
         var kp = k as *int
+        if (isImmEnumWord(k)) {
+            abiMapSetSlow(map, key, value)
+            return
+        }
         if (kp[1] != PICKLE_CLASS_STRING) {
             abiMapSetSlow(map, key, value)
             return
@@ -1478,6 +1608,7 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
                 }
             }
         }
+        var wasEmpty = entries[target] == KEY_EMPTY
         entries[target] = k
         entries[target + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1487,6 +1618,9 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
         bb[bit2 >> 6] = bb[bit2 >> 6] | (1 << (bit2 & 63))
         if (!found) {
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
         }
     }
 }
@@ -1500,6 +1634,7 @@ fn mapGrowThenSet(map: *int, key: *int, value: *int) {
         map[ENTRIES_WORD] = rehash(map[ENTRIES_WORD] as *int, map[CAP_WORD], newCap) as int
         map[MIRROR_WORD] = map[ENTRIES_WORD]
         map[CAP_WORD] = newCap
+        map[OCC_WORD] = map[LEN_WORD]
     }
     abiMapSet(map, key, value)
 }
@@ -1518,7 +1653,12 @@ fn abiMapGetBoxed(map: *int, key: *int, default: *int) -> *int {
         var h = GOLDEN
         var kStr = false
         if (k != KEY_NONE) {
-            var cid = kp[1]
+            var cid = 0
+            if (isImmEnumWord(k)) {
+                cid = PICKLE_CLASS_ENUM
+            } else {
+                cid = kp[1]
+            }
             if (cid == PICKLE_CLASS_STRING) {
                 // Inlined `strHashFast`; see `abiMapGet`.
                 var sf = kp[SIZE_WORD]
@@ -1670,7 +1810,12 @@ fn abiMapGetSlow(map: *int, key: *int) -> *int {
         var h = GOLDEN
         var kStr = false
         if (k != KEY_NONE) {
-            var cid = kp[1]
+            var cid = 0
+            if (isImmEnumWord(k)) {
+                cid = PICKLE_CLASS_ENUM
+            } else {
+                cid = kp[1]
+            }
             if (cid == PICKLE_CLASS_STRING) {
                 var sf = kp[SIZE_WORD]
                 if ((sf & FLAG_HASH) != 0) {
@@ -1811,6 +1956,9 @@ fn abiMapGet(map: *int, key: *int) -> *int {
         if (k == KEY_EMPTY) { k = KEY_NONE }
         var kp = k as *int
         if (k == KEY_NONE) {
+            return abiMapGetSlow(map, key)
+        }
+        if (isImmEnumWord(k)) {
             return abiMapGetSlow(map, key)
         }
         if (kp[1] != PICKLE_CLASS_STRING) {
@@ -1969,6 +2117,7 @@ fn abiMapClear(map: *int) {
             i = i + 1
         }
         map[LEN_WORD] = 0
+        map[OCC_WORD] = 0
     }
 }
 

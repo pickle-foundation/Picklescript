@@ -1267,6 +1267,18 @@ fn externMayCollect(sym: string) -> bool {
         || sym == "pickle_enum_set_field"
         || sym == "pickle_enum_eq" || sym == "pickle_union_eq"
         || sym == "pickle_class_is" || sym == "pickle_int_pow"
+        // Fatal panic paths never return to the caller: they write stderr and
+        // exit the process. A function whose only collecting-looking call is a
+        // panic therefore has no live root to protect across it, and the cold
+        // arm should not force a shadow frame onto every call of the hot body.
+        // This is why an exhaustive `match` helper used to push a frame even
+        // though its only calls were tag/field reads.
+        || sym == "pickle_panic_no_match"
+        || sym == "pickle_panic_none_unwrap"
+        || sym == "pickle_panic_none_expect"
+        || sym == "pickle_panic_no_iface_method"
+        || sym == "pickle_panic_arity_diff"
+        || sym == "pickle_panic_abstract"
         // Win32/CRT primitives: the heap, TLS, memory-copy and process-exit
         // entry points are OS calls; they can never re-enter PickleScript code,
         // so they cannot reach the collection trigger. `__imp_ExitProcess` is
@@ -1329,6 +1341,8 @@ fn externMayCollect(sym: string) -> bool {
         // stays conservative.
         || sym == "pickle_str_concat" || sym == "pickle_str_append_owned"
         || sym == "pickle_str_from_i64" || sym == "pickle_str_from_bytes"
+        || sym == "pickle_str_from_cstr" || sym == "pickle_str_to_cstr"
+        || sym == "pickle_str_data"
         || sym == "pickle_str_from_bool" || sym == "pickle_str_from_byte"
         || sym == "pickle_str_from_char" || sym == "pickle_str_substring"
         || sym == "pickle_str_set" || sym == "pickle_str_repeat"
@@ -1458,6 +1472,50 @@ fn computePollFree(m: IrModule) -> Map<string, bool> {
         }
     }
     pf
+}
+
+/// True when the lowered module can create a second Pickle thread: some
+/// function calls `pickle_thread_spawn`, or takes its address so an indirect
+/// call can reach it. The runtime prelude defines the entry point in every
+/// image, so a definition proves nothing. The answer is module-wide on
+/// purpose: once one Pickle thread exists, any function can run beside the
+/// collector on that worker, so every loop in the image needs its safepoint.
+/// Gating per caller of `spawn` would leave worker closures unparked, and a
+/// collection would then wait forever for a peer that never reaches a poll.
+fn moduleCallsSpawn(m: IrModule) -> bool {
+    var i = 0
+    while (i < len(m.funcs)) {
+        let f = m.funcs[i]
+        for (b in f.blocks) {
+            for (ins in b.instrs) {
+                match (ins) {
+                    case IrInstr.Call(_, Callee.Func(id), _) -> {
+                        if (m.funcs[id].symbol == "pickle_thread_spawn") {
+                            return true
+                        }
+                    }
+                    case IrInstr.Call(_, Callee.Extern(id), _) -> {
+                        if (m.externs[id].symbol == "pickle_thread_spawn") {
+                            return true
+                        }
+                    }
+                    case IrInstr.Const(_, c) -> {
+                        match (c) {
+                            case IrConst.FuncAddr(id) -> {
+                                if (m.funcs[id].symbol == "pickle_thread_spawn") {
+                                    return true
+                                }
+                            }
+                            case _ -> {}
+                        }
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        i = i + 1
+    }
+    false
 }
 
 /// True when the callee is the global `pickle_str_concat` entry point. Runtime
@@ -2252,12 +2310,10 @@ class X64Emitter {
     var cb: CB
     var fixes: List<BranchFix>
     var starts: Map<int, int>
-    /// Lazily computed spawn capability of the whole lowered module: -1 before
-    /// the first query, 0 when nothing names `pickle_thread_spawn`, 1 when the
-    /// module defines or calls it. Only a spawn-capable module pays for the
-    /// loop back-edge safepoints; every other module keeps the pre-Phase-3
-    /// bytes exactly.
-    var spawnCapable: int
+    /// True when this image can create a second Pickle thread; see
+    /// `moduleCallsSpawn`. Only a spawn-capable image pays for the loop
+    /// back-edge safepoints.
+    var spawnCapable: bool
     /// Loop-header blocks of the function being emitted, and whether the scan
     /// that fills it has run. A header is any block some terminator reaches
     /// with a backward edge; it carries the per-iteration safepoint.
@@ -2326,7 +2382,7 @@ class X64Emitter {
     /// `pickle_str_append_two` call with both pieces.
     var appendFuse: Map<int, List<int>>
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, sysv: bool) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, sysv: bool) {
         this.m = m
         this.sysv = sysv
         this.fun = fun
@@ -2337,6 +2393,7 @@ class X64Emitter {
         this.abiEscapedCheck = false
         this.mayGC = mayGC
         this.pollFree = pollFree
+        this.spawnCapable = spawnCapable
         this.plan = analyze(m, fun, mayGC, sysv)
         let ap = analyzeAppendOwned(m, fun, this.plan.types, this.plan.tempUses)
         this.appendOwned = ap.owned
@@ -2346,7 +2403,6 @@ class X64Emitter {
         this.fixes.pop()
         this.starts = {0: 0}
         this.starts.remove(0)
-        this.spawnCapable = 0 - 1
         this.loopHeads = {0: true}
         this.loopHeads.remove(0)
         this.loopHeadsComputed = false
@@ -3149,38 +3205,6 @@ class X64Emitter {
         v >= 0 - 2147483648 && v <= 2147483647
     }
 
-    /// Does this module define or call `pickle_thread_spawn`? A module that
-    /// never spawns cannot gain a second Pickle thread (the runtime creates one
-    /// only from that entry point), so its loops need no safepoint and keep the
-    /// original code shape. Cached: the scan is a property of the module, not
-    /// of the function.
-    fn moduleMaySpawn() -> bool {
-        if (this.spawnCapable >= 0) {
-            return this.spawnCapable != 0
-        }
-        var found = false
-        var i = 0
-        while (i < len(this.m.externs)) {
-            if (this.m.externs[i].symbol == "pickle_thread_spawn") {
-                found = true
-            }
-            i = i + 1
-        }
-        i = 0
-        while (i < len(this.m.funcs)) {
-            if (this.m.funcs[i].symbol == "pickle_thread_spawn") {
-                found = true
-            }
-            i = i + 1
-        }
-        if (found) {
-            this.spawnCapable = 1
-        } else {
-            this.spawnCapable = 0
-        }
-        return found
-    }
-
     /// True when some terminator branches to a block that has already been
     /// emitted, i.e. the function contains a loop. Only used to decide whether
     /// the prologue must reserve Win64 shadow space for the loop-header poll.
@@ -3234,7 +3258,7 @@ class X64Emitter {
     /// comparison a fused `BranchIf` is about to consume. Computed once per
     /// function and cached.
     fn isLoopHeader(id: int) -> bool {
-        if (!this.moduleMaySpawn()) {
+        if (!this.spawnCapable) {
             return false
         }
         // The whole park protocol must never carry a poll: `abiGcPoll` parks
@@ -3349,7 +3373,7 @@ class X64Emitter {
         if (this.plan.shadowed || this.fun.symbol == ENTRY_SYMBOL) {
             return true
         }
-        if (this.moduleMaySpawn() && this.hasBackEdge()) {
+        if (this.spawnCapable && this.hasBackEdge()) {
             return true
         }
         var found = false
@@ -4390,6 +4414,152 @@ class X64Emitter {
         this.cb.u8(0xD0)
     }
 
+    /// `pickle_list_set_int(list, index, value)` inlined. Same bounds rules as
+    /// `emitInlineListSet`, then the scalar word is tagged as `(v << 1) | 1`.
+    /// Values outside the tagged window keep the runtime path, which boxes
+    /// them. The range check is `(v << 1) >> 1 == v`, an exact test that costs
+    /// three instructions on the always-small hot path.
+    fn emitInlineListSetInt(listT: int, indexT: int, valT: int) {
+        this.loadTmp(1, 64, listT)
+        this.loadTmp(2, 64, indexT)
+        this.loadTmp(8, 64, valT)
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        // test rdx, rdx; js done
+        this.cb.u8(0x48)
+        this.cb.u8(0x85)
+        this.cb.u8(0xD2)
+        this.emitJcc(0x08, done)
+        // rax = list[LEN_WORD] (24); if (index >= len), return.
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC2)
+        this.emitJcc(0x0D, done)
+        // rax = (v << 1) >> 1; if (rax != v), the value needs a box.
+        this.cb.u8(0x4C)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC0)
+        this.emitJcc(0x05, slow)
+        // rax = (v << 1) | 1; r9 = data; data[index] = rax.
+        this.cb.u8(0x4C)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x01)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x49)
+        this.cb.u8(40)
+        this.cb.u8(0x49)
+        this.cb.u8(0x89)
+        this.cb.u8(0x04)
+        this.cb.u8(0xD1)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(3)
+        this.cb.movabsReloc(10, "pickle_list_set_int")
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.starts[done] = this.cb.size()
+        this.clobberRcx()
+    }
+
+    /// `pickle_list_push_int(list, value)`'s append fast path, inlined. The
+    /// capacity check and the tag range check guard a single slot write; a full
+    /// list or an out-of-window value falls back to the runtime entry point
+    /// with both arguments intact.
+    fn emitInlineListPushInt(listT: int, valT: int) {
+        this.loadTmp(1, 64, listT)
+        this.loadTmp(2, 64, valT)
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        // rax = (v << 1) >> 1; if (rax != v), the value needs a box.
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC2)
+        this.emitJcc(0x05, slow)
+        // rax = len (24); r8 = cap (32); if (len >= cap), grow.
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(32)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC0)
+        this.emitJcc(0x03, slow)
+        // r10 = tag; r9 = data; data[len] = tag; len = len + 1.
+        this.cb.u8(0x49)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD2)
+        this.cb.u8(0x49)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE2)
+        this.cb.u8(0x49)
+        this.cb.u8(0x83)
+        this.cb.u8(0xCA)
+        this.cb.u8(0x01)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x49)
+        this.cb.u8(40)
+        this.cb.u8(0x4D)
+        this.cb.u8(0x89)
+        this.cb.u8(0x14)
+        this.cb.u8(0xC1)
+        this.cb.u8(0x48)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xC0)
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(2)
+        this.cb.movabsReloc(10, "pickle_list_push_int")
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.starts[done] = this.cb.size()
+        this.clobberRcx()
+    }
+
     /// `pickle_list_push(list, value)`'s append fast path, inlined. The runtime
     /// body is two calls deep (`abiListPush` -> `requireCapacity`, each with
     /// its own GC shadow frame), and a pipeline's output list is usually
@@ -4553,15 +4723,207 @@ class X64Emitter {
         this.starts[done] = this.cb.size()
     }
 
-    /// `pickle_enum_tag(obj)` inlined: the tag is payload word 0, one
-    /// unchecked load at byte 24. `abiEnumTag` has no null test either, so a
-    /// null object faults at the same place the call did.
-    fn emitInlineEnumTag(d: int, objT: int) {
+    /// `pickle_obj_slot_set_int(obj, slot, value)` inlined for a constant,
+    /// non-negative slot. The null/size guard and the store are the same as
+    /// the generic setter; the extra work is the exact tag-window test
+    /// `(v << 1) >> 1 == v`, which keeps every value the immediate cannot
+    /// carry on the runtime path where it is boxed.
+    fn emitInlineObjSlotSetInt(objT: int, slot: int, valT: int) {
         this.loadTmp(1, 64, objT)
+        this.loadTmp(2, 64, valT)
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        // test rcx, rcx; je done
+        this.cb.u8(0x48)
+        this.cb.u8(0x85)
+        this.cb.u8(0xC9)
+        this.emitJcc(0x04, done)
+        // rax = obj.size
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(16)
+        // cmp rax, 32 + 8*slot; jl done
+        this.cb.u8(0x48)
+        this.cb.u8(0x3D)
+        this.cb.u32le(32 + 8 * slot)
+        this.emitJcc(0x0C, done)
+        // rax = (v << 1) >> 1; if (rax != v), the value needs a box.
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xD0)
+        this.emitJcc(0x05, slow)
+        // rdx = (v << 1) | 1
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE2)
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0xCA)
+        this.cb.u8(0x01)
+        // obj.slots[slot] = rdx
+        let disp = 24 + 8 * slot
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        if (disp <= 127) {
+            this.cb.u8(0x51)
+            this.cb.u8(disp)
+        } else {
+            this.cb.u8(0x91)
+            this.cb.u32le(disp)
+        }
+        this.emitJmp(done)
+        // Out of the immediate window: the runtime boxes and stores.
+        this.starts[slow] = this.cb.size()
+        // r8 = value, rdx = slot, rcx = obj, matching both ABIs after the
+        // shuffle (SysV wants obj/slot/value in rdi/rsi/rdx).
+        this.cb.u8(0x49)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0xBA)
+        this.cb.u32le(slot)
+        this.sysvArgShuffle(3)
+        this.cb.movabsReloc(10, "pickle_obj_slot_set_int")
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.clobberRcx()
+        this.starts[done] = this.cb.size()
+    }
+
+    /// `pickle_enum_set_field_int(obj, index, value)` inlined for a constant,
+    /// non-negative index. Same count guard and tagged-window fallback as the
+    /// class-slot variant.
+    fn emitInlineEnumSetFieldInt(objT: int, index: int, valT: int) {
+        this.loadTmp(1, 64, objT)
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        // An immediate enum is a value, not an object: a stray setter is a
+        // silent no-op, exactly like the runtime body.
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x83)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x0A)
+        this.emitJcc(0x04, done)
+        this.loadTmp(2, 64, valT)
+        // rax = obj.size
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(16)
+        // cmp rax, 40 + 8*index; jl done
+        this.cb.u8(0x48)
+        this.cb.u8(0x3D)
+        this.cb.u32le(40 + 8 * index)
+        this.emitJcc(0x0C, done)
+        // rax = (v << 1) >> 1; if (rax != v), the value needs a box.
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xD0)
+        this.emitJcc(0x05, slow)
+        // rdx = (v << 1) | 1
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xE2)
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0xCA)
+        this.cb.u8(0x01)
+        // obj.fields[index] = rdx
+        let disp = 32 + 8 * index
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        if (disp <= 127) {
+            this.cb.u8(0x51)
+            this.cb.u8(disp)
+        } else {
+            this.cb.u8(0x91)
+            this.cb.u32le(disp)
+        }
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.cb.u8(0x49)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0xBA)
+        this.cb.u32le(index)
+        this.sysvArgShuffle(3)
+        this.cb.movabsReloc(10, "pickle_enum_set_field_int")
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.clobberRcx()
+        this.starts[done] = this.cb.size()
+    }
+
+    /// `pickle_enum_tag(obj)` inlined: an immediate enum decodes its tag from
+    /// the word itself, a heap enum loads payload word 0 at byte 24.
+    /// `abiEnumTag` has no null test either, so a null object faults at the
+    /// same place the call did.
+    fn emitInlineEnumTag(d: int, objT: int) {
+        let immL = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, objT)
+        // rax = obj; if ((rax & 0xF) == 0xA) -> immediate
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x83)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x0A)
+        this.emitJcc(0x04, immL)
+        // Heap: rax = [rcx + 24]
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
         this.cb.u8(24)
+        this.emitJmp(done)
+        this.starts[immL] = this.cb.size()
+        // Immediate: rax = (word >> 4) & 0xFF. `rcx` still holds the word;
+        // the low-nibble test above overwrote rax with the masked value.
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x48)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE8)
+        this.cb.u8(4)
+        this.cb.u8(0x0F)
+        this.cb.u8(0xB6)
+        this.cb.u8(0xC0)
+        this.starts[done] = this.cb.size()
         this.putRes(d, 64, this.kOfTemp(d))
     }
 
@@ -4662,17 +5024,253 @@ class X64Emitter {
         this.putRes(d, 64, kd)
     }
 
+    /// `pickle_enum_new_int(tag, value)` inlined: a one-field enum whose
+    /// payload is an `int`/`byte` becomes an immediate word when the tag fits
+    /// one byte and the value fits the signed 52-bit payload window. Anything
+    /// else falls back to the runtime entry point, which builds the heap form
+    /// with the same tagged-scalar field the setter would have written.
+    fn emitInlineEnumNewInt(d: int, tagT: int, valT: int) {
+        let kd = this.kOfTemp(d)
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, tagT)
+        this.loadTmp(2, 64, valT)
+        // tag <= 255, unsigned (negative tags are caught too)
+        this.cb.u8(0x48)
+        this.cb.u8(0x81)
+        this.cb.u8(0xF9)
+        this.cb.u32le(255)
+        this.emitJcc(0x07, slow)
+        // value >= -2^51
+        this.cb.movabsImm(0, 0 - 2251799813685248)
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC2)
+        this.emitJcc(0x0C, slow)
+        // value <= 2^51 - 1
+        this.cb.movabsImm(0, 2251799813685247)
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC2)
+        this.emitJcc(0x0F, slow)
+        // rax = (value << 12) | (tag << 4) | 0xA
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE0)
+        this.cb.u8(12)
+        this.cb.u8(0x48)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE1)
+        this.cb.u8(4)
+        this.cb.u8(0x48)
+        this.cb.u8(0x09)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x0A)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(2)
+        this.cb.movabsReloc(10, "pickle_enum_new_int")
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.clobberRcx()
+        this.starts[done] = this.cb.size()
+        this.putRes(d, 64, kd)
+    }
+
+    /// `pickle_class_new(classId, slotCount)` inlined for a constant class id
+    /// and a constant, small slot count. Class construction is the whole cost
+    /// of the object and interface cases: `abiClassNew` used to reach the
+    /// allocator through a raw `HeapAlloc` per instance, and even after moving
+    /// it to the managed arena the two runtime layers plus their frames cost
+    /// more than the five-word stamp they perform.
+    ///
+    /// The layout is the one `runtime/abi_class.pkl` writes - next 0, the
+    /// class id at word 1, the clamped byte size at word 2, then `slotCount`
+    /// zeroed payload words at word 3 - with `abiSizeWords` folded at compile
+    /// time (`max(32, 24 + 8*n)`). A fresh chunk, an oversized request, a
+    /// dynamic class id, or a slot count this inline does not cover falls back
+    /// to the real entry point with both arguments still in place.
+    fn emitInlineClassNew(d: int, idT: int, countT: int) {
+        let cid = this.plan.constVals[idT]
+        let count = this.plan.constVals[countT]
+        var size = 24 + 8 * count
+        if (size < 32) {
+            size = 32
+        }
+        let kd = this.kOfTemp(d)
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, idT)
+        // rdx = used, r8 = cap; r9 = used + size.
+        this.cb.movabsReloc(10, "pkl_global_managedArenaUsed")
+        this.cb.u8(0x49)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x12)
+        this.cb.movabsReloc(11, "pkl_global_managedArenaCap")
+        this.cb.u8(0x4D)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x03)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8D)
+        this.cb.u8(0x4A)
+        this.cb.u8(size)
+        this.cb.u8(0x4D)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC1)
+        this.emitJcc(0x0F, slow)
+        // rax = base + used; used = used + size.
+        this.cb.movabsReloc(10, "pkl_global_managedArenaBase")
+        this.cb.u8(0x49)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x02)
+        this.cb.u8(0x48)
+        this.cb.u8(0x01)
+        this.cb.u8(0xD0)
+        this.cb.movabsReloc(10, "pkl_global_managedArenaUsed")
+        this.cb.u8(0x4D)
+        this.cb.u8(0x89)
+        this.cb.u8(0x0A)
+        // Header: next, class id, byte size.
+        this.cb.u8(0x48)
+        this.cb.u8(0xC7)
+        this.cb.u8(0x00)
+        this.cb.u32le(0)
+        this.cb.u8(0x48)
+        this.cb.u8(0xC7)
+        this.cb.u8(0x40)
+        this.cb.u8(8)
+        this.cb.u32le(cid)
+        this.cb.u8(0x48)
+        this.cb.u8(0xC7)
+        this.cb.u8(0x40)
+        this.cb.u8(16)
+        this.cb.u32le(size)
+        // Payload slots start null so an unset field is never traced. Class
+        // payloads begin at HEADER (byte 24), unlike enums, whose tag occupies
+        // the first payload word.
+        var i = 0
+        while (i < count) {
+            this.cb.u8(0x48)
+            this.cb.u8(0xC7)
+            this.cb.u8(0x40)
+            this.cb.u8(24 + 8 * i)
+            this.cb.u32le(0)
+            i = i + 1
+        }
+        this.cb.st(0, 64, kd)
+        this.emitInlineEngineRegister(none, d)
+        this.cb.ld(0, 64, kd)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.cb.u8(0xBA)
+        this.cb.u32le(count)
+        this.sysvArgShuffle(2)
+        this.cb.movabsReloc(10, "pickle_class_new")
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.clobberRcx()
+        this.starts[done] = this.cb.size()
+        this.putRes(d, 64, kd)
+    }
+
+    /// `pickle_class_is(obj, cid)` inlined for a constant, non-negative class
+    /// id. The header holds the concrete class id at word 1, so the common case
+    /// - testing an object against its own class - is a null check and one
+    /// compare. Anything else (an object whose class is a descendant of `cid`)
+    /// falls back to the runtime walk with both arguments already in place.
+    ///
+    /// Interface dispatch in `interfaces.pkl` calls this four times per
+    /// iteration, and the runtime body used to build a closure per call while
+    /// walking the parent chain; the fast path removes both costs for the
+    /// exact-id tests that dominate.
+    fn emitInlineClassIs(d: int, objT: int, cid: int) {
+        let kd = this.kOfTemp(d)
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let isTrue = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let isFalse = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, objT)
+        // test rcx, rcx; je isFalse
+        this.cb.u8(0x48)
+        this.cb.u8(0x85)
+        this.cb.u8(0xC9)
+        this.emitJcc(0x04, isFalse)
+        // cmp qword [rcx+8], cid; je isTrue
+        this.cb.u8(0x48)
+        this.cb.u8(0x81)
+        this.cb.u8(0x79)
+        this.cb.u8(8)
+        this.cb.u32le(cid)
+        this.emitJcc(0x04, isTrue)
+        this.starts[slow] = this.cb.size()
+        // rcx is still `obj`; put the constant in the second argument slot.
+        this.cb.u8(0xBA)
+        this.cb.u32le(cid)
+        this.sysvArgShuffle(2)
+        this.cb.movabsReloc(10, "pickle_class_is")
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.clobberRcx()
+        this.emitJmp(done)
+        this.starts[isFalse] = this.cb.size()
+        // xor eax, eax
+        this.cb.u8(0x31)
+        this.cb.u8(0xC0)
+        this.emitJmp(done)
+        this.starts[isTrue] = this.cb.size()
+        // mov eax, 1
+        this.cb.u8(0xB8)
+        this.cb.u32le(1)
+        this.starts[done] = this.cb.size()
+        this.putRes(d, 8, kd)
+    }
+
     /// `pickle_enum_field(obj, index)` inlined for a constant, non-negative
     /// index. Mirrors `abiEnumField`: the count is `(size - 32) / 8` with a
     /// saturating subtract, an index equal to the count is out of range, and
-    /// the answer for one is null. No null-object test: the runtime reads the
-    /// size word with no test either.
+    /// the answer for one is null. An immediate enum answers field 0 with its
+    /// tagged payload and every other index with null. No null-object test:
+    /// the runtime reads the size word with no test either.
     fn emitInlineEnumField(d: int, objT: int, index: int) {
         this.loadTmp(1, 64, objT)
+        let immL = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
         let nullL = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
         let done = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
+        // rax = obj; if ((rax & 0xF) == 0xA) -> immediate
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x83)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x0A)
+        if (index == 0) {
+            this.emitJcc(0x04, immL)
+        } else {
+            this.emitJcc(0x04, nullL)
+        }
         // rax = obj.size
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
@@ -4698,6 +5296,25 @@ class X64Emitter {
             this.cb.u32le(disp)
         }
         this.emitJmp(done)
+        if (index == 0) {
+            this.starts[immL] = this.cb.size()
+            // rax = (payload << 1) | 1, the tagged scalar spelling.
+            this.cb.u8(0x48)
+            this.cb.u8(0x89)
+            this.cb.u8(0xC8)
+            this.cb.u8(0x48)
+            this.cb.u8(0xC1)
+            this.cb.u8(0xF8)
+            this.cb.u8(12)
+            this.cb.u8(0x48)
+            this.cb.u8(0xD1)
+            this.cb.u8(0xE0)
+            this.cb.u8(0x48)
+            this.cb.u8(0x83)
+            this.cb.u8(0xC8)
+            this.cb.u8(0x01)
+            this.emitJmp(done)
+        }
         this.starts[nullL] = this.cb.size()
         this.cb.u8(0x31)
         this.cb.u8(0xC0)
@@ -4710,9 +5327,21 @@ class X64Emitter {
     /// past the count is a silent no-op.
     fn emitInlineEnumSetField(objT: int, index: int, valT: int) {
         this.loadTmp(1, 64, objT)
-        this.loadTmp(2, 64, valT)
         let done = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
+        // An immediate enum is a value, not an object: a stray setter is a
+        // silent no-op, exactly like the runtime body.
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x83)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x0A)
+        this.emitJcc(0x04, done)
+        this.loadTmp(2, 64, valT)
         // rax = obj.size
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
@@ -4748,16 +5377,34 @@ class X64Emitter {
         this.putRes(d, 64, this.kOfTemp(d))
     }
 
-    /// `pickle_unbox_i64` / `pickle_unbox_char` inlined: the payload is word 3
-    /// of the box, a single unchecked load at offset 24. Both runtime bodies are
-    /// exactly that read (`abi_box`'s `boxBits`), so a null pointer faults the
+    /// `pickle_unbox_i64` / `pickle_unbox_char` inlined. A slot word with bit 0
+    /// set is a tagged scalar (`(v << 1) | 1`) and decodes with one arithmetic
+    /// shift; anything else is the ordinary box, whose payload is word 3 at
+    /// offset 24. Both forms are unchecked, so a null pointer still faults the
     /// same way the call did.
     fn emitInlineUnbox(d: int, objT: int) {
         this.loadTmp(1, 64, objT)
+        let tagged = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.cb.movRR(0, 1, 64)
+        // test al, 1; jnz tagged
+        this.cb.u8(0xA8)
+        this.cb.u8(0x01)
+        this.emitJcc(0x05, tagged)
+        // rax = box.payload
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
         this.cb.u8(24)
+        this.emitJmp(done)
+        this.starts[tagged] = this.cb.size()
+        // sar rax, 1
+        this.cb.u8(0x48)
+        this.cb.u8(0xD1)
+        this.cb.u8(0xF8)
+        this.starts[done] = this.cb.size()
         this.putRes(d, 64, this.kOfTemp(d))
     }
 
@@ -5470,6 +6117,8 @@ class X64Emitter {
         this.inlineLab = this.inlineLab + 1
         let tailed = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
+        let term = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
         let done = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
         // `a == b` and `a == c` must fall back: the sequential bodies expose
@@ -5521,11 +6170,14 @@ class X64Emitter {
         this.cb.u8(0xF8)
         this.cb.u8(0x08)
         this.emitJcc(0x0F, slow)
-        // Signed compare, exactly `n > capBytes - 4 * 8`.
+        // Signed compare, exactly `n > capBytes - 33`, which is the runtime's
+        // `n + 1 > capBytes - 4 * 8`: the payload needs one spare byte for the
+        // terminator. `capBytes` is a multiple of 8, so this only rejects the
+        // exact-fit case that would push `payload[n]` past the block.
         this.cb.u8(0x49)
         this.cb.u8(0x83)
         this.cb.u8(0xE9)
-        this.cb.u8(0x20)
+        this.cb.u8(0x21)
         this.cb.u8(0x4C)
         this.cb.u8(0x01)
         this.cb.u8(0xD0)
@@ -5825,7 +6477,7 @@ class X64Emitter {
         this.cb.u8(0x83)
         this.cb.u8(0xE1)
         this.cb.u8(0x07)
-        this.emitJcc(0x04, tailed)
+        this.emitJcc(0x04, term)
         this.cb.u8(0xC1)
         this.cb.u8(0xE1)
         this.cb.u8(0x03)
@@ -5849,6 +6501,21 @@ class X64Emitter {
         this.cb.u8(0x54)
         this.cb.u8(0x11)
         this.cb.u8(0x20)
+        this.emitJmp(tailed)
+        this.starts[term] = this.cb.size()
+        // rem == 0: the terminator byte starts a fresh word, so the whole word
+        // must become zero. Capacity check above guarantees it is in the block.
+        this.cb.movRR(10, 0, 64)
+        this.cb.u8(0x49)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE2)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x4B)
+        this.cb.u8(0xC7)
+        this.cb.u8(0x44)
+        this.cb.u8(0x11)
+        this.cb.u8(0x20)
+        this.cb.u32le(0)
         this.starts[tailed] = this.cb.size()
         this.cb.movRR(0, 9, 64)
         this.emitJmp(done)
@@ -5969,6 +6636,18 @@ class X64Emitter {
         this.cb.u8(0xFA)
         this.cb.u8(0x02)
         this.emitJcc(0x06, slow)
+        // Immediate enum words are even but not pointers: their low nibble is
+        // 0xA and word 1 is unreadable, so the runtime must decode them.
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x83)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x0A)
+        this.emitJcc(0x04, slow)
         // Word 1 is the class id; only string keys may be answered here.
         this.cb.u8(0x48)
         this.cb.u8(0x83)
@@ -6159,10 +6838,23 @@ class X64Emitter {
             this.emitInlineListSet(args[0], args[1], args[2])
             return
         }
+        if (sum == "pickle_list_set_int" && len(args) == 3) {
+            this.emitInlineListSetInt(args[0], args[1], args[2])
+            return
+        }
         if (sum == "pickle_list_push" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPush(args[0], args[1])
+                    return
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_list_push_int" && len(args) == 2 && ret == IrTy.Unit) {
+            match (d) {
+                case none -> {
+                    this.emitInlineListPushInt(args[0], args[1])
                     return
                 }
                 case some(_) -> {}
@@ -6245,6 +6937,20 @@ class X64Emitter {
                 case some(_) -> {}
             }
         }
+        if (sum == "pickle_obj_slot_set_int" && len(args) == 3) {
+            match (d) {
+                case none -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 268435452) {
+                            this.emitInlineObjSlotSetInt(args[0], s, args[2])
+                            return
+                        }
+                    }
+                }
+                case some(_) -> {}
+            }
+        }
         // Enum tag/field access: the tag is one load, and both field helpers
         // are a size-derived bound plus one load/store. Matching on an enum
         // emits a tag call followed by a field call for the arm it binds.
@@ -6271,6 +6977,42 @@ class X64Emitter {
                 case none -> {}
             }
         }
+        // Class predicates: the header carries the concrete class id, so the
+        // exact-id test is a null check plus one compare. Descendant tests
+        // fall through to the runtime walk.
+        if (sum == "pickle_class_is" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let c = this.plan.constVals[args[1]]
+                        if (c >= 0) {
+                            this.emitInlineClassIs(dd, args[0], c)
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        // User class construction: both arguments are constants at every
+        // emitted `Class.new` site, so the layout can be stamped inline.
+        // Class ids below the user base (10) are runtime-defined classes and
+        // keep the runtime body, which applies the clamp.
+        if (sum == "pickle_class_new" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[0]) && this.plan.constVals.has(args[1])) {
+                        let cid = this.plan.constVals[args[0]]
+                        let c = this.plan.constVals[args[1]]
+                        if (cid >= 10 && c >= 0 && c <= 12) {
+                            this.emitInlineClassNew(dd, args[0], args[1])
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
         if (sum == "pickle_enum_new" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
@@ -6285,6 +7027,15 @@ class X64Emitter {
                 case none -> {}
             }
         }
+        if (sum == "pickle_enum_new_int" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineEnumNewInt(dd, args[0], args[1])
+                    return
+                }
+                case none -> {}
+            }
+        }
         if (sum == "pickle_enum_set_field" && len(args) == 3) {
             match (d) {
                 case none -> {
@@ -6292,6 +7043,20 @@ class X64Emitter {
                         let s = this.plan.constVals[args[1]]
                         if (s >= 0 && s <= 268435449) {
                             this.emitInlineEnumSetField(args[0], s, args[2])
+                            return
+                        }
+                    }
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_enum_set_field_int" && len(args) == 3) {
+            match (d) {
+                case none -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let s = this.plan.constVals[args[1]]
+                        if (s >= 0 && s <= 268435449) {
+                            this.emitInlineEnumSetFieldInt(args[0], s, args[2])
                             return
                         }
                     }
@@ -6632,12 +7397,17 @@ class X64Emitter {
         this.fixes.push(BranchFix(field, target))
     }
 
-    fn lowerTerm(t: IrTerm) {
+    fn lowerTerm(t: IrTerm, nextId: int) {
         if (!this.termConsumes(t)) {
             this.flushPend()
         }
         match (t) {
-            case IrTerm.Branch(target) -> this.emitJmp(target)
+            case IrTerm.Branch(target) -> {
+                // Falling into the next emitted block needs no jump at all.
+                if (target != nextId) {
+                    this.emitJmp(target)
+                }
+            }
             case IrTerm.BranchIf(c, tn, el) -> {
                 if (this.fuseCc >= 0) {
                     // Fused `cmp` + `jcc`: the comparison's 0/1 result was only
@@ -6664,14 +7434,38 @@ class X64Emitter {
                             this.cb.u8(0xC8)
                         }
                     }
-                    this.emitJcc(this.fuseCc, tn)
-                    this.emitJmp(el)
+                    if (tn == el) {
+                        if (tn != nextId) {
+                            this.emitJmp(tn)
+                        }
+                    } else if (el == nextId) {
+                        // The else arm is physically next: jump only when the
+                        // condition picks the then arm.
+                        this.emitJcc(this.fuseCc, tn)
+                    } else if (tn == nextId) {
+                        // The then arm falls through, so invert the condition
+                        // and jump to the else arm on the other outcome.
+                        this.emitJcc(this.fuseCc ^ 1, el)
+                    } else {
+                        this.emitJcc(this.fuseCc, tn)
+                        this.emitJmp(el)
+                    }
                 } else {
                     this.loadTmp(0, 8, c)
                     this.cb.u8(0x84)
                     this.cb.u8(0xC0)
-                    this.emitJcc(0x05, tn)
-                    this.emitJmp(el)
+                    if (tn == el) {
+                        if (tn != nextId) {
+                            this.emitJmp(tn)
+                        }
+                    } else if (el == nextId) {
+                        this.emitJcc(0x05, tn)
+                    } else if (tn == nextId) {
+                        this.emitJcc(0x04, el)
+                    } else {
+                        this.emitJcc(0x05, tn)
+                        this.emitJmp(el)
+                    }
                 }
             }
             case IrTerm.Return(v) -> {
@@ -6747,7 +7541,43 @@ class X64Emitter {
         this.prologue()
         this.seedParams()
         this.pushShadow()
-        for (blk in this.fun.blocks) {
+        var pos = {0: 0}
+        pos.remove(0)
+        var pi = 0
+        for (b in this.fun.blocks) {
+            pos[b.id] = pi
+            pi = pi + 1
+        }
+        // Walk only blocks reachable from the entry. The frontend can leave a
+        // join block behind two returning arms with no predecessor; emitting it
+        // appends dead bytes and a backward jump after the final `ret`.
+        var reach = {0: false}
+        reach.remove(0)
+        var work: List<int> = [0]
+        while (len(work) > 0) {
+            let cur = work.pop()
+            if (!reach.has(cur) && pos.has(cur)) {
+                reach[cur] = true
+                match (this.fun.blocks[pos[cur]].term) {
+                    case IrTerm.Branch(target) -> work.push(target)
+                    case IrTerm.BranchIf(_, tn, el) -> {
+                        work.push(tn)
+                        work.push(el)
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        var order: List<int> = []
+        for (b in this.fun.blocks) {
+            if (reach.has(b.id)) {
+                order.push(b.id)
+            }
+        }
+        var oi = 0
+        while (oi < len(order)) {
+            let blk = this.fun.blocks[pos[order[oi]]]
+            let nextId = if (oi + 1 < len(order)) { order[oi + 1] } else { 0 - 1 }
             this.starts[blk.id] = this.cb.size()
             // Control flow joins here from arbitrary predecessors, so nothing
             // is known about rax.
@@ -6778,8 +7608,9 @@ class X64Emitter {
                 }
             }
             this.flushLiveOutAliases(blk.id)
-            this.lowerTerm(blk.term)
+            this.lowerTerm(blk.term, nextId)
             this.clearAliases()
+            oi = oi + 1
         }
         if (this.failed) {
             return none
@@ -6872,9 +7703,10 @@ fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, sysv: bool, exports: Lis
     var funcs = List<X64Func>()
     let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
+    let spawnCapable = moduleCallsSpawn(om)
     var i = 0
     while (i < len(om.funcs)) {
-        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, sysv)
+        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, sysv)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }
