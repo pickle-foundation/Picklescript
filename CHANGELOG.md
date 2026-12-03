@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   common paths stay in the function body. Functions whose only potentially
   collecting call is a fatal panic no longer push a shadow frame on entry.
 
+- The x64 and AArch64 emitters now lay out only reachable blocks and let a
+  branch fall through when its target is the next block, inverting the
+  condition when only the other arm is adjacent. Dead joins and redundant
+  jumps no longer take space in every function.
+
 ### Fixed
 
 - String values handed to C are now NUL-terminated even when their byte

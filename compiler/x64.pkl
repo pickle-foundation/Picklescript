@@ -7397,12 +7397,17 @@ class X64Emitter {
         this.fixes.push(BranchFix(field, target))
     }
 
-    fn lowerTerm(t: IrTerm) {
+    fn lowerTerm(t: IrTerm, nextId: int) {
         if (!this.termConsumes(t)) {
             this.flushPend()
         }
         match (t) {
-            case IrTerm.Branch(target) -> this.emitJmp(target)
+            case IrTerm.Branch(target) -> {
+                // Falling into the next emitted block needs no jump at all.
+                if (target != nextId) {
+                    this.emitJmp(target)
+                }
+            }
             case IrTerm.BranchIf(c, tn, el) -> {
                 if (this.fuseCc >= 0) {
                     // Fused `cmp` + `jcc`: the comparison's 0/1 result was only
@@ -7429,14 +7434,38 @@ class X64Emitter {
                             this.cb.u8(0xC8)
                         }
                     }
-                    this.emitJcc(this.fuseCc, tn)
-                    this.emitJmp(el)
+                    if (tn == el) {
+                        if (tn != nextId) {
+                            this.emitJmp(tn)
+                        }
+                    } else if (el == nextId) {
+                        // The else arm is physically next: jump only when the
+                        // condition picks the then arm.
+                        this.emitJcc(this.fuseCc, tn)
+                    } else if (tn == nextId) {
+                        // The then arm falls through, so invert the condition
+                        // and jump to the else arm on the other outcome.
+                        this.emitJcc(this.fuseCc ^ 1, el)
+                    } else {
+                        this.emitJcc(this.fuseCc, tn)
+                        this.emitJmp(el)
+                    }
                 } else {
                     this.loadTmp(0, 8, c)
                     this.cb.u8(0x84)
                     this.cb.u8(0xC0)
-                    this.emitJcc(0x05, tn)
-                    this.emitJmp(el)
+                    if (tn == el) {
+                        if (tn != nextId) {
+                            this.emitJmp(tn)
+                        }
+                    } else if (el == nextId) {
+                        this.emitJcc(0x05, tn)
+                    } else if (tn == nextId) {
+                        this.emitJcc(0x04, el)
+                    } else {
+                        this.emitJcc(0x05, tn)
+                        this.emitJmp(el)
+                    }
                 }
             }
             case IrTerm.Return(v) -> {
@@ -7512,7 +7541,43 @@ class X64Emitter {
         this.prologue()
         this.seedParams()
         this.pushShadow()
-        for (blk in this.fun.blocks) {
+        var pos = {0: 0}
+        pos.remove(0)
+        var pi = 0
+        for (b in this.fun.blocks) {
+            pos[b.id] = pi
+            pi = pi + 1
+        }
+        // Walk only blocks reachable from the entry. The frontend can leave a
+        // join block behind two returning arms with no predecessor; emitting it
+        // appends dead bytes and a backward jump after the final `ret`.
+        var reach = {0: false}
+        reach.remove(0)
+        var work: List<int> = [0]
+        while (len(work) > 0) {
+            let cur = work.pop()
+            if (!reach.has(cur) && pos.has(cur)) {
+                reach[cur] = true
+                match (this.fun.blocks[pos[cur]].term) {
+                    case IrTerm.Branch(target) -> work.push(target)
+                    case IrTerm.BranchIf(_, tn, el) -> {
+                        work.push(tn)
+                        work.push(el)
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        var order: List<int> = []
+        for (b in this.fun.blocks) {
+            if (reach.has(b.id)) {
+                order.push(b.id)
+            }
+        }
+        var oi = 0
+        while (oi < len(order)) {
+            let blk = this.fun.blocks[pos[order[oi]]]
+            let nextId = if (oi + 1 < len(order)) { order[oi + 1] } else { 0 - 1 }
             this.starts[blk.id] = this.cb.size()
             // Control flow joins here from arbitrary predecessors, so nothing
             // is known about rax.
@@ -7543,8 +7608,9 @@ class X64Emitter {
                 }
             }
             this.flushLiveOutAliases(blk.id)
-            this.lowerTerm(blk.term)
+            this.lowerTerm(blk.term, nextId)
             this.clearAliases()
+            oi = oi + 1
         }
         if (this.failed) {
             return none
