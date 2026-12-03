@@ -66,7 +66,7 @@ module runtime.abi_map
 import { PICKLE_CLASS_MAP, PICKLE_CLASS_STRING, PICKLE_CLASS_LIST, PICKLE_CLASS_ENUM } from runtime.object
 import { PICKLE_CLASS_TUPLE, PICKLE_CLASS_BOX_INT, PICKLE_CLASS_BOX_FLOAT } from runtime.object
 import { PICKLE_CLASS_BOX_BOOL, PICKLE_CLASS_BOX_CHAR } from runtime.object
-import { HEADER, MAP_LEN_OFF, MAP_CAP_OFF, MAP_ENTRIES_OFF, MAP_OBJECT_SIZE, MAP_MIRROR_OFF, MAP_ALLOC_SIZE, MAP_BLOOM_OFF } from runtime.layout
+import { HEADER, MAP_LEN_OFF, MAP_CAP_OFF, MAP_ENTRIES_OFF, MAP_OBJECT_SIZE, MAP_MIRROR_OFF, MAP_OCC_OFF, MAP_ALLOC_SIZE, MAP_BLOOM_OFF } from runtime.layout
 import { LIST_LEN_OFF, LIST_DATA_OFF, ENUM_TAG_OFF, ENUM_FIELDS_OFF, TUPLE_LEN_OFF } from runtime.layout
 import { boxBits } from runtime.abi_box
 import { abiListNew, abiListPush } from runtime.abi_list
@@ -117,6 +117,7 @@ const LEN_WORD: int = MAP_LEN_OFF / 8
 const CAP_WORD: int = MAP_CAP_OFF / 8
 const ENTRIES_WORD: int = MAP_ENTRIES_OFF / 8
 const MIRROR_WORD: int = MAP_MIRROR_OFF / 8
+const OCC_WORD: int = MAP_OCC_OFF / 8
 const LIST_LEN_WORD: int = LIST_LEN_OFF / 8
 const LIST_DATA_WORD: int = LIST_DATA_OFF / 8
 const ENUM_TAG_WORD: int = ENUM_TAG_OFF / 8
@@ -904,12 +905,13 @@ fn occupiedCount(entries: *int, cap: int) -> int {
 
 /// Does the table need to grow before the next insert? Mirrors `needs_grow`:
 /// at `(occupied + 1) >= cap * MAX_LOAD`, where `occupied` counts live entries
-/// AND tombstones. The count is derived by scanning the table, so the map
-/// header keeps the reference's three payload words.
+/// AND tombstones. The count lives in the runtime-private word 7 and is updated
+/// by every insert, so this check is O(1). `occupiedCount` remains the
+/// reference scan used by the tests to verify the word.
 fn needsGrow(map: *int) -> bool {
     unsafe {
         var cap = map[CAP_WORD]
-        var occupied = occupiedCount(map[ENTRIES_WORD] as *int, cap)
+        var occupied = map[OCC_WORD]
         return (occupied as float + 1.0) >= (cap as float * MAX_LOAD)
     }
 }
@@ -1016,6 +1018,7 @@ fn mapNew(cap: int) -> *int {
         obj[CAP_WORD] = c
         obj[ENTRIES_WORD] = mapTableNew(c) as int
         obj[MIRROR_WORD] = obj[ENTRIES_WORD]
+        obj[OCC_WORD] = 0
         abiRegisterObject(obj as int)
         return obj
     }
@@ -1036,12 +1039,14 @@ fn mapSet(map: *int, key: *int, value: *int) -> *int {
             map[ENTRIES_WORD] = rehash(map[ENTRIES_WORD] as *int, map[CAP_WORD], newCap) as int
             map[MIRROR_WORD] = map[ENTRIES_WORD]
             map[CAP_WORD] = newCap
+            map[OCC_WORD] = map[LEN_WORD]
         }
         var entries = map[ENTRIES_WORD] as *int
         var fr = findSlot(entries, map[CAP_WORD], k as *int, h)
         var found = (fr & 1) != 0
         var slot = fr - (fr & 1)
         var old = entries[slot + 1] as *int
+        var wasEmpty = entries[slot] == KEY_EMPTY
         entries[slot] = k
         entries[slot + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1051,6 +1056,9 @@ fn mapSet(map: *int, key: *int, value: *int) -> *int {
         bb[bit2 >> 6] = bb[bit2 >> 6] | (1 << (bit2 & 63))
         if (!found) {
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
         }
         return old
     }
@@ -1253,8 +1261,8 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
                 h = keyHash(kp)
             }
         }
-        // `needsGrow` derives occupancy by scanning the table, because the map
-        // header has no occupancy word. The scan is the reference's own cost.
+        // Occupancy is a maintained word now; growth stays O(1) for every key
+        // kind, including the composite keys this general body handles.
         if (needsGrow(map)) {
             mapGrowThenSet(map, k as *int, value)
             return
@@ -1317,6 +1325,7 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
                 }
             }
         }
+        var wasEmpty = entries[target] == KEY_EMPTY
         entries[target] = k
         entries[target + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1326,6 +1335,9 @@ fn abiMapSetSlow(map: *int, key: *int, value: *int) {
         bb[bit2 >> 6] = bb[bit2 >> 6] | (1 << (bit2 & 63))
         if (!found) {
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
         }
     }
 }
@@ -1369,6 +1381,7 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
                 mapGrowThenSet(map, key, value)
                 return
             }
+            var wasEmpty = ck == KEY_EMPTY
             ce[cs] = k
             ce[cs + 1] = value as int
             var ch = llHash
@@ -1378,6 +1391,9 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
             var cbit2 = (ch >> 8) & 255
             cbb[cbit2 >> 6] = cbb[cbit2 >> 6] | (1 << (cbit2 & 63))
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
             return
         }
         if (k == KEY_NONE) {
@@ -1478,6 +1494,7 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
                 }
             }
         }
+        var wasEmpty = entries[target] == KEY_EMPTY
         entries[target] = k
         entries[target + 1] = value as int
         var bb = (entries as int - BLOOM_BYTES) as *int
@@ -1487,6 +1504,9 @@ fn abiMapSet(map: *int, key: *int, value: *int) {
         bb[bit2 >> 6] = bb[bit2 >> 6] | (1 << (bit2 & 63))
         if (!found) {
             map[LEN_WORD] = map[LEN_WORD] + 1
+            if (wasEmpty) {
+                map[OCC_WORD] = map[OCC_WORD] + 1
+            }
         }
     }
 }
@@ -1500,6 +1520,7 @@ fn mapGrowThenSet(map: *int, key: *int, value: *int) {
         map[ENTRIES_WORD] = rehash(map[ENTRIES_WORD] as *int, map[CAP_WORD], newCap) as int
         map[MIRROR_WORD] = map[ENTRIES_WORD]
         map[CAP_WORD] = newCap
+        map[OCC_WORD] = map[LEN_WORD]
     }
     abiMapSet(map, key, value)
 }
@@ -1969,6 +1990,7 @@ fn abiMapClear(map: *int) {
             i = i + 1
         }
         map[LEN_WORD] = 0
+        map[OCC_WORD] = 0
     }
 }
 
