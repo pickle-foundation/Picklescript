@@ -69,6 +69,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loader lock. ELF shared objects are `ET_DYN` with no entry point, separate
   RX/R/RW segments, and a non-executable `PT_GNU_STACK`.
 
+### Changed
+
+- Improved runtime performance on both backends. `int` and `byte` list
+  elements, class fields, and enum payloads now use tagged immediate storage
+  when the value fits, instead of allocating a box per value; values outside
+  the immediate window still fall back to boxed storage. Map growth tracks
+  occupancy, class allocation uses the managed arena, and class predicates no
+  longer allocate a closure per call. The x64 and AArch64 emitters inline
+  constant-slot field reads and writes, class and enum checks, scalar list
+  access, and tagged stores, so the common paths stay in the function body.
+  Functions whose only potentially collecting call is a fatal panic no longer
+  push a shadow frame on entry.
+
 ### Fixed
 
 - String values handed to C are now NUL-terminated even when their byte
