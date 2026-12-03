@@ -76,6 +76,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   descriptor reserves a terminator word, every append path clears it, and the
   x64 inline append-two fast path includes it in its capacity check.
 
+- A single-threaded program no longer gets a safepoint poll in every loop. The
+  runtime prelude defines `pickle_thread_spawn` in every image, so the emitter
+  now emits a poll only when the image actually calls (or takes the address of)
+  that entry point. The test is module-wide on purpose: once one Pickle thread
+  exists, a worker can run any function while the collector waits, so every
+  loop still needs its safepoint. Images that never spawn, including the
+  self-host build driver, keep the original loop shape, which removes the
+  build regression the unconditional polls introduced.
+
 - The AArch64 `pickle_init` thunk now saves and restores `x30` around its
   calls. Without it the first `bl` overwrote the link register and the thunk
   returned into the middle of itself, hanging a real `dlopen` caller.

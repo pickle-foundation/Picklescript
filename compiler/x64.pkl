@@ -1462,6 +1462,50 @@ fn computePollFree(m: IrModule) -> Map<string, bool> {
     pf
 }
 
+/// True when the lowered module can create a second Pickle thread: some
+/// function calls `pickle_thread_spawn`, or takes its address so an indirect
+/// call can reach it. The runtime prelude defines the entry point in every
+/// image, so a definition proves nothing. The answer is module-wide on
+/// purpose: once one Pickle thread exists, any function can run beside the
+/// collector on that worker, so every loop in the image needs its safepoint.
+/// Gating per caller of `spawn` would leave worker closures unparked, and a
+/// collection would then wait forever for a peer that never reaches a poll.
+fn moduleCallsSpawn(m: IrModule) -> bool {
+    var i = 0
+    while (i < len(m.funcs)) {
+        let f = m.funcs[i]
+        for (b in f.blocks) {
+            for (ins in b.instrs) {
+                match (ins) {
+                    case IrInstr.Call(_, Callee.Func(id), _) -> {
+                        if (m.funcs[id].symbol == "pickle_thread_spawn") {
+                            return true
+                        }
+                    }
+                    case IrInstr.Call(_, Callee.Extern(id), _) -> {
+                        if (m.externs[id].symbol == "pickle_thread_spawn") {
+                            return true
+                        }
+                    }
+                    case IrInstr.Const(_, c) -> {
+                        match (c) {
+                            case IrConst.FuncAddr(id) -> {
+                                if (m.funcs[id].symbol == "pickle_thread_spawn") {
+                                    return true
+                                }
+                            }
+                            case _ -> {}
+                        }
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
 /// True when the callee is the global `pickle_str_concat` entry point. Runtime
 /// modules call `abiStrConcat` directly (`Callee.Func`), which is deliberately
 /// excluded: only the user-facing ABI call has the assignment shape.
@@ -2254,12 +2298,10 @@ class X64Emitter {
     var cb: CB
     var fixes: List<BranchFix>
     var starts: Map<int, int>
-    /// Lazily computed spawn capability of the whole lowered module: -1 before
-    /// the first query, 0 when nothing names `pickle_thread_spawn`, 1 when the
-    /// module defines or calls it. Only a spawn-capable module pays for the
-    /// loop back-edge safepoints; every other module keeps the pre-Phase-3
-    /// bytes exactly.
-    var spawnCapable: int
+    /// True when this image can create a second Pickle thread; see
+    /// `moduleCallsSpawn`. Only a spawn-capable image pays for the loop
+    /// back-edge safepoints.
+    var spawnCapable: bool
     /// Loop-header blocks of the function being emitted, and whether the scan
     /// that fills it has run. A header is any block some terminator reaches
     /// with a backward edge; it carries the per-iteration safepoint.
@@ -2328,7 +2370,7 @@ class X64Emitter {
     /// `pickle_str_append_two` call with both pieces.
     var appendFuse: Map<int, List<int>>
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, sysv: bool) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, sysv: bool) {
         this.m = m
         this.sysv = sysv
         this.fun = fun
@@ -2339,6 +2381,7 @@ class X64Emitter {
         this.abiEscapedCheck = false
         this.mayGC = mayGC
         this.pollFree = pollFree
+        this.spawnCapable = spawnCapable
         this.plan = analyze(m, fun, mayGC, sysv)
         let ap = analyzeAppendOwned(m, fun, this.plan.types, this.plan.tempUses)
         this.appendOwned = ap.owned
@@ -2348,7 +2391,6 @@ class X64Emitter {
         this.fixes.pop()
         this.starts = {0: 0}
         this.starts.remove(0)
-        this.spawnCapable = 0 - 1
         this.loopHeads = {0: true}
         this.loopHeads.remove(0)
         this.loopHeadsComputed = false
@@ -3151,38 +3193,6 @@ class X64Emitter {
         v >= 0 - 2147483648 && v <= 2147483647
     }
 
-    /// Does this module define or call `pickle_thread_spawn`? A module that
-    /// never spawns cannot gain a second Pickle thread (the runtime creates one
-    /// only from that entry point), so its loops need no safepoint and keep the
-    /// original code shape. Cached: the scan is a property of the module, not
-    /// of the function.
-    fn moduleMaySpawn() -> bool {
-        if (this.spawnCapable >= 0) {
-            return this.spawnCapable != 0
-        }
-        var found = false
-        var i = 0
-        while (i < len(this.m.externs)) {
-            if (this.m.externs[i].symbol == "pickle_thread_spawn") {
-                found = true
-            }
-            i = i + 1
-        }
-        i = 0
-        while (i < len(this.m.funcs)) {
-            if (this.m.funcs[i].symbol == "pickle_thread_spawn") {
-                found = true
-            }
-            i = i + 1
-        }
-        if (found) {
-            this.spawnCapable = 1
-        } else {
-            this.spawnCapable = 0
-        }
-        return found
-    }
-
     /// True when some terminator branches to a block that has already been
     /// emitted, i.e. the function contains a loop. Only used to decide whether
     /// the prologue must reserve Win64 shadow space for the loop-header poll.
@@ -3236,7 +3246,7 @@ class X64Emitter {
     /// comparison a fused `BranchIf` is about to consume. Computed once per
     /// function and cached.
     fn isLoopHeader(id: int) -> bool {
-        if (!this.moduleMaySpawn()) {
+        if (!this.spawnCapable) {
             return false
         }
         // The whole park protocol must never carry a poll: `abiGcPoll` parks
@@ -3351,7 +3361,7 @@ class X64Emitter {
         if (this.plan.shadowed || this.fun.symbol == ENTRY_SYMBOL) {
             return true
         }
-        if (this.moduleMaySpawn() && this.hasBackEdge()) {
+        if (this.spawnCapable && this.hasBackEdge()) {
             return true
         }
         var found = false
@@ -6894,9 +6904,10 @@ fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, sysv: bool, exports: Lis
     var funcs = List<X64Func>()
     let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
+    let spawnCapable = moduleCallsSpawn(om)
     var i = 0
     while (i < len(om.funcs)) {
-        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, sysv)
+        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, sysv)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }
