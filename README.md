@@ -95,22 +95,34 @@ on success. A throw that escapes setup or an exported body is fatal to the host
 process: the library writes `uncaught exception: <message>` to stderr and exits
 1.
 
-The 0.3.0 boundary is scalar-only. These are the types a host sees at the
+The C ABI is version 2. The version 1 scalar mapping is unchanged, and version
+2 adds strings and raw pointers. These are the types a host sees at the
 boundary; the C spellings are listed because that is how DLL and shared-object
 ABIs describe them:
 
-| PickleScript | Boundary type |
-|---|---|
-| `int` | `int64_t` |
-| `float` | `double` |
-| `bool` | `uint8_t` |
-| `byte` | `uint8_t` |
-| `char` | `uint32_t` |
-| `void` return | `void` |
+| PickleScript | Parameter | Return |
+|---|---|---|
+| `int` | `int64_t` | `int64_t` |
+| `float` | `double` | `double` |
+| `bool` | `uint8_t` | `uint8_t` |
+| `byte` | `uint8_t` | `uint8_t` |
+| `char` | `uint32_t` | `uint32_t` |
+| `string` | `const char*` | `char*` |
+| `*T` | `void*` | `void*` |
+| `void` | not a parameter | `void` |
 
-A `byte` parameter is masked on entry, so a caller may leave the upper bits of
-the argument register unspecified. `Str`, `Ptr`, and `Unit` parameters are
-rejected before any interface text is written.
+A `string` parameter is a borrowed NUL-terminated UTF-8 buffer. The library
+copies it before the call returns, so the host may free or reuse the buffer
+once the call is over. NULL is read as the empty string. A `string` return is
+a library-allocated NUL-terminated UTF-8 buffer that the host releases with
+`pickle_free`; it is never NULL, and `pickle_free(NULL)` is a no-op. A raw
+pointer is passed through unchanged: the library does not dereference or free
+it.
+
+`pickle_free` is exported only when at least one export returns a string, so a
+scalar-only library keeps the same export table as before. A `byte` parameter
+is masked on entry, so a caller may leave the upper bits of the argument
+register unspecified. `void` is valid only as a return type.
 
 The `.pki` file is a line-oriented manifest for tools that do not want to parse
 C. Its first line is `pki 1`, and the `abi` line carries the ABI version. The
@@ -141,11 +153,16 @@ fn elapsed_ms() -> int {
 ```
 
 An `#[extern]` declaration has no body. Parameters and the return value use the
-same scalar boundary as exports, plus raw pointers. `int` is 64-bit, so a C
-function that returns a narrower integer must name that width in the third
-argument: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `usize`,
-`isize`, `ptr`, `f64`, `bool`, or `void`. The generated trampoline narrows or
-sign-extends the result to the declared Pickle type.
+same ABI boundary as exports, including strings and raw pointers. A `string`
+parameter is passed as a borrowed `const char*`. A `string` return is copied
+from the returned `char*` into a managed Pickle string; NULL becomes the empty
+string, and the foreign buffer stays owned by the callee, so the compiler
+never frees it. `int` is 64-bit, so a C function that returns a narrower
+integer must name that width in the third argument: `u8`, `i8`, `u16`, `i16`,
+`u32`, `i32`, `u64`, `i64`, `usize`, `isize`, `ptr`, `f64`, `bool`, or `void`.
+The generated trampoline narrows or sign-extends the result to the declared
+Pickle type. A string return always uses `char*`, so the third argument is
+omitted for it.
 
 On Windows the library is the DLL name (`kernel32.dll`, `ucrtbase.dll`). On
 Linux it is the SONAME the loader knows (`libc.so.6`, `libm.so.6`). Windows

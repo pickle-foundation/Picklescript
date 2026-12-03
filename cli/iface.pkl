@@ -9,15 +9,21 @@ import { abiDelete } from runtime.abi_fs
 ///
 /// This is the interoperability contract for DLL and shared-object hosts, not a
 /// C toolchain dependency: building or using a library never invokes a C
-/// compiler. The value covers the calling convention, the scalar width mapping,
-/// the `pickle_init` contract, and the behavior a host may rely on after a
-/// runtime error. An escaped throw is fatal: the library writes
+/// compiler. The value covers the calling convention, the type mapping, the
+/// `pickle_init` contract, and the behavior a host may rely on after a runtime
+/// error. An escaped throw is fatal: the library writes
 /// `uncaught exception: <message>` to stderr and exits 1, whether it happened
 /// during setup or in an exported body. A change to any of those breaks
 /// existing host binaries, so it bumps this number. It is carried both as the
 /// `PICKLE_ABI_VERSION` macro in the generated header and as the `abi` record
 /// in the `.pki` file.
-const ABI_VERSION: int = 1
+///
+/// Version 2 adds strings and raw pointers. A `string` parameter is a borrowed
+/// NUL-terminated UTF-8 `const char*`; NULL is read as the empty string. A
+/// `string` return is a library-allocated `char*` that the host releases with
+/// `pickle_free`; it is never NULL. A raw pointer crosses as `void*`. The
+/// version 1 scalar mapping is unchanged.
+const ABI_VERSION: int = 2
 
 /// The version of the `.pki` text schema itself, independent of the ABI.
 /// A reader must reject a file whose first line names a version it does not
@@ -27,8 +33,8 @@ const PKI_VERSION: int = 1
 /// The two generated interface documents for one library artifact.
 ///
 /// `error` is empty when both texts are usable. A non-empty error names the
-/// first export whose signature cannot cross the scalar-only boundary, so the
-/// caller never writes a header that disagrees with the linker.
+/// first export whose signature cannot cross the ABI boundary, so the caller
+/// never writes a header that disagrees with the linker.
 class IfaceOut {
     var header: string
     var pki: string
@@ -41,9 +47,8 @@ class IfaceOut {
     }
 }
 
-/// The C spelling of a boundary type. 0.3.0 exports only scalars; `Str` and
-/// `Ptr` return the empty string so `buildInterface` can reject them instead
-/// of emitting a type the ABI does not define.
+/// The C spelling of a boundary type as a return value. A `string` return is a
+/// library-owned `char*`; a raw pointer is `void*`. `Unit` is the C `void`.
 fn cTypeName(t: IrTy) -> string {
     match (t) {
         case IrTy.Int -> "int64_t"
@@ -51,20 +56,28 @@ fn cTypeName(t: IrTy) -> string {
         case IrTy.Bool -> "uint8_t"
         case IrTy.Char -> "uint32_t"
         case IrTy.Unit -> "void"
-        case IrTy.Str -> ""
-        case IrTy.Ptr -> ""
+        case IrTy.Str -> "char*"
+        case IrTy.Ptr -> "void*"
     }
 }
 
 /// A parameter type. `Unit` is valid only as a return type: a C parameter list
 /// spells "no parameters" as the single word `void`, so a `Unit` parameter must
 /// be rejected instead of emitting a declaration that silently means something
-/// else.
+/// else. A string parameter is borrowed, hence `const`.
 fn cParamTypeName(t: IrTy) -> string {
     match (t) {
         case IrTy.Unit -> ""
+        case IrTy.Str -> "const char*"
         case _ -> cTypeName(t)
     }
+}
+
+/// The `.pki` spelling of a boundary type. The manifest is whitespace
+/// separated, so it cannot use `const char*`; the record position already says
+/// which side is the borrow and which side is owned.
+fn pkiTypeName(t: IrTy) -> string {
+    cTypeName(t)
 }
 
 /// Insertion-sort a copy of `exports` by external name. The PE and ELF export
@@ -139,6 +152,46 @@ fn headerGuard(artifact: string) -> string {
     out
 }
 
+/// Whether any signature takes a borrowed string. The header then explains the
+/// `const char*` spelling and how NULL is read.
+fn hasStringParam(exports: List<IrExport>) -> bool {
+    for (e in exports) {
+        for (p in e.params) {
+            if (p == IrTy.Str) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether any signature carries a raw pointer, in either direction. The
+/// header then explains that it crosses as `void*`.
+fn hasRawPtr(exports: List<IrExport>) -> bool {
+    for (e in exports) {
+        if (e.ret == IrTy.Ptr) {
+            return true
+        }
+        for (p in e.params) {
+            if (p == IrTy.Ptr) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether any export returns an owned string. Only then does the artifact
+/// export `pickle_free`, so only then does the header describe it.
+fn hasStrReturn(exports: List<IrExport>) -> bool {
+    for (e in exports) {
+        if (e.ret == IrTy.Str) {
+            return true
+        }
+    }
+    false
+}
+
 /// Render the header. It declares the init thunk first and then every export
 /// in sorted order, so two builds of the same module produce identical text.
 /// The header is a convenience for C and C++ hosts; the `.pki` manifest is the
@@ -153,9 +206,22 @@ fn headerText(source: string, artifact: string, exports: List<IrExport>) -> stri
     out += "\n#define PICKLE_ABI_VERSION " + str(ABI_VERSION) + "\n"
     out += "\n#ifdef __cplusplus\nextern \"C\" \{\n#endif\n"
     out += "\n" + initDeclaration() + "\n"
+    if (hasStringParam(sorted)) {
+        out += "\n/* A string parameter is borrowed NUL-terminated UTF-8; NULL is read as the\n"
+        out += "   empty string. */\n"
+    }
+    if (hasRawPtr(sorted)) {
+        out += "\n/* A raw pointer crosses as void*. */\n"
+    }
+    if (hasStrReturn(sorted)) {
+        out += "\n/* A string return is owned by the library; release it with pickle_free. */\n"
+    }
     if (len(sorted) > 0) {
         out += "\n"
         for (e in sorted) {
+            if (e.name == "pickle_free") {
+                out += "/* Release a string returned by this library; NULL is a no-op. */\n"
+            }
             out += cTypeName(e.ret) + " " + e.name + "(" + paramList(e.params) + ");\n"
         }
     }
@@ -168,8 +234,13 @@ fn headerText(source: string, artifact: string, exports: List<IrExport>) -> stri
 /// can validate the header, one fixed record per line, and the `end` sentinel
 /// without a general-purpose parser. The `pki` line is always first so an
 /// unknown future version is rejected before any other record is trusted. The
-/// type names are boundary ABI spellings such as `int64_t`, not a C header
-/// dependency; a reader can map them without a C parser.
+/// type names are boundary ABI spellings, not a C header dependency; a reader
+/// can map them without a C parser.
+///
+/// `char*` in a parameter position is a borrowed NUL-terminated UTF-8 string
+/// (`const char*` in C). In the return position it is a library-owned buffer
+/// the host releases with `pickle_free`. `void*` is a raw pointer passed
+/// through unchanged.
 ///
 /// Record shapes in schema 1:
 ///   pki <schema-version>
@@ -189,9 +260,9 @@ fn pkiText(artifact: string, kind: string, target: string, exports: List<IrExpor
     out += "artifact " + ifaceBaseName(artifact) + "\n"
     out += "init pickle_init int32_t\n"
     for (e in sorted) {
-        out += "export " + e.name + " " + cTypeName(e.ret) + " " + str(len(e.params))
+        out += "export " + e.name + " " + pkiTypeName(e.ret) + " " + str(len(e.params))
         for (p in e.params) {
-            out += " " + cParamTypeName(p)
+            out += " " + pkiTypeName(p)
         }
         out += "\n"
     }
@@ -199,17 +270,17 @@ fn pkiText(artifact: string, kind: string, target: string, exports: List<IrExpor
     out
 }
 
-/// Build both documents, rejecting any signature outside the scalar boundary.
+/// Build both documents, rejecting any signature outside the ABI boundary.
 fn buildInterface(source: string, artifact: string, kind: string, target: string, exports: List<IrExport>) -> IfaceOut {
     let sorted = sortedExports(exports)
     for (e in sorted) {
         if (cTypeName(e.ret) == "") {
-            return IfaceOut("", "", "export " + e.name + " has a return type outside the scalar ABI")
+            return IfaceOut("", "", "export " + e.name + " has a return type outside the ABI")
         }
         var i = 0
         while (i < len(e.params)) {
             if (cParamTypeName(e.params[i]) == "") {
-                return IfaceOut("", "", "export " + e.name + " has a parameter type outside the scalar ABI")
+                return IfaceOut("", "", "export " + e.name + " has a parameter type outside the ABI")
             }
             i = i + 1
         }
