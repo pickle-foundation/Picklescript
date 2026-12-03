@@ -71,6 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- String values handed to C are now NUL-terminated even when their byte
+  length is a multiple of eight. Every managed allocation and static
+  descriptor reserves a terminator word, every append path clears it, and the
+  x64 inline append-two fast path includes it in its capacity check.
+
 - The AArch64 `pickle_init` thunk now saves and restores `x30` around its
   calls. Without it the first `bl` overwrote the link register and the thunk
   returned into the middle of itself, hanging a real `dlopen` caller.
