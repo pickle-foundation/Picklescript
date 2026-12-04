@@ -69,6 +69,11 @@ const SORT_FLOAT: int = 1
 /// Sort kind for string payloads: compare inline bytes.
 const SORT_STR: int = 2
 
+/// The top bit of a 64-bit word as a signed `int`. XOR-ing it into a tagged
+/// slot maps signed order onto unsigned order, which is what the radix pass
+/// needs for negative values.
+const SIGN_BIT: int = 0 - 9223372036854775807 - 1
+
 /// Decode a scalar element slot. A tagged word carries `(v << 1) | 1`;
 /// anything else is a pointer to the boxed value, whose payload is word 3.
 /// The same decode serves every scalar family that shares the i64 payload:
@@ -390,18 +395,33 @@ fn elemLt(kind: int, a: *int, b: *int) -> bool {
 
 /// Merge two adjacent ascending int runs. Payload comparison is inlined: the
 /// generic `elemLt` seam costs a full function call per comparison, which
-/// dominated every int sort.
+/// dominated every int sort. The tagged/boxed decode is inlined too, for the
+/// same reason: a merge calls it twice per element.
 fn mergeRunInt(data: *int, scratch: *int, lo: int, mid: int, hi: int) {
     unsafe {
         var i = lo
         var j = mid
         var k = lo
         while (i < mid && j < hi) {
-            if (listElemInt(data[j] as *int) < listElemInt(data[i] as *int)) {
-                scratch[k] = data[j]
+            let wj = data[j]
+            var vj = wj
+            if ((wj & 1) != 0) {
+                vj = wj >> 1
+            } else {
+                vj = (wj as *int)[3]
+            }
+            let wi = data[i]
+            var vi = wi
+            if ((wi & 1) != 0) {
+                vi = wi >> 1
+            } else {
+                vi = (wi as *int)[3]
+            }
+            if (vj < vi) {
+                scratch[k] = wj
                 j = j + 1
             } else {
-                scratch[k] = data[i]
+                scratch[k] = wi
                 i = i + 1
             }
             k = k + 1
@@ -416,6 +436,78 @@ fn mergeRunInt(data: *int, scratch: *int, lo: int, mid: int, hi: int) {
             j = j + 1
             k = k + 1
         }
+    }
+}
+
+/// LSD radix sort over tagged int slots. Each pass is stable, so equal keys
+/// keep their input order; for scalar ints equal keys are indistinguishable,
+/// which is why the result matches the stable merge sort. `flip` XORs the
+/// sign bit so negative values order before non-negative ones; `passes` is
+/// one 8-bit digit per pass, sized from the largest key when every key is
+/// non-negative. The raw scratch buffer is a complete alternate array because
+/// tagged slots hold no references.
+fn radixSortTagged(data: *int, scratch: *int, n: int, passes: int, flip: bool) {
+    unsafe {
+        let counts = abiRawAlloc(256 * 8) as *int
+        var src = data
+        var dst = scratch
+        var pass = 0
+        while (pass < passes) {
+            let shift = pass * 8
+            var c = 0
+            while (c < 256) {
+                counts[c] = 0
+                c = c + 1
+            }
+            var i = 0
+            if (flip) {
+                while (i < n) {
+                    let d = ((src[i] ^ SIGN_BIT) >> shift) & 255
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            } else {
+                while (i < n) {
+                    let d = (src[i] >> shift) & 255
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            }
+            var sum = 0
+            c = 0
+            while (c < 256) {
+                let t = counts[c]
+                counts[c] = sum
+                sum = sum + t
+                c = c + 1
+            }
+            i = 0
+            if (flip) {
+                while (i < n) {
+                    let w = src[i]
+                    let d = ((w ^ SIGN_BIT) >> shift) & 255
+                    dst[counts[d]] = w
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            } else {
+                while (i < n) {
+                    let w = src[i]
+                    let d = (w >> shift) & 255
+                    dst[counts[d]] = w
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            }
+            let t = src
+            src = dst
+            dst = t
+            pass = pass + 1
+        }
+        if ((src as int) != (data as int)) {
+            memcpy(data, src, n * 8)
+        }
+        abiRawFree(counts as int)
     }
 }
 
@@ -467,6 +559,48 @@ fn abiListSort(list: *int, kind: int) {
         }
         var data = list[DATA_WORD] as *int
         var scratch = abiRawAlloc(n * 8) as *int
+        if (kind == SORT_INT) {
+            // Tagged slots hold no references, so the raw scratch can serve as
+            // a complete alternate buffer for an LSD radix sort. One scan
+            // finds the key range and rejects a boxed value (an out-of-window
+            // int), whose pointer must stay visible to the collector.
+            var allTagged = true
+            var minWord = data[0]
+            var maxWord = data[0]
+            var s = 0
+            while (s < n) {
+                let w = data[s]
+                if ((w & 1) == 0) {
+                    allTagged = false
+                    break
+                }
+                if (w < minWord) {
+                    minWord = w
+                }
+                if (w > maxWord) {
+                    maxWord = w
+                }
+                s = s + 1
+            }
+            if (allTagged) {
+                // A negative tagged word flips the top bit, so the pass that
+                // orders negatives before non-negatives is the last one: an
+                // array holding any negative needs all eight bytes covered.
+                var passes = 1
+                if (minWord < 0) {
+                    passes = 8
+                } else {
+                    var limit = 256
+                    while (passes < 8 && maxWord >= limit) {
+                        passes = passes + 1
+                        limit = limit * 256
+                    }
+                }
+                radixSortTagged(data, scratch, n, passes, minWord < 0)
+                abiRawFree(scratch as int)
+                return
+            }
+        }
         var width = 1
         while (width < n) {
             var i = 0

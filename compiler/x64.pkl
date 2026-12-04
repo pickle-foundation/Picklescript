@@ -4,6 +4,7 @@ import { Diagnostic, DiagnosticSink, Span } from compiler.diag
 import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
 import { optimizeModule } from compiler.irop
 import { sliceRange } from std.text.format
+import { SMALL_BOX_CAP } from runtime.abi_box
 
 const SHADOW_HEADER_BYTES: int = 16
 const CELL_BYTES: int = 8
@@ -975,11 +976,13 @@ class FnPlan {
     /// body. Slot -> register number.
     var slotReg: Map<int, int>
     /// Hot float slots kept in an XMM register for the whole body. Slot -> XMM
-    /// register number. Only populated for functions that emit no call: every
-    /// XMM register is volatile under Win64, so a call would destroy the pin.
-    /// These slots therefore get no stack home at all - the register *is* the
-    /// home, exactly like `slotReg`.
+    /// register number. On Win64 the pin uses a nonvolatile XMM register and
+    /// is saved/restored by the prologue. On SysV all XMM registers are
+    /// volatile, so the pin is flushed to its stack home around calls.
     var floatSlotReg: Map<int, int>
+    /// Win64 save slots for `floatSlotReg`, slot -> K. Empty on SysV, where the
+    /// volatile pin is spilled to the slot's ordinary home instead.
+    var floatPinSave: Map<int, int>
     /// Registers pinned by this function, in save order. Empty for most
     /// functions (the selection is use-count driven).
     var pinRegs: List<int>
@@ -1023,7 +1026,9 @@ class FnPlan {
     }
 
     fn slotHome(s: int) -> int? {
-        if (this.slotReg.has(s) || this.floatSlotReg.has(s)) {
+        // Integer pins have no stack home. Float pins do: their home is the
+        // spill target around calls.
+        if (this.slotReg.has(s)) {
             none
         } else if (s < len(this.slotCell) && this.slotCell[s] >= 0) {
             return this.shadowBytes - SHADOW_HEADER_BYTES - CELL_BYTES * this.slotCell[s]
@@ -1053,6 +1058,114 @@ fn defTy(types: Map<int, IrTy>, v: int) -> IrTy {
     }
 }
 
+class TyDef {
+    var d: int
+    var ty: IrTy
+
+    constructor(d: int, ty: IrTy) {
+        this.d = d
+        this.ty = ty
+    }
+}
+
+/// Result temp and type of one instruction, or `none` when it defines nothing.
+fn insTyDef(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, ins: IrInstr) -> TyDef? {
+    match (ins) {
+        case IrInstr.Const(d, cst) -> {
+            return TyDef(d, constTy(cst))
+        }
+        case IrInstr.UnOp(d, op, v) -> {
+            if (op == IrUnOp.Not) {
+                return TyDef(d, IrTy.Bool)
+            }
+            return TyDef(d, defTy(types, v))
+        }
+        case IrInstr.BinOp(d, op, a, _) -> {
+            if (isCmp(op)) {
+                return TyDef(d, IrTy.Bool)
+            }
+            return TyDef(d, defTy(types, a))
+        }
+        case IrInstr.Copy(d, v) -> {
+            return TyDef(d, defTy(types, v))
+        }
+        case IrInstr.Itof(d, _) -> {
+            return TyDef(d, IrTy.Float)
+        }
+        case IrInstr.Ftoi(d, _) -> {
+            return TyDef(d, IrTy.Int)
+        }
+        case IrInstr.Chartoi(d, _) -> {
+            return TyDef(d, IrTy.Int)
+        }
+        case IrInstr.Itochar(d, _) -> {
+            return TyDef(d, IrTy.Char)
+        }
+        case IrInstr.LoadSlot(d, s) -> {
+            return TyDef(d, fun.slots[s])
+        }
+        case IrInstr.LocalAddr(d, _) -> {
+            return TyDef(d, IrTy.Int)
+        }
+        case IrInstr.GlobalAddr(d, _) -> {
+            return TyDef(d, IrTy.Int)
+        }
+        case IrInstr.LoadGlobal(d, _, ty) -> {
+            return TyDef(d, ty)
+        }
+        case IrInstr.LoadRaw(d, _, ty) -> {
+            return TyDef(d, ty)
+        }
+        case IrInstr.Call(d, callee, _) -> {
+            match (d) {
+                case some(dd) -> {
+                    return TyDef(dd, callRet(m, callee))
+                }
+                case none -> {}
+            }
+            return none
+        }
+        case IrInstr.CallInd(d, _, _, ret, _) -> {
+            match (d) {
+                case some(dd) -> {
+                    return TyDef(dd, ret)
+                }
+                case none -> {}
+            }
+            return none
+        }
+        case _ -> {}
+    }
+    none
+}
+
+/// Infer every temp type to a fixed point. Instructions are normally in
+/// definition order, but the loop-invariant pass appends its preheaders at the
+/// end of the block list, so a hoisted float constant can be defined after the
+/// arithmetic that reads it. A single forward scan would type those readers as
+/// pointers and lower float math as integer math.
+fn inferTypes(m: IrModule, fun: IrFunc) -> Map<int, IrTy> {
+    var types: Map<int, IrTy> = {0: IrTy.Unit}
+    types.remove(0)
+    var pass = 0
+    var changed = true
+    while (changed && pass < 256) {
+        changed = false
+        for (blk in fun.blocks) {
+            for (ins in blk.instrs) {
+                if (let some(td) = insTyDef(m, fun, types, ins)) {
+                    if (!types.has(td.d) || types[td.d] != td.ty) {
+                        types[td.d] = td.ty
+                        changed = true
+                    }
+                }
+            }
+        }
+        pass = pass + 1
+    }
+    types
+}
+
 /// Registers eligible for slot pinning, in preference order. All of them are
 /// callee-saved under the Win64 ABI, so a pinned value survives every call the
 /// emitter emits (including into the runtime, which follows the same ABI). The
@@ -1063,19 +1176,30 @@ const PIN_REG_2: int = 7
 const PIN_REG_3: int = 12
 const PIN_REG_4: int = 13
 const PIN_REG_5: int = 14
-const MAX_PINS: int = 6
-/// Float pins use xmm2..xmm5. All four are volatile under Win64, which is fine
-/// because the selection only ever fires for functions whose body emits no
-/// call; xmm0/xmm1 stay the emitter's scratch pair, so a pinned register is
-/// never implicitly clobbered by a lowering sequence.
+const PIN_REG_6: int = 15
+const MAX_PINS: int = 7
+/// Float pins use xmm6..xmm9 on Win64, where the ABI makes them nonvolatile:
+/// a pinned local survives every call without a spill. SysV x86-64 has no
+/// nonvolatile XMM registers, so it keeps the volatile xmm2..xmm5 pins and
+/// writes them to their homes around calls.
 const MAX_FLOAT_PINS: int = 4
-fn floatPinRegAt(j: int) -> int {
-    return 2 + j
+fn floatPinRegAt(j: int, sysv: bool) -> int {
+    if (sysv) {
+        return 2 + j
+    }
+    6 + j
 }
 /// A slot has to be touched at least this many times before the prologue save
 /// and the one-instruction restore at the return are worth the register. Two
 /// uses already break even, but three keeps short leaf helpers untouched.
 const PIN_MIN_USES: int = 3
+/// Pinning a managed pointer keeps its only copy in a callee-saved register.
+/// This is sound in a frame-free function for the same reason its managed
+/// stack homes are: no collection can walk this frame, so a live object must
+/// already be reachable from a caller that has a registered frame. The pin is
+/// callee-saved, so a non-collecting call preserves it. Functions that can
+/// collect never take this path, and their managed slots keep shadow cells.
+const PIN_MANAGED_LEAF: bool = true
 
 fn pinRegAt(j: int, sysv: bool) -> int {
     if (sysv) {
@@ -1099,6 +1223,7 @@ fn pinRegAt(j: int, sysv: bool) -> int {
             case 3 -> PIN_REG_3
             case 4 -> PIN_REG_4
             case 5 -> PIN_REG_5
+            case 6 -> PIN_REG_6
             case _ -> 15
         }
     }
@@ -1160,6 +1285,55 @@ fn countInstrUses(uses: Map<int, int>, ins: IrInstr) {
             bumpTempUses(uses, fnAddr)
             for (a in args) {
                 bumpTempUses(uses, a)
+            }
+        }
+    }
+}
+
+/// One read consumed. Counts never go below zero: `a == b` bumps the same
+/// temp twice, and the matching spend may see the two reads on either side of
+/// the zero boundary.
+fn spendTempUse(left: Map<int, int>, t: int) {
+    let n = tempUseCount(left, t)
+    if (n > 0) {
+        left[t] = n - 1
+    }
+}
+
+/// Mirror of `countInstrUses` for the emitter's running read counter.
+fn spendInstrUses(left: Map<int, int>, ins: IrInstr) {
+    match (ins) {
+        case IrInstr.Const(d, cst) -> {}
+        case IrInstr.UnOp(d, op, v) -> spendTempUse(left, v)
+        case IrInstr.BinOp(d, op, a, b) -> {
+            spendTempUse(left, a)
+            spendTempUse(left, b)
+        }
+        case IrInstr.Copy(d, v) -> spendTempUse(left, v)
+        case IrInstr.Itof(d, v) -> spendTempUse(left, v)
+        case IrInstr.Ftoi(d, v) -> spendTempUse(left, v)
+        case IrInstr.Chartoi(d, v) -> spendTempUse(left, v)
+        case IrInstr.Itochar(d, v) -> spendTempUse(left, v)
+        case IrInstr.LoadSlot(d, s) -> {}
+        case IrInstr.StoreSlot(s, v) -> spendTempUse(left, v)
+        case IrInstr.LocalAddr(d, s) -> {}
+        case IrInstr.LoadRaw(d, addr, ty) -> spendTempUse(left, addr)
+        case IrInstr.StoreRaw(addr, v, ty) -> {
+            spendTempUse(left, addr)
+            spendTempUse(left, v)
+        }
+        case IrInstr.GlobalAddr(d, id) -> {}
+        case IrInstr.LoadGlobal(d, id, ty) -> {}
+        case IrInstr.StoreGlobal(id, v, ty) -> spendTempUse(left, v)
+        case IrInstr.Call(d, callee, args) -> {
+            for (a in args) {
+                spendTempUse(left, a)
+            }
+        }
+        case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+            spendTempUse(left, fnAddr)
+            for (a in args) {
+                spendTempUse(left, a)
             }
         }
     }
@@ -1266,7 +1440,9 @@ fn externMayCollect(sym: string) -> bool {
         || sym == "pickle_enum_tag" || sym == "pickle_enum_field"
         || sym == "pickle_enum_set_field"
         || sym == "pickle_enum_eq" || sym == "pickle_union_eq"
-        || sym == "pickle_class_is" || sym == "pickle_int_pow"
+        || sym == "pickle_class_is" || sym == "pickle_class_is_exact"
+        || sym == "pickle_iface_method" || sym == "pickle_iface_cast"
+        || sym == "pickle_int_pow"
         // Fatal panic paths never return to the caller: they write stderr and
         // exit the process. A function whose only collecting-looking call is a
         // panic therefore has no live root to protect across it, and the cold
@@ -2161,8 +2337,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
         slotK.push(0)
         i = i + 1
     }
-    var types = {0: IrTy.Unit}
-    types.remove(0)
+    var types = inferTypes(m, fun)
     var constVals = {0: 0}
     constVals.remove(0)
     var tempUses = {0: 0}
@@ -2338,37 +2513,23 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
     }
     var tempK = {0: 0}
     tempK.remove(0)
-    i = 0
-    while (i < len(fun.slots)) {
-        if (isManaged(fun.slots[i])) {
-            slotCell[i] = ncells
-            ncells = ncells + 1
-        }
-        i = i + 1
-    }
-    for (t in allTemps) {
-        if (!constVals.has(t) && isManaged(types[t])) {
-            tempCell[t] = ncells
-            ncells = ncells + 1
-        }
-    }
-    let shadowBytes = SHADOW_HEADER_BYTES + CELL_BYTES * ncells
-    // A frame is needed only when a collection can see a live managed home.
-    // The allocation helpers and scalar-only constructors have none: their only
-    // managed value is the object the collecting call just returned, and the
-    // register path pins that object for the cycle it triggers.
-    let shadowed = ncells > 0 && mayGC.has(fun.symbol) && !isShadowApiFn(fun.name, fun.symbol)
-        && needsShadowFrame(m, fun, mayGC, tempCell, slotCell)
-    // Pick the hot scalar slots to keep in registers. Int and Char only: both
-    // are 4/8-byte values every candidate register can encode directly, while a
-    // `bool` slot is one byte and byte registers 4..7 need a REX prefix to mean
-    // sil/dil rather than ah/bh. Float would need an XMM register. Ties break on
-    // the lower slot index so the choice is deterministic.
+    // Pick the hot slots to keep in registers. Int and Char are always
+    // eligible: both are 4/8-byte values every candidate register can encode
+    // directly, while a `bool` slot is one byte and byte registers 4..7 need a
+    // REX prefix to mean sil/dil rather than ah/bh. Float would need an XMM
+    // register. Managed pointers join them only in a function that cannot
+    // collect: the collector never needs to see their homes, and the pins are
+    // callee-saved, so a non-collecting call still preserves them. Ties break
+    // on the lower slot index so the choice is deterministic.
     var cand: List<int> = []
     i = 0
     while (i < len(fun.slots)) {
         let ty = fun.slots[i]
-        if (!addressTaken.has(i) && (ty == IrTy.Int || ty == IrTy.Char)
+        var eligible = ty == IrTy.Int || ty == IrTy.Char
+        if (!eligible && !mayGC.has(fun.symbol) && PIN_MANAGED_LEAF) {
+            eligible = ty == IrTy.Ptr || ty == IrTy.Str
+        }
+        if (!addressTaken.has(i) && eligible
             && slotUseCount(slotUses, i) >= PIN_MIN_USES) {
             cand.push(i)
             }
@@ -2408,80 +2569,69 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
             pinRegs.push(rg)
         }
     }
-    // Float pins: only when the body cannot emit a call. `exp`, the benchmark's
-    // hot Taylor loop, reads and writes nothing but float locals, and keeping
-    // them in XMM registers removes the memory round trip that otherwise sits
-    // on the `mulsd`/`divsd` dependency chain on every iteration.
-    var emitsCall = fun.symbol == ENTRY_SYMBOL
-    if (shadowed) {
-        // The prologue/return shadow push calls clobber every volatile XMM
-        // register, so a float pin could not survive them either.
-        emitsCall = true
+    i = 0
+    while (i < len(fun.slots)) {
+        if (isManaged(fun.slots[i]) && !slotReg.has(i)) {
+            slotCell[i] = ncells
+            ncells = ncells + 1
+        }
+        i = i + 1
     }
-    for (blk in fun.blocks) {
-        for (ins in blk.instrs) {
-            match (ins) {
-                case IrInstr.Call(_, _, _) -> emitsCall = true
-                case IrInstr.CallInd(_, _, _, _, _) -> emitsCall = true
-                case IrInstr.BinOp(_, op, a, _) -> {
-                    // Float modulo lowers to a call to `pickle_fmod`.
-                    if (op == IrBinOp.Mod && isFloatTy(defTy(types, a))) {
-                        emitsCall = true
-                    }
-                }
-                case _ -> {}
-            }
+    for (t in allTemps) {
+        if (!constVals.has(t) && isManaged(types[t])) {
+            tempCell[t] = ncells
+            ncells = ncells + 1
         }
     }
-    // Seeding more than one float parameter would let an earlier pin overwrite
-    // an incoming xmm2/xmm3 argument before `seedParams` has spilled it. A
-    // single float parameter is safe: its own move either is a no-op or happens
-    // before any other pin is seeded.
-    var floatParams = 0
-    for (p in fun.params) {
-        if (isFloatTy(p.ty)) {
-            floatParams = floatParams + 1
-        }
-    }
+    let shadowBytes = SHADOW_HEADER_BYTES + CELL_BYTES * ncells
+    // A frame is needed only when a collection can see a live managed home.
+    // The allocation helpers and scalar-only constructors have none: their only
+    // managed value is the object the collecting call just returned, and the
+    // register path pins that object for the cycle it triggers.
+    let shadowed = ncells > 0 && mayGC.has(fun.symbol) && !isShadowApiFn(fun.name, fun.symbol)
+        && needsShadowFrame(m, fun, mayGC, tempCell, slotCell)
+    // Float pins: a pinned local's home stays in its XMM register and is only
+    // flushed around calls, where every volatile XMM is clobbered. The hot
+    // arithmetic loops read and write nothing but float locals, and keeping
+    // them in registers removes the memory round trip that otherwise sits on
+    // the `mulsd`/`divsd` dependency chain on every iteration.
     var floatSlotReg = {0: 0}
     floatSlotReg.remove(0)
-    if (!emitsCall && floatParams <= 1) {
-        var fcand: List<int> = []
-        i = 0
-        while (i < len(fun.slots)) {
-            if (!(addressTaken.has(i) && addressTaken[i]) && isFloatTy(fun.slots[i])
-                && slotUseCount(slotUses, i) >= PIN_MIN_USES) {
-                fcand.push(i)
-                }
-            i = i + 1
-        }
-        var fpinSet: List<bool> = []
-        for (f in fcand) {
-            fpinSet.push(false)
-        }
-        var fpicking = true
-        var fpins = 0
-        while (fpicking && fpins < MAX_FLOAT_PINS) {
-            var fbest = 0 - 1
-            var fbestUses = 0
-            var fk = 0
-            while (fk < len(fcand)) {
-                if (!fpinSet[fk]) {
-                    let u = slotUseCount(slotUses, fcand[fk])
-                    if (fbest < 0 || u > fbestUses) {
-                        fbest = fk
-                        fbestUses = u
-                    }
-                }
-                fk = fk + 1
+    var fcand: List<int> = []
+    i = 0
+    while (i < len(fun.slots)) {
+        if (!(addressTaken.has(i) && addressTaken[i]) && isFloatTy(fun.slots[i])
+            && slotUseCount(slotUses, i) >= PIN_MIN_USES) {
+            fcand.push(i)
             }
-            if (fbest < 0) {
-                fpicking = false
-            } else {
-                fpinSet[fbest] = true
-                floatSlotReg[fcand[fbest]] = floatPinRegAt(fpins)
-                fpins = fpins + 1
+        i = i + 1
+    }
+    var fpinSet: List<bool> = []
+    for (f in fcand) {
+        fpinSet.push(false)
+    }
+    var fpicking = true
+    var fpins = 0
+    while (fpicking && fpins < MAX_FLOAT_PINS) {
+        var fbest = 0 - 1
+        var fbestUses = 0
+        var fk = 0
+        while (fk < len(fcand)) {
+            if (!fpinSet[fk]) {
+                let u = slotUseCount(slotUses, fcand[fk])
+                if (fbest < 0 || u > fbestUses) {
+                    fbest = fk
+                    fbestUses = u
+                }
             }
+            fk = fk + 1
+        }
+        if (fbest < 0) {
+            fpicking = false
+        } else {
+            fpinSet[fbest] = true
+            floatSlotReg[fcand[fbest]] = floatPinRegAt(fpins, sysv)
+            fpins = fpins + 1
         }
     }
     // The shadow frame occupies K in [0, shadowBytes]: `prev` sits at exactly
@@ -2499,7 +2649,10 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
     var firstK = true
     i = 0
     while (i < len(fun.slots)) {
-        if (!isManaged(fun.slots[i]) && !slotReg.has(i) && !floatSlotReg.has(i)) {
+        // Float-pinned slots keep a stack home as their spill target: a call
+        // clobbers every volatile XMM register. Integer pins live in
+        // nonvolatile registers and survive calls, so they need no home.
+        if (!isManaged(fun.slots[i]) && !slotReg.has(i)) {
             let k = alignK(used + (if (firstK) { 0 } else { tyBytes(fun.slots[i]) }), tyBytes(fun.slots[i]))
             slotK[i] = k
             used = k
@@ -2524,17 +2677,33 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
     if (pinBytes > 0) {
         used = used + pinBytes + 8
     }
+    // Win64 float pins live in nonvolatile XMM registers, so the prologue has
+    // to save the caller's values. SysV pins are volatile and spill to the
+    // slot's ordinary home, which is already reserved above.
+    var floatPinSave = {0: 0}
+    floatPinSave.remove(0)
+    let floatSaveBytes = if (sysv) { 0 } else { 8 * len(floatSlotReg) }
+    if (floatSaveBytes > 0) {
+        used = used + floatSaveBytes + 8
+    }
     totalK = alignK(used, 16)
     var j0 = 0
     while (j0 < len(pinRegs)) {
         pinK.push(totalK - 8 * (j0 + 1))
         j0 = j0 + 1
     }
+    var jf = 0
+    let fslots = floatSlotReg.keys()
+    while (jf < len(fslots)) {
+        floatPinSave[fslots[jf]] = totalK - 8 * (len(pinRegs) + 1 + jf)
+        jf = jf + 1
+    }
     var plan = FnPlan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals, slotReg, pinRegs, pinK, tempUses)
     // Assigned after construction: the seed-built backend drops the 15th
     // constructor argument, leaving a null map behind. `floatSlotReg` is a
     // plain field, so a post-hoc store is equivalent.
     plan.floatSlotReg = floatSlotReg
+    plan.floatPinSave = floatPinSave
     plan
 }
 
@@ -2592,6 +2761,16 @@ class X64Emitter {
     var pendT: int
     var pendK: int
     var pendW: int
+    /// A deferred scalar that could not be consumed by the next instruction
+    /// but does not have to be stored yet: its value waits in r11 while pure
+    /// inline helpers (list reads, unboxing) run. `carryT` is the temp, `carryK`
+    /// its unwritten home, `carryW` the width r11 holds. This is what keeps an
+    /// accumulator out of memory between two list reads. r11 is caller-saved
+    /// and every non-inlined call flushes the carry first, so the value never
+    /// has to survive a real call.
+    var carryT: int
+    var carryW: int
+    var carryK: int
     /// Compare/branch fusion for the current block: when `fuseCc >= 0`, the
     /// block's trailing comparison `fuseA op fuseB` is emitted as `cmp`+`jcc`
     /// inside `lowerTerm` instead of a setcc/store. `fuseImm` says the right
@@ -2621,12 +2800,25 @@ class X64Emitter {
     /// read it without a copy.
     var aliasXmm: Map<int, int>
     var aliasXSlot: Map<int, int>
-    /// Temp ids whose value a float-producing instruction left in xmm0/xmm1, or
-    /// -1. Like `raxT`/`rcxT` this is a redundant copy: every float result is
-    /// still written to its home, so a miss (or a cleared entry) just reloads.
-    /// It exists to keep `mulsd` -> `divsd` chains out of memory.
-    var fx0: int
-    var fx1: int
+    /// Id of the block currently being lowered. `flushPend` uses it to tell a
+    /// same-block consumer (the value is still in rax) from a read on another
+    /// path or on the next loop iteration, which needs the home written.
+    var curBlock: int
+    /// Remaining reads for each temp, decremented as instructions are lowered.
+    /// A pin alias with no reads left is dead: storing it to its home before a
+    /// store to the pinned slot is pure work, and the hot loops reload that
+    /// value into the pin right after anyway.
+    var tmpLeft: Map<int, int>
+    /// Temp ids whose value lives in xmm0..xmm5, or -1. Like `raxT`/`rcxT`
+    /// these are redundant copies: `fxK[reg]` is the home slot when the copy
+    /// was never written back, or -1 when the home is current, so a miss (or a
+    /// cleared entry) just reloads. xmm0/xmm1 are the scratch pair every
+    /// lowering uses; xmm2..xmm5 hold intermediates when the function has no
+    /// float pin occupying them.
+    var fxT: List<int>
+    var fxK: List<int>
+    /// Cache registers not claimed by `floatSlotReg` pins.
+    var fxSpare: List<int>
     /// `pickle_str_concat` results whose first argument the backend may pass to
     /// `pickle_str_append_owned` instead. Keyed by the call's destination temp;
     /// `analyzeAppendOwned` only lists calls where the function provably owns
@@ -2668,6 +2860,9 @@ class X64Emitter {
         this.pendT = 0 - 1
         this.pendK = 0
         this.pendW = 0
+        this.carryT = 0 - 1
+        this.carryW = 0
+        this.carryK = 0
         this.fuseCc = 0 - 1
         this.fuseA = 0
         this.fuseB = 0
@@ -2685,8 +2880,32 @@ class X64Emitter {
         this.aliasXmm.remove(0)
         this.aliasXSlot = {0: 0}
         this.aliasXSlot.remove(0)
-        this.fx0 = 0 - 1
-        this.fx1 = 0 - 1
+        // A private decrementing copy: plan.tempUses stays the static count the
+        // deferral decisions use.
+        this.tmpLeft = {0: 0}
+        this.tmpLeft.remove(0)
+        this.curBlock = 0
+        let tls = this.plan.tempUses.keys()
+        for (t in tls) {
+            this.tmpLeft[t] = this.plan.tempUses[t]
+        }
+        this.fxT = [0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1]
+        this.fxK = [0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1]
+        this.fxSpare = []
+        var fr = 2
+        while (fr < 6) {
+            var taken = false
+            let pins = this.plan.floatSlotReg.keys()
+            for (s in pins) {
+                if (this.plan.floatSlotReg[s] == fr) {
+                    taken = true
+                }
+            }
+            if (!taken) {
+                this.fxSpare.push(fr)
+            }
+            fr = fr + 1
+        }
     }
 
     fn fail(msg: string) {
@@ -2726,7 +2945,7 @@ class X64Emitter {
         match (this.plan.tempHome(t)) {
             case some(k) -> k
             case none -> {
-                this.fail("unplanned temp t" + str(t))
+                this.fail("unplanned temp t" + str(t) + " in " + this.fun.name)
                 0
             }
         }
@@ -2763,9 +2982,37 @@ class X64Emitter {
             this.pendT = 0 - 1
         }
         if (reg == 0 && this.raxT == t && this.raxW == w) {
+            if (t == this.carryT) {
+                this.carryT = 0 - 1
+            }
             return
         }
         if (reg == 1 && this.rcxT == t && this.rcxW == w) {
+            if (t == this.carryT) {
+                this.carryT = 0 - 1
+            }
+            return
+        }
+        // The value was parked in r11 instead of being stored; consume it
+        // here. A pending result still in rax would be lost by the move into
+        // rax, so materialise it first.
+        if (t == this.carryT && w == this.carryW) {
+            if (reg == 0 && this.pendT >= 0) {
+                this.cb.st(0, this.pendW, this.pendK)
+                this.pendT = 0 - 1
+            }
+            this.carryT = 0 - 1
+            if (reg == 0) {
+                this.cb.movRR(0, 11, w)
+                this.raxT = t
+                this.raxW = w
+            } else if (reg == 1) {
+                this.cb.movRR(1, 11, w)
+                this.rcxT = t
+                this.rcxW = w
+            } else {
+                this.cb.movRR(reg, 11, w)
+            }
             return
         }
         if (this.plan.constVals.has(t)) {
@@ -2858,6 +3105,9 @@ class X64Emitter {
         // deferred home write is still safe to drop or flush later.
         if (t == this.pendT) {
             if (this.pendW == 64) {
+                if (reg < 2) {
+                    this.noteOverwriteFx(reg)
+                }
                 this.cb.movqXmmRax(reg)
                 if (reg < 2) {
                     this.setFx(reg, t)
@@ -2872,48 +3122,51 @@ class X64Emitter {
         if (this.aliasXmm.has(t)) {
             let ar = this.aliasXmm[t]
             if (ar != reg) {
-                if (reg < 2) {
-                    this.dropFxReg(reg)
-                }
+                this.dropFxReg(reg)
                 this.cb.movsdRR(reg, ar)
+            } else if (reg < 2) {
+                // The pin already holds the value; any cache entry for this
+                // register described a different value and must not be
+                // written back.
+                this.noteOverwriteFx(reg)
             }
             if (reg < 2) {
                 this.setFx(reg, t)
             }
             return
         }
-        if (reg >= 2) {
-            // A pin destination reads the producer's result straight out of the
-            // scratch register that still holds it. Without this, every float
-            // pin store reloads the home the producer just wrote, putting a
-            // store-to-load-forwarding round trip on the loop's critical path
-            // (the `exp` Taylor loop measured ~25 cycles/iteration instead of
-            // the ~19 the arithmetic allows).
-            if (this.fx0 == t) {
-                this.cb.movsdRR(reg, 0)
-                return
-            }
-            if (this.fx1 == t) {
-                this.cb.movsdRR(reg, 1)
-                return
-            }
+        if (this.fxOf(reg) == t) {
+            return
         }
-        if (reg < 2) {
-            if (this.fxOf(reg) == t) {
-                return
-            }
-            // Serve the other scratch register before touching memory: a
-            // `mulsd` result feeding a `divsd` whose divisor was already
-            // converted stays entirely in registers.
-            let other = 1 - reg
-            if (this.fxOf(other) == t) {
-                this.dropFxReg(reg)
-                this.cb.movsdRR(reg, other)
-                this.setFx(reg, t)
-                return
-            }
-            // An unrelated tracked value is only a copy; the home is current.
+        // Serve a copy from any cache register, including the extra spares.
+        let src = this.fxFind(t)
+        if (src >= 0) {
+            let k = this.fxK[src]
             this.dropFxReg(reg)
+            this.cb.movsdRR(reg, src)
+            this.fxT[src] = 0 - 1
+            this.fxK[src] = 0 - 1
+            if (reg < 6) {
+                this.fxT[reg] = t
+                this.fxK[reg] = k
+            }
+            return
+        }
+        // Not cached anywhere. Preserve a deferred value in the target by
+        // parking it in a spare; the target is then free for the load.
+        if (reg < 2) {
+            if (this.fxK[reg] >= 0) {
+                this.parkFxReg(reg)
+            }
+        } else if (reg < 6 && this.fxK[reg] >= 0) {
+            this.flushFxReg(reg)
+        }
+        // Whatever the register held is gone, including a copy whose home was
+        // already current. Leaving `fxT[reg]` naming it would let `fxFind`
+        // serve the new bits for the old temp.
+        if (reg < 6) {
+            this.fxT[reg] = 0 - 1
+            this.fxK[reg] = 0 - 1
         }
         if (this.plan.constVals.has(t)) {
             this.cb.movabsImm(11, this.plan.constVals[t])
@@ -2942,12 +3195,164 @@ class X64Emitter {
     }
 
     /// Emit the deferred home write, if any. Always safe: it does not change
-    /// rax, so the forwarding entry stays valid.
+    /// rax, so the forwarding entry stays valid. The write is skipped only when
+    /// the temp has no reads left *and* no other block reads it: a value that a
+    /// loop header reloads on the next iteration still needs its home even
+    /// though the static read count was already spent in linear lowering order.
     fn flushPend() {
         if (this.pendT >= 0) {
             this.cb.st(0, this.pendW, this.pendK)
             this.pendT = 0 - 1
         }
+    }
+
+    /// Write the carried value back to its home and forget it.
+    fn flushCarry() {
+        if (this.carryT >= 0) {
+            this.cb.st(11, this.carryW, this.carryK)
+            this.carryT = 0 - 1
+        }
+    }
+
+    /// A scalar temp that may travel in r11. Managed pointers are excluded:
+    /// their home is the collector's only view of them, so the home must be
+    /// written before anything that could collect.
+    fn canCarry(t: int) -> bool {
+        let ty = this.typeOfT(t)
+        return ty == IrTy.Int || ty == IrTy.Char || ty == IrTy.Bool
+    }
+
+    /// Inline helpers whose body is pure loads/stores/arithmetic and never
+    /// touches r11 or emits a call. A carried scalar survives them untouched.
+    fn carriesAcross(sym: string) -> bool {
+        return sym == "pickle_list_get"
+            || sym == "pickle_unbox_i64" || sym == "pickle_unbox_char"
+            || sym == "pickle_unbox_bool" || sym == "pickle_unbox_f64"
+            || sym == "pickle_obj_slot_get" || sym == "pickle_enum_tag"
+            || sym == "pickle_list_len" || sym == "pickle_str_len"
+            || sym == "pickle_map_len"
+    }
+
+    /// True when `ins` reads the carried temp itself. `loadTmp` then pulls it
+    /// out of r11, so the value must not be flushed beforehand.
+    fn carryUsedBy(ins: IrInstr) -> bool {
+        let t = this.carryT
+        if (t < 0) {
+            return false
+        }
+        let w = this.carryW
+        match (ins) {
+            case IrInstr.BinOp(d, op, a, b) -> {
+                if (isFloatTy(this.typeOfT(a))) {
+                    return false
+                }
+                return (a == t || b == t) && tyWidth(this.typeOfT(a)) == w
+            }
+            case IrInstr.UnOp(d, op, v) -> {
+                if (op == IrUnOp.Neg && isFloatTy(this.typeOfT(v))) {
+                    return false
+                }
+                return v == t && tyWidth(this.typeOfT(v)) == w
+            }
+            case IrInstr.Copy(d, v) -> {
+                return v == t && tyWidth(this.typeOfT(v)) == w
+            }
+            case IrInstr.StoreSlot(s, v) -> {
+                return v == t && tyWidth(this.fun.slots[s]) == w
+            }
+            case IrInstr.StoreRaw(addr, v, ty) -> {
+                return v == t && tyWidth(ty) == w
+            }
+            case IrInstr.LoadRaw(d, addr, ty) -> {
+                return addr == t && w == 64
+            }
+            case IrInstr.Chartoi(d, v) -> {
+                return v == t && w == 32
+            }
+            case IrInstr.Itochar(d, v) -> {
+                return v == t && w == 64
+            }
+            case IrInstr.Call(d, callee, args) -> {
+                match (callee) {
+                    case Callee.Extern(id) -> {
+                        let e = this.m.externs[id]
+                        if (!this.carriesAcross(e.symbol)) {
+                            return false
+                        }
+                        for (a in args) {
+                            if (a == t && tyWidth(this.typeOfT(a)) == w) {
+                                return true
+                            }
+                        }
+                    }
+                    case _ -> {}
+                }
+                return false
+            }
+            case _ -> {
+                return false
+            }
+        }
+    }
+
+    /// True when `ins` can be emitted without disturbing r11, so a carried
+    /// value stays valid across it. Division and float modulo lower through
+    /// r10/r11 or a call, so they always flush.
+    fn carrySurvives(ins: IrInstr) -> bool {
+        match (ins) {
+            case IrInstr.Const(d, c) -> {
+                return this.plan.constVals.has(d)
+            }
+            case IrInstr.BinOp(d, op, a, b) -> {
+                if (isFloatTy(this.typeOfT(a))) {
+                    return false
+                }
+                return !(op == IrBinOp.Div || op == IrBinOp.Mod)
+            }
+            case IrInstr.UnOp(d, op, v) -> {
+                return !(op == IrUnOp.Neg && isFloatTy(this.typeOfT(v)))
+            }
+            case IrInstr.Copy(d, v) -> {
+                return true
+            }
+            case IrInstr.LoadSlot(d, s) -> {
+                return this.plan.slotReg.has(s)
+            }
+            case IrInstr.Call(d, callee, args) -> {
+                match (callee) {
+                    case Callee.Extern(id) -> {
+                        let e = this.m.externs[id]
+                        return this.carriesAcross(e.symbol)
+                    }
+                    case _ -> {
+                        return false
+                    }
+                }
+            }
+            case _ -> {
+                return false
+            }
+        }
+    }
+
+    /// `flushPend`, but a scalar that the next instruction can survive is
+    /// parked in r11 instead of being written to memory. A second parked
+    /// value cannot fit, so the older one is stored first.
+    fn flushPendFor(ins: IrInstr) {
+        if (this.pendT < 0) {
+            return
+        }
+        if (this.carryT < 0 && this.pendW == 64 && this.canCarry(this.pendT)
+            && this.carrySurvives(ins)) {
+            this.cb.movRR(11, 0, 64)
+            this.carryT = this.pendT
+            this.carryW = this.pendW
+            this.carryK = this.pendK
+            this.pendT = 0 - 1
+            return
+        }
+        this.cb.st(0, this.pendW, this.pendK)
+        this.pendT = 0 - 1
     }
 
     fn dropAlias(t: int) {
@@ -2972,41 +3377,170 @@ class X64Emitter {
     fn flushSlotAliases(s: int, keep: int) {
         let ts = this.aliasSlot.keys()
         for (t in ts) {
-            if (t != keep && this.aliasSlot.has(t) && this.aliasSlot[t] == s) {
+            if (t != keep && this.aliasSlot.has(t) && this.aliasSlot[t] == s
+                && tempUseCount(this.tmpLeft, t) > 0) {
                 this.flushAlias(t)
             }
         }
     }
 
-    /// Forget what an XMM register holds. The producing instruction already
-    /// wrote the temp's home, so dropping is always safe - it only costs the
-    /// next consumer a reload.
+    /// Write a cached copy back to its home when the home is stale. Registers
+    /// 6 and above are float pins, never cache entries, and must not index the
+    /// six-entry cache arrays.
+    fn flushFxReg(reg: int) {
+        if (reg < 0 || reg >= 6) {
+            return
+        }
+        let k = this.fxK[reg]
+        if (k >= 0) {
+            this.cb.stsd(reg, k)
+            this.fxK[reg] = 0 - 1
+        }
+    }
+
+    /// Forget what an XMM register holds after preserving a deferred home.
     fn dropFxReg(reg: int) {
-        if (reg == 0) {
-            this.fx0 = 0 - 1
-        } else {
-            this.fx1 = 0 - 1
+        this.flushFxReg(reg)
+        if (reg >= 0 && reg < 6) {
+            this.fxT[reg] = 0 - 1
         }
     }
 
     fn dropFx() {
-        this.fx0 = 0 - 1
-        this.fx1 = 0 - 1
-    }
-
-    fn fxOf(reg: int) -> int {
-        if (reg == 0) {
-            this.fx0
-        } else {
-            this.fx1
+        var i = 0
+        while (i < 6) {
+            this.dropFxReg(i)
+            i = i + 1
         }
     }
 
+    /// Forget every cache entry without writing homes. Only valid after the
+    /// registers are known to be dead or already spilled, which is exactly the
+    /// state a call leaves behind.
+    fn clearFxCache() {
+        var i = 0
+        while (i < 6) {
+            this.fxT[i] = 0 - 1
+            this.fxK[i] = 0 - 1
+            i = i + 1
+        }
+    }
+
+    /// Write every deferred float home, then park the pinned slots in their
+    /// stack homes. A call may clobber every volatile XMM register, so this is
+    /// the state the register file must be in before the `call` encoding.
+    fn callBarrierBefore() {
+        this.dropFx()
+        if (this.sysv) {
+            this.spillFloatPins()
+        }
+    }
+
+    /// Registers that a call may have clobbered hold nothing usable, so drop
+    /// the cache without storing, then restore the pinned slots. Their homes
+    /// were refreshed by `callBarrierBefore`.
+    fn callBarrierAfter() {
+        this.clearFxCache()
+        if (this.sysv) {
+            this.reloadFloatPins()
+        }
+    }
+
+    /// Indirect (IAT) call used by the inline helpers' slow paths. Wraps the
+    /// same XMM barrier as a normal call; the helpers take integer arguments,
+    /// so parking the pins cannot disturb the setup in rcx/rdx/r8.
+    fn callIndirectFx(sym: string) {
+        this.callBarrierBefore()
+        this.cb.movabsReloc(10, sym)
+        this.cb.u8(0x41)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xD2)
+        this.callBarrierAfter()
+    }
+
+    fn fxOf(reg: int) -> int {
+        if (reg >= 0 && reg < 6) {
+            return this.fxT[reg]
+        }
+        return 0 - 1
+    }
+
     fn setFx(reg: int, t: int) {
-        if (reg == 0) {
-            this.fx0 = t
+        if (this.fxT[reg] != t) {
+            this.flushFxReg(reg)
+            this.fxT[reg] = t
+            this.fxK[reg] = 0 - 1
+        }
+    }
+
+    /// The value a lowering just wrote into `reg` replaces whatever it held;
+    /// the old home must NOT be written back because the register no longer
+    /// holds that value.
+    fn noteOverwriteFx(reg: int) {
+        this.fxT[reg] = 0 - 1
+        this.fxK[reg] = 0 - 1
+    }
+
+    fn fxFind(t: int) -> int {
+        var i = 0
+        while (i < 6) {
+            if (this.fxT[i] == t) {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    fn fxFreeSpare() -> int {
+        for (r in this.fxSpare) {
+            if (this.fxT[r] < 0) {
+                return r
+            }
+        }
+        return 0 - 1
+    }
+
+    /// Move a deferred value out of `reg` so the register can be overwritten
+    /// without a store. Falls back to writing the home when every spare is
+    /// occupied.
+    fn parkFxReg(reg: int) {
+        if (this.fxK[reg] < 0) {
+            this.fxT[reg] = 0 - 1
+            return
+        }
+        let f = this.fxFreeSpare()
+        if (f >= 0) {
+            this.cb.movsdRR(f, reg)
+            this.fxT[f] = this.fxT[reg]
+            this.fxK[f] = this.fxK[reg]
+            this.fxT[reg] = 0 - 1
+            this.fxK[reg] = 0 - 1
         } else {
-            this.fx1 = t
+            this.flushFxReg(reg)
+        }
+    }
+
+    /// A float binop leaves its result in xmm0. A single-use temp keeps the
+    /// bits there and skips the store. A multi-use result stores its home
+    /// immediately, then keeps a clean copy in a spare so later uses do not
+    /// reload it.
+    fn putResFloat(d: int, kd: int) {
+        this.noteOverwriteFx(0)
+        if (tempUseCount(this.plan.tempUses, d) == 1) {
+            this.fxT[0] = d
+            this.fxK[0] = kd
+            return
+        }
+        this.cb.stsd(0, kd)
+        let f = this.fxFreeSpare()
+        if (f >= 0) {
+            this.cb.movsdRR(f, 0)
+            this.fxT[f] = d
+            this.fxK[f] = 0 - 1
+        } else {
+            this.fxT[0] = d
+            this.fxK[0] = 0 - 1
         }
     }
 
@@ -3015,11 +3549,39 @@ class X64Emitter {
     fn flushXSlotAliases(s: int) {
         let ts = this.aliasXmm.keys()
         for (t in ts) {
-            if (this.aliasXmm.has(t) && this.aliasXSlot[t] == s) {
+            if (this.aliasXmm.has(t) && this.aliasXSlot[t] == s
+                && tempUseCount(this.tmpLeft, t) > 0) {
                 this.cb.stsd(this.aliasXmm[t], this.kOfTemp(t))
                 this.aliasXmm.remove(t)
                 this.aliasXSlot.remove(t)
             }
+        }
+    }
+
+    /// A call may clobber xmm2..xmm5, so every pin and every temp that still
+    /// names one is written to its home first. Pins are reloaded after the
+    /// call; aliases are dropped and re-created by the next slot read.
+    fn spillFloatPins() {
+        let ts = this.aliasXmm.keys()
+        for (t in ts) {
+            if (this.aliasXmm.has(t)) {
+                this.cb.stsd(this.aliasXmm[t], this.kOfTemp(t))
+            }
+        }
+        this.aliasXmm = {0: 0}
+        this.aliasXmm.remove(0)
+        this.aliasXSlot = {0: 0}
+        this.aliasXSlot.remove(0)
+        let ss = this.plan.floatSlotReg.keys()
+        for (s in ss) {
+            this.cb.stsd(this.plan.floatSlotReg[s], this.kOfSlot(s))
+        }
+    }
+
+    fn reloadFloatPins() {
+        let ss = this.plan.floatSlotReg.keys()
+        for (s in ss) {
+            this.cb.ldsd(this.plan.floatSlotReg[s], this.kOfSlot(s))
         }
     }
 
@@ -3633,7 +4195,7 @@ class X64Emitter {
         this.raxT = 0 - 1
         this.raxW = 0
         this.clobberRcx()
-        this.dropFx()
+        this.callBarrierBefore()
         // cmp dword ptr [rip + pkl_global_gcRequested], 0
         this.cb.u8(0x83)
         this.cb.u8(0x3D)
@@ -3643,6 +4205,10 @@ class X64Emitter {
         this.cb.u8(0x74)
         this.cb.u8(0x05)
         this.cb.callRel32("pickle_gc_poll")
+        // The poll may have clobbered every XMM register. A skipped poll left
+        // them intact, but reloading from the homes the barrier just wrote is
+        // equally valid and keeps one code path.
+        this.callBarrierAfter()
     }
 
     /// True when the body can emit a machine `call`. Four-or-fewer-argument
@@ -3702,6 +4268,12 @@ class X64Emitter {
         while (p < len(this.plan.pinRegs)) {
             this.cb.st(this.plan.pinRegs[p], 64, this.plan.pinK[p])
             p = p + 1
+        }
+        if (!this.sysv) {
+            let fs = this.plan.floatPinSave.keys()
+            for (s in fs) {
+                this.cb.stsd(this.plan.floatSlotReg[s], this.plan.floatPinSave[s])
+            }
         }
         if (this.plan.shadowed) {
             // Zero the cells two at a time with a 16-byte SSE store. Cells are
@@ -3856,16 +4428,15 @@ class X64Emitter {
             let s = locs.stack[i]
             if (isFloatTy(t)) {
                 if (this.plan.floatSlotReg.has(i)) {
-                    // The parameter's home is an XMM register for the whole
-                    // body; move the incoming argument straight into the pin.
-                    let xr = this.plan.floatSlotReg[i]
+                    // The pin is loaded after the prologue's shadow push (which
+                    // clobbers XMM), so the incoming value goes to the slot's
+                    // home first and every pin has a valid home to spill to.
+                    let k = this.kOfSlot(i)
                     if (r >= 0) {
-                        if (xr != r) {
-                            this.cb.movsdRR(xr, r)
-                        }
+                        this.cb.stsd(r, k)
                     } else {
-                        this.cb.ld(11, 64, 0 - (base + 8 * s))
-                        this.cb.movqXmmR11(xr)
+                        this.cb.ld(0, 64, 0 - (base + 8 * s))
+                        this.cb.st(0, 64, k)
                     }
                 } else {
                     let k = this.kOfSlot(i)
@@ -3994,6 +4565,7 @@ class X64Emitter {
                     this.cb.u8(0x57)
                     this.cb.u8(0xC1)
                     this.cb.stsd(0, kd)
+                    this.noteOverwriteFx(0)
                     this.setFx(0, d)
                 } else {
                     let w = tyWidth(this.typeOfT(v))
@@ -4097,9 +4669,9 @@ class X64Emitter {
         let kd = this.kOfTemp(d)
         if (isFloatTy(ta)) {
             if (op == IrBinOp.Mod) {
-                // `pickle_fmod` is a call: it may read every XMM register as
-                // scratch, so drop the copy cache before loading the operands.
-                this.dropFx()
+                // `pickle_fmod` is a call: every XMM register may be read as
+                // scratch, so drop the copy cache and park the pins first.
+                this.callBarrierBefore()
                 this.loadTmpFloat(0, a)
                 this.loadTmpFloat(1, b)
                 this.cb.movabsReloc(10, "pickle_fmod")
@@ -4109,7 +4681,7 @@ class X64Emitter {
                 this.clobberRcx()
                 // The call clobbers rcx: drop the forwarding cache so a later
                 // consumer cannot read the result through a dead register.
-                this.dropFx()
+                this.callBarrierAfter()
                 this.cb.stsd(0, kd)
                 this.setFx(0, d)
             } else if (isCmp(op)) {
@@ -4120,12 +4692,15 @@ class X64Emitter {
             } else {
                 // `b` may already be the tracked value in xmm0 (the divisor
                 // `itof` just produced, for instance). Park it in xmm1 before
-                // `a` claims xmm0; overwriting xmm1 is safe because its home is
-                // always current.
-                if (b != a && this.fx0 == b) {
+                // `a` claims xmm0, moving any deferred home with it.
+                if (b != a && this.fxOf(0) == b) {
+                    let bk = this.fxK[0]
+                    this.dropFxReg(1)
                     this.cb.movsdRR(1, 0)
-                    this.fx1 = b
-                    this.fx0 = 0 - 1
+                    this.fxT[1] = b
+                    this.fxK[1] = bk
+                    this.fxT[0] = 0 - 1
+                    this.fxK[0] = 0 - 1
                 }
                 this.loadTmpFloat(0, a)
                 this.loadTmpFloat(1, b)
@@ -4156,8 +4731,7 @@ class X64Emitter {
                     }
                     case _ -> this.fail("bad float binop")
                 }
-                this.cb.stsd(0, kd)
-                this.setFx(0, d)
+                this.putResFloat(d, kd)
             }
         } else {
             let w = tyWidth(ta)
@@ -4632,32 +5206,31 @@ class X64Emitter {
     fn emitInlineListGet(d: int, listT: int, indexT: int) {
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, indexT)
-        // rax = list[LEN_WORD] (24); if (index >=u len) -> null. The unsigned
-        // compare rejects a negative index too: it reads as a huge value, and
-        // `data[-1]` would alias the capacity word.
-        this.cb.u8(0x48)
-        this.cb.u8(0x8B)
-        this.cb.u8(0x41)
-        this.cb.u8(24)
-        this.cb.u8(0x48)
-        this.cb.u8(0x39)
-        this.cb.u8(0xC2)
-        this.cb.u8(0x73)
-        this.cb.u8(0x0A)
-        // rax = ((*int) list[DATA_WORD])[index]
+        // The hot path falls through: load the data pointer, compare the
+        // index against the length in memory, and jump straight to the
+        // element load. A negative index reads as a huge unsigned value and
+        // lands on the same cold arm as an index past the end. Only the cold
+        // arm pays a jump.
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
         this.cb.u8(40)
         this.cb.u8(0x48)
-        this.cb.u8(0x8B)
+        this.cb.u8(0x3B)
+        this.cb.u8(0x51)
+        this.cb.u8(24)
+        this.cb.u8(0x72)
         this.cb.u8(0x04)
-        this.cb.u8(0xD0)
-        this.cb.u8(0xEB)
-        this.cb.u8(0x02)
         // null:
         this.cb.u8(0x31)
         this.cb.u8(0xC0)
+        this.cb.u8(0xEB)
+        this.cb.u8(0x04)
+        // rax = ((*int) list[DATA_WORD])[index]
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x04)
+        this.cb.u8(0xD0)
         this.putRes(d, 64, this.kOfTemp(d))
     }
 
@@ -4670,22 +5243,20 @@ class X64Emitter {
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, indexT)
         this.loadTmp(8, 64, valT)
-        // rax = list[LEN_WORD] (24); if (index >=u len), return. A negative
-        // index compares as huge, so the unsigned test rejects it as well.
-        this.cb.u8(0x48)
-        this.cb.u8(0x8B)
-        this.cb.u8(0x41)
-        this.cb.u8(24)
-        this.cb.u8(0x48)
-        this.cb.u8(0x39)
-        this.cb.u8(0xC2)
-        this.cb.u8(0x73)
-        this.cb.u8(0x08)
-        // rax = list[DATA_WORD] (40); data[index] = value.
+        // Same shape as the read: the data pointer comes first and the length
+        // check reads memory, so the in-range path is one compare and one
+        // guarded store with no separate length register.
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
         this.cb.u8(40)
+        this.cb.u8(0x48)
+        this.cb.u8(0x3B)
+        this.cb.u8(0x51)
+        this.cb.u8(24)
+        this.cb.u8(0x73)
+        this.cb.u8(0x04)
+        // data[index] = value
         this.cb.u8(0x4C)
         this.cb.u8(0x89)
         this.cb.u8(0x04)
@@ -4751,10 +5322,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(3)
-        this.cb.movabsReloc(10, "pickle_list_set_int")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_list_set_int")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
     }
@@ -4826,10 +5394,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pickle_list_push_int")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_list_push_int")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
     }
@@ -4892,10 +5457,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pickle_list_push")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_list_push")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
     }
@@ -5068,10 +5630,7 @@ class X64Emitter {
         this.cb.u8(0xBA)
         this.cb.u32le(slot)
         this.sysvArgShuffle(3)
-        this.cb.movabsReloc(10, "pickle_obj_slot_set_int")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_obj_slot_set_int")
         this.clobberRcx()
         this.starts[done] = this.cb.size()
     }
@@ -5149,13 +5708,11 @@ class X64Emitter {
         this.cb.u8(0xBA)
         this.cb.u32le(index)
         this.sysvArgShuffle(3)
-        this.cb.movabsReloc(10, "pickle_enum_set_field_int")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_enum_set_field_int")
         this.clobberRcx()
         this.starts[done] = this.cb.size()
     }
+
 
     /// `pickle_enum_tag(obj)` inlined: an immediate enum decodes its tag from
     /// the word itself, a heap enum loads payload word 0 at byte 24.
@@ -5289,10 +5846,7 @@ class X64Emitter {
         this.cb.u8(0xBA)
         this.cb.u32le(count)
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pickle_enum_new")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_enum_new")
         this.clobberRcx()
         this.starts[done] = this.cb.size()
         this.putRes(d, 64, kd)
@@ -5379,10 +5933,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pickle_enum_new_int")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_enum_new_int")
         this.clobberRcx()
         this.starts[done] = this.cb.size()
         this.putRes(d, 64, kd)
@@ -5478,10 +6029,7 @@ class X64Emitter {
         this.cb.u8(0xBA)
         this.cb.u32le(count)
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pickle_class_new")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_class_new")
         this.clobberRcx()
         this.starts[done] = this.cb.size()
         this.putRes(d, 64, kd)
@@ -5525,10 +6073,7 @@ class X64Emitter {
         this.cb.u8(0xBA)
         this.cb.u32le(cid)
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pickle_class_is")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_class_is")
         this.clobberRcx()
         this.emitJmp(done)
         this.starts[isFalse] = this.cb.size()
@@ -5538,6 +6083,98 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[isTrue] = this.cb.size()
         // mov eax, 1
+        this.cb.u8(0xB8)
+        this.cb.u32le(1)
+        this.starts[done] = this.cb.size()
+        this.putRes(d, 8, kd)
+    }
+
+    /// `pickle_class_is_exact(obj, cid)` inlined for a constant, non-negative
+    /// class id. Interface dispatch only needs the concrete-id hit: anything
+    /// else falls through to the runtime `pickle_iface_method` walk, which
+    /// handles descendants. One compare and one `sete`, no runtime call.
+    fn emitInlineClassIsExact(d: int, objT: int, cid: int) {
+        let kd = this.kOfTemp(d)
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, objT)
+        // xor eax, eax; test rcx, rcx; je done
+        this.cb.u8(0x31)
+        this.cb.u8(0xC0)
+        this.cb.u8(0x48)
+        this.cb.u8(0x85)
+        this.cb.u8(0xC9)
+        this.emitJcc(0x04, done)
+        // cmp qword [rcx+8], cid; sete al
+        this.cb.u8(0x48)
+        this.cb.u8(0x81)
+        this.cb.u8(0x79)
+        this.cb.u8(8)
+        this.cb.u32le(cid)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x94)
+        this.cb.u8(0xC0)
+        this.starts[done] = this.cb.size()
+        this.putRes(d, 8, kd)
+    }
+
+    /// `pickle_enum_eq(a, b)` inlined. Two equal words are equal whatever
+    /// their representation, so that is the first test. When both words are
+    /// immediate enum values (`(w & 0xF) == 0xA`), the encoding is injective
+    /// in the tag and payload, so inequality of the words is inequality of the
+    /// values and the runtime walk is unnecessary. A mixed immediate/heap pair
+    /// still falls back, because the heap side may hold the same value.
+    fn emitInlineEnumEq(d: int, aT: int, bT: int) {
+        let kd = this.kOfTemp(d)
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let isTrue = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let isFalse = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, aT)
+        this.loadTmp(2, 64, bT)
+        // cmp rcx, rdx; je isTrue
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xD1)
+        this.emitJcc(0x04, isTrue)
+        // mov rax, rcx; and eax, 0xF; cmp eax, 0xA; jne slow
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xC8)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x83)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x0A)
+        this.emitJcc(0x05, slow)
+        // mov rax, rdx; and eax, 0xF; cmp eax, 0xA; jne slow
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0xD0)
+        this.cb.u8(0x83)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x0F)
+        this.cb.u8(0x83)
+        this.cb.u8(0xF8)
+        this.cb.u8(0x0A)
+        this.emitJcc(0x05, slow)
+        // Both immediate and the words differ: false.
+        this.emitJmp(isFalse)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(2)
+        this.callIndirectFx("pickle_enum_eq")
+        this.clobberRcx()
+        this.emitJmp(done)
+        this.starts[isFalse] = this.cb.size()
+        this.cb.u8(0x31)
+        this.cb.u8(0xC0)
+        this.emitJmp(done)
+        this.starts[isTrue] = this.cb.size()
         this.cb.u8(0xB8)
         this.cb.u32le(1)
         this.starts[done] = this.cb.size()
@@ -5800,10 +6437,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(1)
-        this.cb.movabsReloc(10, "pickle_box_bool")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_box_bool")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
         this.putRes(d, 64, this.kOfTemp(d))
@@ -5824,7 +6458,7 @@ class X64Emitter {
     ///     box (`sameObject` and `abi_box_test` pin this);
     ///   - a cold table falls back to the real entry point, which builds and
     ///     zeroes the table and owns that path;
-    ///   - values outside `0..4095` are never looked up or inserted.
+    ///   - values outside `0..8191` are never looked up or inserted.
     ///
     /// Registration can collect; the box is fully stamped and its address sits
     /// in the destination temp's home before that call, exactly as in the
@@ -5855,12 +6489,13 @@ class X64Emitter {
         this.cb.u8(0xC0)
         this.emitJcc(0x04, cold)
         // Unsigned compare folds the `v < 0` and `v >= SMALL_BOX_CAP` tests
-        // into one branch: a negative value is huge as unsigned. The bound is
-        // `runtime.abi_box`'s `SMALL_BOX_CAP`; keep the two in step.
+        // into one branch: a negative value is huge as unsigned. The bound
+        // comes from `runtime.abi_box` so the inline table and the runtime
+        // table always agree.
         this.cb.u8(0x48)
         this.cb.u8(0x81)
         this.cb.u8(0xF9)
-        this.cb.u32le(4096)
+        this.cb.u32le(SMALL_BOX_CAP)
         this.emitJcc(0x03, big)
         // rax = tab[v]. A non-zero entry is a canonical hit; a zero entry is
         // a small-value miss and falls through to the allocating tail.
@@ -5902,10 +6537,7 @@ class X64Emitter {
         // Cold table: the runtime builds it, and its path owns the insert.
         this.starts[cold] = this.cb.size()
         this.sysvArgShuffle(1)
-        this.cb.movabsReloc(10, "pickle_box_i64")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_box_i64")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
         this.putRes(d, 64, this.kOfTemp(d))
@@ -6044,10 +6676,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(1)
-        this.cb.movabsReloc(10, "pkl_abiManagedAlloc")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pkl_abiManagedAlloc")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
         this.putRes(d, 64, this.kOfTemp(d))
@@ -6147,10 +6776,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(1)
-        this.cb.movabsReloc(10, "pkl_abiEngineRegister")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pkl_abiEngineRegister")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
         // A unit return still carries an IR destination temp in some lowering
@@ -6378,10 +7004,7 @@ class X64Emitter {
         this.cb.u8(0x8B)
         this.cb.u8(0xCB)
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pkl_shortInternWord")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pkl_shortInternWord")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
         this.putRes(d, 64, this.kOfTemp(d))
@@ -6835,10 +7458,7 @@ class X64Emitter {
         this.starts[slow] = this.cb.size()
         // Arguments are still in rcx/rdx/r8; only r9/r10/r11/rax were touched.
         this.sysvArgShuffle(3)
-        this.cb.movabsReloc(10, "pickle_str_append_two")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_str_append_two")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
         this.putRes(d, 64, this.kOfTemp(d))
@@ -7051,10 +7671,7 @@ class X64Emitter {
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(2)
-        this.cb.movabsReloc(10, "pickle_map_get")
-        this.cb.u8(0x41)
-        this.cb.u8(0xFF)
-        this.cb.u8(0xD2)
+        this.callIndirectFx("pickle_map_get")
         this.starts[done] = this.cb.size()
         this.clobberRcx()
         this.putRes(d, 64, this.kOfTemp(d))
@@ -7307,6 +7924,29 @@ class X64Emitter {
                 case none -> {}
             }
         }
+        if (sum == "pickle_class_is_exact" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let c = this.plan.constVals[args[1]]
+                        if (c >= 0) {
+                            this.emitInlineClassIsExact(dd, args[0], c)
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_enum_eq" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineEnumEq(dd, args[0], args[1])
+                    return
+                }
+                case none -> {}
+            }
+        }
         // User class construction: both arguments are constants at every
         // emitted `Class.new` site, so the layout can be stamped inline.
         // Class ids below the user base (10) are runtime-defined classes and
@@ -7377,6 +8017,10 @@ class X64Emitter {
                 case some(_) -> {}
             }
         }
+        // A call may clobber every volatile XMM register, so both the copy
+        // cache and the float pins have to reach their homes *before* the
+        // argument moves start writing xmm0..xmm3.
+        this.callBarrierBefore()
         let n = len(args)
         let locs = abiArgLocs(ptys, this.sysv)
         var i = 0
@@ -7427,9 +8071,6 @@ class X64Emitter {
                 i = i + 1
             }
         }
-        // The call may clobber every volatile XMM register, so the copy cache
-        // cannot survive it. The homes are current either way.
-        this.dropFx()
         // Calls to functions in this IR module resolve into the merged program
         // `.text` section, so `E8 rel32` is position independent and removes
         // the 10-byte address materialisation plus an indirect branch. On
@@ -7459,6 +8100,11 @@ class X64Emitter {
         if (ns > 0) {
             this.cb.addRsp(R)
         }
+        // xmm0..xmm5 no longer hold anything the cache recorded, but every
+        // deferred home was already written by `callBarrierBefore`, so the
+        // entries can be dropped without stores. Reloading the pins restores
+        // the slot values the call did not touch.
+        this.callBarrierAfter()
         this.clobberRcx()
         match (d) {
             case some(dd) -> {
@@ -7477,11 +8123,20 @@ class X64Emitter {
         if (this.failed) {
             return
         }
+        // Spend this instruction's reads before lowering: a store's own source
+        // operand must not count as a later read when it decides whether an
+        // alias of the overwritten pin is still live.
+        spendInstrUses(this.tmpLeft, ins)
+        // A carried value survives only the shapes that provably leave r11
+        // alone. Anything else - a real call, a division - writes its home now.
+        if (this.carryT >= 0 && !this.carryUsedBy(ins) && !this.carrySurvives(ins)) {
+            this.flushCarry()
+        }
         // A deferred result is only in rax. When this instruction cannot take it
-        // from there as its first move, materialise the home now - before the
-        // instruction has a chance to clobber rax.
+        // from there as its first move, park it in r11 when that is safe, or
+        // materialise the home now - before the instruction clobbers rax.
         if (!this.pendingConsumedBy(ins)) {
-            this.flushPend()
+            this.flushPendFor(ins)
         }
         if (!this.floatConsumedBy(ins)) {
             this.dropFx()
@@ -7502,7 +8157,7 @@ class X64Emitter {
                 // both operands without a store/reload.
                 let kd = this.kOfTemp(d)
                 this.loadTmp(0, 64, v)
-                if (this.fx0 >= 0) {
+                if (this.fxOf(0) >= 0) {
                     this.dropFxReg(1)
                     this.cb.u8(0xF2)
                     this.cb.u8(0x48)
@@ -7623,6 +8278,9 @@ class X64Emitter {
                     this.fail("indirect call has " + str(len(args)) + " argument(s), but the signature takes " + str(len(ptys)))
                     return
                 }
+                // Same barrier as the direct path: pins go home before any
+                // argument move can overwrite a pin register.
+                this.callBarrierBefore()
                 let n = len(args)
                 let locs = abiArgLocs(ptys, this.sysv)
                 var i = 0
@@ -7671,13 +8329,13 @@ class X64Emitter {
                     }
                 }
                 this.loadTmp(10, 64, fnAddr)
-                this.dropFx()
                 this.cb.u8(0x41)
                 this.cb.u8(0xFF)
                 this.cb.u8(0xD2)
                 if (ns > 0) {
                     this.cb.addRsp(R)
                 }
+                this.callBarrierAfter()
                 this.clobberRcx()
                 match (d) {
                     case some(dd) -> {
@@ -7711,6 +8369,9 @@ class X64Emitter {
     }
 
     fn lowerTerm(t: IrTerm, nextId: int) {
+        // A carry has to be visible in its home at every branch target. It is
+        // consumed here only on the cold terminator path, so a store is fine.
+        this.flushCarry()
         if (!this.termConsumes(t)) {
             this.flushPend()
         }
@@ -7822,6 +8483,12 @@ class X64Emitter {
                     this.cb.ld(this.plan.pinRegs[p], 64, this.plan.pinK[p])
                     p = p + 1
                 }
+                if (!this.sysv) {
+                    let fs = this.plan.floatPinSave.keys()
+                    for (s in fs) {
+                        this.cb.ldsd(this.plan.floatSlotReg[s], this.plan.floatPinSave[s])
+                    }
+                }
                 this.cb.u8(0x48)
                 this.cb.u8(0x89)
                 this.cb.u8(0xEC)
@@ -7854,6 +8521,10 @@ class X64Emitter {
         this.prologue()
         this.seedParams()
         this.pushShadow()
+        // The shadow push is a call and clobbers XMM, so the pin seed has to
+        // happen after it. Parameters were written to their homes in
+        // `seedParams`; locals acquire their pin on the first store.
+        this.reloadFloatPins()
         var pos = {0: 0}
         pos.remove(0)
         var pi = 0
@@ -7892,6 +8563,7 @@ class X64Emitter {
             let blk = this.fun.blocks[pos[order[oi]]]
             let nextId = if (oi + 1 < len(order)) { order[oi + 1] } else { 0 - 1 }
             this.starts[blk.id] = this.cb.size()
+            this.curBlock = blk.id
             // Control flow joins here from arbitrary predecessors, so nothing
             // is known about rax.
             this.raxT = 0 - 1
@@ -7899,6 +8571,7 @@ class X64Emitter {
             this.rcxT = 0 - 1
             this.rcxW = 0
             this.pendT = 0 - 1
+            this.carryT = 0 - 1
             this.fuseCc = 0 - 1
             // A loop header carries the per-iteration safepoint. It sits after
             // `starts[id]` so a back-edge lands on the poll, and before any

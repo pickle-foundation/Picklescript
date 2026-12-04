@@ -3,7 +3,7 @@ module compiler.arm64
 import { Diagnostic, DiagnosticSink, Span } from compiler.diag
 import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
 import { optimizeModule } from compiler.irop
-import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, isShadowApiFn, needsShadowFrame, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, magicDivConst } from compiler.x64
+import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, inferTypes, isShadowApiFn, needsShadowFrame, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, magicDivConst } from compiler.x64
 import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE, COND_HI } from compiler.a64
 
 /// The ARM64 backend.
@@ -151,8 +151,10 @@ class A64Plan {
 /// type walk is the same one `x64.analyze` does; only the pinning and constant
 /// rematerialisation are omitted.
 fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>) -> A64Plan {
-    var types: Map<int, IrTy> = {0: IrTy.Unit}
-    types.remove(0)
+    // The LICM preheaders at the end of the block list can define a temp after
+    // its uses, so the type map is built to a fixed point rather than in one
+    // forward pass.
+    var types: Map<int, IrTy> = inferTypes(m, fun)
     var constVals: Map<int, int> = {0: 0}
     constVals.remove(0)
     var allTemps: List<int> = []
@@ -1048,6 +1050,26 @@ class A64Emitter {
         this.storeTmp(d, 0, 8)
     }
 
+    /// `pickle_class_is_exact(obj, cid)` inlined for a constant, non-negative
+    /// class id. A miss is false; the interface-dispatch fallback owns the
+    /// ancestor walk, so no runtime call is needed here.
+    fn emitInlineClassIsExact(d: int, objT: int, cid: int) {
+        let isFalse = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, objT)
+        this.emitCbz(0, isFalse)
+        this.b.ldrX(1, 0, 8)
+        this.b.movImm(2, cid)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_NE, isFalse)
+        this.b.movz(0, 1, 0)
+        this.emitB(done)
+        this.starts[isFalse] = this.b.size()
+        this.b.movz(0, 0, 0)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 8)
+    }
+
     /// `pickle_obj_slot_get(obj, slot)` inlined for a constant slot. The bound
     /// is `size < 32 + 8*slot`, the folded form of the runtime's
     /// `slot > (size - 32) / 8` guard; the payload starts at byte 24, so slot 0
@@ -1144,6 +1166,41 @@ class A64Emitter {
         this.b.callSym("pickle_enum_set_field_int")
         this.starts[done] = this.b.size()
     }
+
+    /// `pickle_enum_eq(a, b)` inlined. Equal words are equal values. When both
+    /// words are immediate enums the encoding is injective, so unequal words
+    /// answer false without the runtime walk; mixed representations still need
+    /// it because the heap side may hold the same value.
+    fn emitInlineEnumEq(d: int, aT: int, bT: int) {
+        let slow = this.newLabel()
+        let isTrue = this.newLabel()
+        let isFalse = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, aT)
+        this.loadTmp(1, 64, bT)
+        this.b.cmpReg(0, 1)
+        this.emitBcond(COND_EQ, isTrue)
+        this.b.movImm(2, 0xF)
+        this.b.andReg(2, 0, 2)
+        this.b.cmpImm(2, 0xA)
+        this.emitBcond(COND_NE, slow)
+        this.b.movImm(2, 0xF)
+        this.b.andReg(2, 1, 2)
+        this.b.cmpImm(2, 0xA)
+        this.emitBcond(COND_NE, slow)
+        this.emitB(isFalse)
+        this.starts[slow] = this.b.size()
+        this.b.callSym("pickle_enum_eq")
+        this.emitB(done)
+        this.starts[isFalse] = this.b.size()
+        this.b.movz(0, 0, 0)
+        this.emitB(done)
+        this.starts[isTrue] = this.b.size()
+        this.b.movz(0, 1, 0)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, 8)
+    }
+
 
     /// `pickle_enum_tag(obj)` inlined: an immediate enum decodes its tag from
     /// the word itself, a heap enum loads payload word 0 at byte 24. Like the
@@ -1576,6 +1633,29 @@ class A64Emitter {
                             return
                         }
                     }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_class_is_exact" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    if (this.plan.constVals.has(args[1])) {
+                        let c = this.plan.constVals[args[1]]
+                        if (c >= 0) {
+                            this.emitInlineClassIsExact(dd, args[0], c)
+                            return
+                        }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_enum_eq" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineEnumEq(dd, args[0], args[1])
+                    return
                 }
                 case none -> {}
             }

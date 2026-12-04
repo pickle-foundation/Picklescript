@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Map lookups for scalar and immediate-enum keys take an inline hash and
+  probe path instead of entering the generic boxed-key body. String,
+  composite, and mixed-representation keys keep the existing slow path, so
+  results and tombstone behavior are unchanged.
+
+- Interface calls test the receiver's exact class before falling back to the
+  interface method table. A call on a final class, or on the class that
+  declared the method, no longer walks the interface registry.
+
+- Integer list sorting uses a radix pass over tagged words. Lists that hold
+  boxed values keep the comparison-sort fallback, and negative or duplicated
+  values order exactly as before.
+
+- The optimizer now performs common-subexpression elimination and
+  loop-invariant code motion for pure integer arithmetic, and folds constants
+  through slots and across blocks. Division by a positive constant uses a
+  multiply-and-shift sequence, and the x64 backend keeps the non-negative
+  dividend case on that path without an `idiv`.
+
+- Single-payload enum equality is compared inline, and scalar map subscripts
+  unbox, look up, and re-box without a generic helper call. Byte and `int`
+  values that fit the immediate window stay tagged through these paths.
+
+- Float expressions keep several intermediate values in XMM registers across
+  calls. On Win64 the nonvolatile registers are saved and restored in the
+  prologue and epilogue; multi-use results are stored once with a clean spare
+  copy, and a float returned by a call is forwarded directly from its result
+  register.
+
+- The optimizer rewrites right-recursive `int` functions into loops. The
+  single-call form loses the recursive call and its stack frame entirely; the
+  two-call form keeps one call per iteration. Results are unchanged because
+  wrapping `int` addition is associative.
+
+- Small leaf functions are inlined at direct call sites. Field accessors,
+  scalar setters, and short arithmetic helpers fold into the caller's block
+  before the local value passes run, so the call frame, parameter traffic, and
+  return copy disappear. A cloned store helper keeps its allocating fallback
+  visible to the collector, and a call to a unit function still materializes
+  the unit value when the front end gave the discarded result a temp.
+
+- The x64 backend keeps a function's hottest locals in callee-saved registers
+  and now uses the seventh Win64 register as well. Managed locals qualify only
+  in functions that cannot trigger a collection, where pinning runs before
+  shadow cells are assigned and a pinned value needs no cell of its own.
+
+- Integer-keyed maps have dedicated lookup and store entry points. A lookup
+  keeps its probe result so an immediately following store reuses the slot,
+  and a store that only replaces a value no longer invalidates that cached
+  probe.
+
+- The shared small-integer box table covers `0` through `8191`, and the
+  compiler's inline boxing path reads the same bound. Repeated boxing of one
+  value in a block reuses the first box instead of allocating another.
+
+### Fixed
+
+- Windows environment lookup treated variable names as case-sensitive even
+  though the platform is case-insensitive. Both the environment block and the
+  requested key are now folded, so `PKL_NO_AUTO_GC`, `PATH`, and other
+  uppercase names match. Programs that disable automatic collection now
+  actually run with collection disabled on Windows.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
