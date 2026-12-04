@@ -10,7 +10,7 @@ import { Callee, IrBlock, IrFunc, IrInstr, IrModule, IrTerm, IrTy, IrConst, IrUn
 // every `load slot` re-reads memory. That is a faithful first backend, but the
 // generated code spends most of its instructions moving values between homes.
 //
-// The pass is deliberately local (per straight-line block) so it needs no
+// Most of the pass is local (per straight-line block) so it needs no
 // dominance or liveness machinery:
 //
 //   * load CSE      - `load slot s` after another `load slot s` in the same
@@ -20,6 +20,11 @@ import { Callee, IrBlock, IrFunc, IrInstr, IrModule, IrTerm, IrTy, IrConst, IrUn
 //   * copy prop     - `t = copy v` renames `t` to `v`.
 //   * constant fold - Int/UnOp/BinOp whose operands are constants defined
 //                     earlier in the same block.
+//   * constant slot - a slot stored exactly once, in the entry block, from an
+//                     integer-like constant reads as that constant in every
+//                     block. The entry block dominates all reachable code, so
+//                     no dominance map is needed. This is what turns a `let w
+//                     = 160` captured by a loop into a constant divisor.
 //   * algebraic ids - `x + 0`, `x * 1`, `x & -1`, `x ^ x`, `x == x`, ...
 //   * DCE           - drops pure definitions nothing uses, iterated to a fixed
 //                     point. Div/Mod and raw loads stay: they can trap.
@@ -132,6 +137,19 @@ class OAddrs {
     }
 }
 
+/// Slots that read as a constant everywhere: stored exactly once, in the entry
+/// block, from a constant defined there. `storeAt` holds the entry-block
+/// instruction index of the store so a load before it is not rewritten.
+class OConsts {
+    var vals: Map<int, IrConst>
+    var storeAt: Map<int, int>
+
+    constructor() {
+        this.vals = Map<int, IrConst>()
+        this.storeAt = Map<int, int>()
+    }
+}
+
 /// Where each temp is defined and whether it is used outside that block. A
 /// temp with a foreign use cannot be renamed away: the other block still reads
 /// its home, so the defining instruction has to stay.
@@ -220,6 +238,56 @@ fn oAddrTaken(f: IrFunc) -> OAddrs {
             match (ins) {
                 case IrInstr.LocalAddr(d, s) -> oMarkAddr(out, s)
                 case _ -> oUnit()
+            }
+        }
+    }
+    out
+}
+
+/// Find entry-block slots whose only store writes an integer-like constant.
+/// Any other store anywhere in the function disqualifies the slot, and so does
+/// an address-taken slot because a call or raw store could rewrite it.
+fn oConstSlots(f: IrFunc, addrs: OAddrs) -> OConsts {
+    var out = OConsts()
+    if (len(f.blocks) == 0) {
+        return out
+    }
+    var counts = Map<int, int>()
+    var stored = Map<int, int>()
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            if (let IrInstr.StoreSlot(s, v) = ins) {
+                if (counts.has(s)) {
+                    counts[s] = counts[s] + 1
+                } else {
+                    counts[s] = 1
+                    stored[s] = v
+                }
+            }
+        }
+    }
+    var consts = Map<int, IrConst>()
+    var idx = 0
+    for (ins in f.blocks[0].instrs) {
+        if (let IrInstr.Const(d, c) = ins) {
+            consts[d] = c
+        }
+        if (let IrInstr.StoreSlot(s, v) = ins) {
+            out.storeAt[s] = idx
+        }
+        idx = idx + 1
+    }
+    for (s in counts.keys()) {
+        if (counts[s] == 1 && !addrs.taken.has(s) && consts.has(stored[s])) {
+            let c = consts[stored[s]]
+            if (let IrConst.Int(v) = c) {
+                out.vals[s] = c
+            }
+            if (let IrConst.Bool(v) = c) {
+                out.vals[s] = c
+            }
+            if (let IrConst.Char(v) = c) {
+                out.vals[s] = c
             }
         }
     }
@@ -509,11 +577,12 @@ fn oResolveList(alias: Map<int, int>, ts: List<int>) -> List<int> {
     out
 }
 
-fn oRewriteBlock(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, foreign: Map<int, bool>, blk: IrBlock) -> IrBlock {
+fn oRewriteBlock(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, foreign: Map<int, bool>, consts: OConsts, blkIdx: int, blk: IrBlock) -> IrBlock {
     let st = OAlias()
     var out = List<IrInstr>()
     var ints = Map<int, int>()
     var bools = Map<int, bool>()
+    var ii = 0
     for (ins in blk.instrs) {
         match (ins) {
             case IrInstr.Const(d, c) -> {
@@ -606,7 +675,19 @@ fn oRewriteBlock(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, foreign: Map<i
             case IrInstr.Itochar(d, v) -> out.push(IrInstr.Itochar(d, oResolve(st.alias, v)))
             case IrInstr.LoadSlot(d, s) -> {
                 var done = false
-                if (!foreign.has(d) && st.slotVal.has(s) && oDefTy(types, st.slotVal[s]) == oDefTy(types, d)) {
+                if (consts.vals.has(s)) {
+                    var after = blkIdx != 0
+                    if (blkIdx == 0) {
+                        after = ii > consts.storeAt[s]
+                    }
+                    if (after) {
+                        let c = consts.vals[s]
+                        oRecordConst(d, c, ints, bools)
+                        out.push(IrInstr.Const(d, c))
+                        done = true
+                    }
+                }
+                if (!done && !foreign.has(d) && st.slotVal.has(s) && oDefTy(types, st.slotVal[s]) == oDefTy(types, d)) {
                     st.alias[d] = st.slotVal[s]
                     done = true
                 }
@@ -647,6 +728,7 @@ fn oRewriteBlock(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, foreign: Map<i
                 oClearIfAddressed(st, addrs)
             }
         }
+        ii = ii + 1
     }
     var term = blk.term
     if (let IrTerm.BranchIf(cond, thenV, elseV) = blk.term) {
@@ -796,10 +878,11 @@ fn oDceRound(f: IrFunc) -> bool {
 fn optimizeFunc(m: IrModule, f: IrFunc) {
     let types = oTypesOf(m, f)
     let addrs = oAddrTaken(f)
+    let consts = oConstSlots(f, addrs)
     let uses = oUsesOf(f)
     var i = 0
     while (i < len(f.blocks)) {
-        f.blocks[i] = oRewriteBlock(f, types, addrs, uses.foreign, f.blocks[i])
+        f.blocks[i] = oRewriteBlock(f, types, addrs, uses.foreign, consts, i, f.blocks[i])
         i = i + 1
     }
     // `oDceRound` computes the complete backwards use closure before deleting

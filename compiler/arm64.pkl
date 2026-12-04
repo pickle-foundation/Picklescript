@@ -3,7 +3,7 @@ module compiler.arm64
 import { Diagnostic, DiagnosticSink, Span } from compiler.diag
 import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.ir
 import { optimizeModule } from compiler.irop
-import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, isShadowApiFn, needsShadowFrame, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, ENTRY_SYMBOL, LIB_SETUP_SYMBOL } from compiler.x64
+import { Reloc, X64Func, X64Out, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, isShadowApiFn, needsShadowFrame, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, magicDivConst } from compiler.x64
 import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE, COND_HI } from compiler.a64
 
 /// The ARM64 backend.
@@ -911,6 +911,61 @@ class A64Emitter {
             }
         } else {
             let w = tyWidth(ta)
+            // Constant positive divisor: unsigned magic multiply on the
+            // non-negative fast path, `sdiv` for negatives. A positive
+            // constant can never trap, so the generic guard is unnecessary.
+            if ((op == IrBinOp.Div || op == IrBinOp.Mod) && w == 64 && this.plan.constVals.has(b)) {
+                let cv = this.plan.constVals[b]
+                if (cv == 1) {
+                    if (op == IrBinOp.Div) {
+                        this.loadTmp(0, 64, a)
+                    } else {
+                        this.b.movz(0, 0, 0)
+                    }
+                    this.storeTmp(d, 0, 64)
+                    return
+                }
+                if (cv > 1 && cv <= 2147483647) {
+                    match (magicDivConst(cv)) {
+                        case some(ms) -> {
+                            let mag = ms[0]
+                            let sh = ms[1]
+                            let slow = this.newLabel()
+                            let done = this.newLabel()
+                            this.loadTmp(0, 64, a)
+                            this.b.movImm(4, cv)
+                            this.b.cmpImm(0, 0)
+                            this.emitBcond(COND_LT, slow)
+                            // x2 = mulhi(x, M) >> sh, then x0 = x - q*c
+                            this.b.movImm(3, mag)
+                            this.b.umulh(2, 0, 3)
+                            if (sh > 0) {
+                                this.b.movImm(3, sh)
+                                this.b.lsrv(2, 2, 3)
+                            }
+                            if (op == IrBinOp.Div) {
+                                this.b.movReg(0, 2)
+                            } else {
+                                this.b.msub(0, 2, 4, 0)
+                            }
+                            this.emitB(done)
+                            this.starts[slow] = this.b.size()
+                            // Signed fallback. `sdiv` by a positive constant
+                            // cannot overflow, so it needs no guard either.
+                            this.b.sdiv(2, 0, 4)
+                            if (op == IrBinOp.Div) {
+                                this.b.movReg(0, 2)
+                            } else {
+                                this.b.msub(0, 2, 4, 0)
+                            }
+                            this.starts[done] = this.b.size()
+                            this.storeTmp(d, 0, 64)
+                            return
+                        }
+                        case none -> { }
+                    }
+                }
+            }
             this.loadTmp(0, w, a)
             this.loadTmp(1, w, b)
             if (isCmp(op)) {
@@ -1295,12 +1350,25 @@ class A64Emitter {
     fn emitInlineEnumNewInt(d: int, tagT: int, valT: int) {
         let slow = this.newLabel()
         let done = this.newLabel()
-        this.loadTmp(0, 64, tagT)
+        // A constant tag is always one of the enum's declared variants, so the
+        // byte-range test is dead. Keep x0 set for the slow path and fold the
+        // tag shift into the final immediate.
+        var tagConst = false
+        var tagV = 0
+        if (this.plan.constVals.has(tagT)) {
+            tagV = this.plan.constVals[tagT]
+            tagConst = tagV >= 0 && tagV <= 255
+        }
+        if (tagConst) {
+            this.b.movImm(0, tagV)
+        } else {
+            this.loadTmp(0, 64, tagT)
+            // tag <= 255, unsigned (negative tags are caught too)
+            this.b.movImm(1, 255)
+            this.b.cmpReg(0, 1)
+            this.emitBcond(COND_HI, slow)
+        }
         this.loadTmp(2, 64, valT)
-        // tag <= 255, unsigned (negative tags are caught too)
-        this.b.movImm(1, 255)
-        this.b.cmpReg(0, 1)
-        this.emitBcond(COND_HI, slow)
         // value >= -2^51
         this.b.movImm(1, 0 - 2251799813685248)
         this.b.cmpReg(2, 1)
@@ -1312,10 +1380,15 @@ class A64Emitter {
         // x0 = (value << 12) | (tag << 4) | 0xA
         this.b.movImm(1, 12)
         this.b.lslv(2, 2, 1)
-        this.b.movImm(1, 4)
-        this.b.lslv(0, 0, 1)
-        this.b.orrReg(2, 2, 0)
-        this.b.addImm(0, 2, 0xA)
+        if (tagConst) {
+            this.b.movImm(1, (tagV << 4) | 0xA)
+            this.b.orrReg(0, 2, 1)
+        } else {
+            this.b.movImm(1, 4)
+            this.b.lslv(0, 0, 1)
+            this.b.orrReg(2, 2, 0)
+            this.b.addImm(0, 2, 0xA)
+        }
         this.emitB(done)
         this.starts[slow] = this.b.size()
         this.b.movReg(1, 2)
