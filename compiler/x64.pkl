@@ -2747,6 +2747,11 @@ class X64Emitter {
     /// at (-1 / 0 when nothing is known). See `loadTmp`/`noteRax`.
     var raxT: int
     var raxW: int
+    /// Code size at the moment rax last became known to hold `raxT`. A consumer
+    /// may only forward another register from rax while no bytes have been
+    /// emitted since: some inline helper sequences use rax as scratch without
+    /// updating the cache, so an unconditional move could pick up scratch data.
+    var raxSize: int
     /// Same, for rcx. The two registers are the emitter's operand pair, so a
     /// value left in one can reach the other with a register move instead of a
     /// reload. Both entries are cleared at every instruction boundary unless
@@ -2855,6 +2860,7 @@ class X64Emitter {
         this.loopHeadsComputed = false
         this.raxT = 0 - 1
         this.raxW = 0
+        this.raxSize = 0
         this.rcxT = 0 - 1
         this.rcxW = 0
         this.pendT = 0 - 1
@@ -2951,6 +2957,14 @@ class X64Emitter {
         }
     }
 
+    /// Record that rax holds `t` at width `w`, with the current code size as
+    /// the point after which rax may no longer be trusted (see `raxSize`).
+    fn markRax(t: int, w: int) {
+        this.raxT = t
+        this.raxW = w
+        this.raxSize = this.cb.size()
+    }
+
     /// Load a source temp into `reg`. Scalar constants have no stack home (and
     /// no shadow cell), so they are rematerialised here. This is what removes
     /// the `movabs`+store+reload sequence a literal used to cost.
@@ -2967,11 +2981,11 @@ class X64Emitter {
             if (w == this.pendW) {
                 this.pendT = 0 - 1
                 if (reg == 0) {
-                    this.raxT = t
-                    this.raxW = w
+                    this.markRax(t, w)
                     return
                 }
                 this.cb.movRR(reg, 0, w)
+                this.raxSize = this.cb.size()
                 if (reg == 1) {
                     this.rcxT = t
                     this.rcxW = w
@@ -3004,8 +3018,7 @@ class X64Emitter {
             this.carryT = 0 - 1
             if (reg == 0) {
                 this.cb.movRR(0, 11, w)
-                this.raxT = t
-                this.raxW = w
+                this.markRax(t, w)
             } else if (reg == 1) {
                 this.cb.movRR(1, 11, w)
                 this.rcxT = t
@@ -3018,8 +3031,7 @@ class X64Emitter {
         if (this.plan.constVals.has(t)) {
             this.cb.movabsImm(reg, this.plan.constVals[t])
             if (reg == 0) {
-                this.raxT = t
-                this.raxW = w
+                this.markRax(t, w)
             } else if (reg == 1) {
                 this.rcxT = t
                 this.rcxW = w
@@ -3033,8 +3045,7 @@ class X64Emitter {
             if (w == 64) {
                 this.cb.movqXmmToR(reg, this.aliasXmm[t])
                 if (reg == 0) {
-                    this.raxT = t
-                    this.raxW = w
+                    this.markRax(t, w)
                 } else if (reg == 1) {
                     this.rcxT = t
                     this.rcxW = w
@@ -3048,14 +3059,32 @@ class X64Emitter {
         // forwards through the store it follows.
         if (reg == 0 && this.rcxT == t && this.rcxW == w) {
             this.cb.movRR(0, 1, w)
-            this.raxT = t
-            this.raxW = w
+            this.markRax(t, w)
             return
         }
         if (reg == 1 && this.raxT == t && this.raxW == w) {
             this.cb.movRR(1, 0, w)
+            // The move leaves rax untouched, so a later load may still take
+            // the value from it.
+            this.raxSize = this.cb.size()
             this.rcxT = t
             this.rcxW = w
+            return
+        }
+        // The value is still in rax but the consumer wants another register.
+        // A register-to-register move is shorter and has a shorter latency than
+        // reloading the home the value was just written to, and the store may
+        // still be needed on other paths. rax stays valid, so the cache entry
+        // is kept for a later rax consumer. `raxSize` scopes this to code that
+        // has not emitted since rax was established: an emitter that uses rax
+        // as scratch between two operand loads would otherwise hand the second
+        // load the scratch value (the inlined enum setters do exactly that).
+        if (this.raxT == t && this.raxW == w && this.cb.size() == this.raxSize) {
+            this.cb.movRR(reg, 0, w)
+            if (reg == 1) {
+                this.rcxT = t
+                this.rcxW = w
+            }
             return
         }
         // A pinned-slot load left the value in its callee-saved register; serve
@@ -3067,8 +3096,7 @@ class X64Emitter {
                     this.cb.movRR(reg, ar, w)
                 }
                 if (reg == 0) {
-                    this.raxT = t
-                    this.raxW = w
+                    this.markRax(t, w)
                 } else if (reg == 1) {
                     this.rcxT = t
                     this.rcxW = w
@@ -3087,8 +3115,7 @@ class X64Emitter {
             if (fr >= 0) {
                 this.cb.movqXmmToR(reg, fr)
                 if (reg == 0) {
-                    this.raxT = t
-                    this.raxW = w
+                    this.markRax(t, w)
                 } else if (reg == 1) {
                     this.rcxT = t
                     this.rcxW = w
@@ -3098,8 +3125,7 @@ class X64Emitter {
         }
         this.cb.ld(reg, w, this.kOfTemp(t))
         if (reg == 0) {
-            this.raxT = t
-            this.raxW = w
+            this.markRax(t, w)
         } else if (reg == 1) {
             this.rcxT = t
             this.rcxW = w
@@ -3218,8 +3244,15 @@ class X64Emitter {
     /// though the static read count was already spent in linear lowering order.
     fn flushPend() {
         if (this.pendT >= 0) {
-            this.cb.st(0, this.pendW, this.pendK)
+            let t = this.pendT
+            let w = this.pendW
+            this.cb.st(0, w, this.pendK)
             this.pendT = 0 - 1
+            // The store leaves rax untouched, and a live pending value is
+            // exactly what rax holds, so the forwarding entry stays current.
+            this.raxT = t
+            this.raxW = w
+            this.raxSize = this.cb.size()
         }
     }
 
@@ -3366,10 +3399,17 @@ class X64Emitter {
             this.carryW = this.pendW
             this.carryK = this.pendK
             this.pendT = 0 - 1
+            // The move does not change rax either.
+            this.raxSize = this.cb.size()
             return
         }
-        this.cb.st(0, this.pendW, this.pendK)
+        let t = this.pendT
+        let w = this.pendW
+        this.cb.st(0, w, this.pendK)
         this.pendT = 0 - 1
+        this.raxT = t
+        this.raxW = w
+        this.raxSize = this.cb.size()
     }
 
     fn dropAlias(t: int) {
@@ -4050,6 +4090,7 @@ class X64Emitter {
             }
             case _ -> {}
         }
+        this.raxSize = this.cb.size()
     }
 
     /// True when a constant temp's value is a sign-extended 32-bit immediate.
@@ -4770,6 +4811,7 @@ class X64Emitter {
                 this.rcxW = w
                 this.raxT = bb
                 this.raxW = w
+                this.raxSize = this.cb.size()
                 this.pendT = 0 - 1
             }
             // Signed `x / c` and `x % c` for a power-of-two `c`: hardware

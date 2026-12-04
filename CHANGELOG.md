@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copy, and a float returned by a call is forwarded directly from its result
   register.
 
+- The x64 backend forwards a value that is already in `rax` straight to the
+  next operand register instead of reloading its home. The forwarding entry is
+  scoped to code emitted since the value was established, so inline helper
+  sequences that use `rax` as scratch cannot leak that scratch data into an
+  operand.
+
 - The optimizer rewrites right-recursive `int` functions into loops. The
   single-call form loses the recursive call and its stack frame entirely; the
   two-call form keeps one call per iteration. Results are unchanged because
