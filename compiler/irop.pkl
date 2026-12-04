@@ -1587,7 +1587,13 @@ fn oInlineOk(m: IrModule, calleeId: int) -> bool {
     if (f.isMain) {
         return false
     }
-    if (len(f.blocks) > 1 || oInstrCount(f) > 48) {
+    if (len(f.blocks) > 32 || oInstrCount(f) > 96) {
+        return false
+    }
+    // Cloning a body that contains a back edge would splice a cycle into the
+    // caller's control flow. The later passes assume cloned bodies are
+    // acyclic, so keep loop bodies out of the inliner.
+    if (oHasCycle(f)) {
         return false
     }
     for (b in f.blocks) {
@@ -1600,9 +1606,6 @@ fn oInlineOk(m: IrModule, calleeId: int) -> bool {
                     if (!oInlineExternOk(m.externs[eid].symbol)) {
                         return false
                     }
-                }
-                case IrInstr.CallInd(_, _, _, _, _) -> {
-                    return false
                 }
                 case IrInstr.LoadRaw(_, _, _) -> {
                     return false
@@ -1686,6 +1689,40 @@ fn oInlineCall(m: IrModule, f: IrFunc, bi: int, ii: int, calleeId: int) -> bool 
             case none -> {}
         }
     }
+    // A callee with several reachable returns cannot copy each one straight
+    // into the caller's destination temp: the temp would have many defs and
+    // the front end's type inference would merge unrelated return types (a
+    // bool and the `unsafe` fallback's int zero, for instance). Funnel the
+    // values through one slot so the destination keeps a single definition.
+    var returnCount = 0
+    for (b in callee.blocks) {
+        match (b.term) {
+            case IrTerm.Return(v) -> {
+                match (v) {
+                    case some(_) -> {
+                        if (reach.has(b.id)) {
+                            returnCount = returnCount + 1
+                        }
+                    }
+                    case none -> {}
+                }
+            }
+            case _ -> {}
+        }
+    }
+    var retSlot = 0 - 1
+    if (returnCount > 1) {
+        match (dst) {
+            case some(dd) -> {
+                if (callee.ret != IrTy.Unit) {
+                    retSlot = slotBase + len(callee.slots)
+                    f.slots.push(callee.ret)
+                    cont.instrs.insert(0, IrInstr.LoadSlot(dd, retSlot))
+                }
+            }
+            case none -> {}
+        }
+    }
     var pre = List<IrInstr>()
     j = 0
     while (j < ii) {
@@ -1713,9 +1750,13 @@ fn oInlineCall(m: IrModule, f: IrFunc, bi: int, ii: int, calleeId: int) -> bool 
                 match (v) {
                     case some(vv) -> {
                         if (reach.has(b.id)) {
-                            match (dst) {
-                                case some(dd) -> ninstrs.push(IrInstr.Copy(dd, im.temp(vv)))
-                                case none -> {}
+                            if (retSlot >= 0) {
+                                ninstrs.push(IrInstr.StoreSlot(retSlot, im.temp(vv)))
+                            } else {
+                                match (dst) {
+                                    case some(dd) -> ninstrs.push(IrInstr.Copy(dd, im.temp(vv)))
+                                    case none -> {}
+                                }
                             }
                         }
                     }
@@ -1796,6 +1837,53 @@ fn oReach(f: IrFunc) -> Map<int, bool> {
         }
     }
     seen
+}
+
+/// True when the reachable part of `f` contains a back edge. Kahn's algorithm
+/// peels blocks with no remaining predecessor; anything left sits on a cycle.
+fn oHasCycle(f: IrFunc) -> bool {
+    let cfg = oCfgOf(f)
+    let reach = oReach(f)
+    var indeg = Map<int, int>()
+    for (b in f.blocks) {
+        indeg[b.id] = 0
+    }
+    for (b in f.blocks) {
+        if (reach.has(b.id)) {
+            for (s in cfg.succ[b.id]) {
+                if (reach.has(s)) {
+                    indeg[s] = indeg[s] + 1
+                }
+            }
+        }
+    }
+    var work = List<int>()
+    for (b in f.blocks) {
+        if (reach.has(b.id) && indeg[b.id] == 0) {
+            work.push(b.id)
+        }
+    }
+    var peeled = 0
+    while (len(work) > 0) {
+        let x = work.pop()
+        peeled = peeled + 1
+        for (s in cfg.succ[x]) {
+            if (reach.has(s)) {
+                let d = indeg[s] - 1
+                indeg[s] = d
+                if (d == 0) {
+                    work.push(s)
+                }
+            }
+        }
+    }
+    var total = 0
+    for (b in f.blocks) {
+        if (reach.has(b.id)) {
+            total = total + 1
+        }
+    }
+    peeled != total
 }
 
 fn oShiftId(x: int, at: int) -> int {

@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visible to the collector, and a call to a unit function still materializes
   the unit value when the front end gave the discarded result a temp.
 
+- Inlining also covers short callees with branches, including multiple
+  returns. Cloned bodies are limited to acyclic control flow, and each return
+  writes its value into one shared result slot so the caller destination keeps
+  a single definition. Calls in the middle of a hot loop that used to keep a
+  frame now fold into the loop body.
+
 - The x64 backend keeps a function's hottest locals in callee-saved registers
   and now uses the seventh Win64 register as well. Managed locals qualify only
   in functions that cannot trigger a collection, where pinning runs before
