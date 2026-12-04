@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sequences that use `rax` as scratch cannot leak that scratch data into an
   operand.
 
+- Short substrings and short ASCII case-mapped results are interned instead of
+  allocated, so repeated split fields and one-byte prefixes share one object
+  with its hash already cached. Mutation still copies a shared value, so the
+  language's value semantics are unchanged. Splitting on a one-byte separator
+  and searching for a one-byte needle compare payload bytes directly, and the
+  search tests a whole payload word at a time.
+
 - The optimizer rewrites right-recursive `int` functions into loops. The
   single-call form loses the recursive call and its stack frame entirely; the
   two-call form keeps one call per iteration. Results are unchanged because
