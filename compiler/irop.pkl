@@ -1,4 +1,4 @@
-﻿module compiler.irop
+module compiler.irop
 
 import { Callee, IrBlock, IrFunc, IrInstr, IrModule, IrTerm, IrTy, IrConst, IrUnOp, IrBinOp } from compiler.ir
 
@@ -124,6 +124,39 @@ class OAlias {
         this.alias = Map<int, int>()
         this.slotVal = Map<int, int>()
     }
+}
+
+/// A rewritten block plus the state it leaves for a single-successor edge.
+/// Only a block with one predecessor may inherit `slotVal`: with several
+/// predecessors the slot may hold a different temp on each incoming edge.
+/// Arithmetic availability is safe on any edge whose source dominates the
+/// target, and the single-predecessor case is the common loop shape.
+class OBlockOut {
+    var block: IrBlock
+    var slotVal: Map<int, int>
+    var cse: Map<string, int>
+
+    constructor(block: IrBlock, slotVal: Map<int, int>, cse: Map<string, int>) {
+        this.block = block
+        this.slotVal = slotVal
+        this.cse = cse
+    }
+}
+
+fn oCopySlotMap(m: Map<int, int>) -> Map<int, int> {
+    var n = Map<int, int>()
+    for (k in m.keys()) {
+        n[k] = m[k]
+    }
+    n
+}
+
+fn oCopyCseMap(m: Map<string, int>) -> Map<string, int> {
+    var n = Map<string, int>()
+    for (k in m.keys()) {
+        n[k] = m[k]
+    }
+    n
 }
 
 /// Slots whose address was taken anywhere in the function. A call or a raw
@@ -642,12 +675,13 @@ fn oResolveList(alias: Map<int, int>, ts: List<int>) -> List<int> {
     out
 }
 
-fn oRewriteBlock(m: IrModule, f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, foreign: Map<int, bool>, consts: OConsts, blkIdx: int, blk: IrBlock) -> IrBlock {
+fn oRewriteBlock(m: IrModule, f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, foreign: Map<int, bool>, consts: OConsts, blkIdx: int, blk: IrBlock, slotIn: Map<int, int>, cseIn: Map<string, int>) -> OBlockOut {
     let st = OAlias()
+    st.slotVal = oCopySlotMap(slotIn)
     var out = List<IrInstr>()
     var ints = Map<int, int>()
     var bools = Map<int, bool>()
-    var cse = Map<string, int>()
+    var cse = oCopyCseMap(cseIn)
     var boxes = Map<string, int>()
     var ii = 0
     for (ins in blk.instrs) {
@@ -719,14 +753,17 @@ fn oRewriteBlock(m: IrModule, f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, f
                     out.push(IrInstr.Const(d, IrConst.Int(0)))
                     done = true
                 }
-                // Block-local arithmetic CSE: the same integer expression on the
-                // same operands is one temp. This is what folds the repeated
-                // `ym * w` / `y * w` index products in the life inner loop into a
-                // single multiply each. A result read from another block cannot
-                // be renamed away, because that block still reads its home.
+                // Arithmetic CSE: the same expression on the same operands is
+                // one temp. This folds the repeated `ym * w` / `y * w` index
+                // products in the life inner loop, and lets a loop body reuse
+                // the header's `x * x` / `y * y` float products through the
+                // single-predecessor edge. A result read from another block
+                // cannot be renamed away, because that block still reads its
+                // home.
+                let scalarTy = (ta == IrTy.Int || ta == IrTy.Float)
                 if (!done && !foreign.has(d) && oCseable(op)
-                    && ta == IrTy.Int && tb == IrTy.Int
-                    && oDefTy(types, d) == IrTy.Int) {
+                    && scalarTy && ta == tb
+                    && oDefTy(types, d) == ta) {
                     let key = oCseKey(op, ra, rb, ints)
                     if (cse.has(key)) {
                         st.alias[d] = cse[key]
@@ -770,7 +807,11 @@ fn oRewriteBlock(m: IrModule, f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, f
                         done = true
                     }
                 }
-                if (!done && !foreign.has(d) && st.slotVal.has(s) && oDefTy(types, st.slotVal[s]) == oDefTy(types, d)) {
+                // A string slot read stays a real load. The x64 append-owned
+                // proof finds escaped reads by walking LoadSlot instructions; a
+                // forwarded read would let an aliased buffer be mutated in place
+                // while the program still holds the old value.
+                if (!done && !foreign.has(d) && f.slots[s] != IrTy.Str && st.slotVal.has(s) && oDefTy(types, st.slotVal[s]) == oDefTy(types, d)) {
                     st.alias[d] = st.slotVal[s]
                     done = true
                 }
@@ -860,7 +901,7 @@ fn oRewriteBlock(m: IrModule, f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, f
             term = IrTerm.Return(oResolve(st.alias, vv))
         }
     }
-    IrBlock(blk.id, out, term)
+    OBlockOut(IrBlock(blk.id, out, term), st.slotVal, cse)
 }
 
 fn oMarkUses(instrs: List<IrInstr>, term: IrTerm, used: Map<int, bool>) {
@@ -1262,7 +1303,6 @@ fn oLicmOnce(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs) -> bool {
     if (len(headers) == 0) {
         return false
     }
-    var added = false
     var hi = 0
     while (hi < len(headers)) {
         let header = headers[hi]
@@ -1345,12 +1385,17 @@ fn oLicmOnce(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs) -> bool {
                     pb.term = oRedirectTerm(pb.term, header, pre.id)
                 }
                 f.blocks.push(pre)
-                added = true
+                // One preheader per call: the cfg and `defined` snapshot at the
+                // top are stale as soon as a block is inserted, and hoisting a
+                // later loop against them can move an instruction ahead of the
+                // definition it reads. The fixed-point caller re-runs this with
+                // a fresh graph until no loop has anything left to hoist.
+                return true
             }
         }
         hi = hi + 1
     }
-    added
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2250,15 +2295,200 @@ fn oAccumSelf(f: IrFunc, selfId: int) -> bool {
     true
 }
 
+/// References to one slot, whether a load, a store or an address. Used to
+/// prove a short-circuit result slot has no readers other than the join.
+fn oSlotRefs(f: IrFunc, slot: int) -> int {
+    var n = 0
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.LoadSlot(_, s) -> {
+                    if (s == slot) {
+                        n = n + 1
+                    }
+                }
+                case IrInstr.StoreSlot(s, _) -> {
+                    if (s == slot) {
+                        n = n + 1
+                    }
+                }
+                case IrInstr.LocalAddr(_, s) -> {
+                    if (s == slot) {
+                        n = n + 1
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    n
+}
+
+/// Fold a short-circuit `&&`/`||` that is only used as a branch condition.
+/// `logic` materialises the result in a fresh slot and reaches it through a
+/// join block, so a condition pays a store, a branch, a load and a second
+/// branch per evaluation. When the join is exactly `load res` plus
+/// `branchif`, the two predecessors are the short block (`const k` + store)
+/// and the right-hand block (store), and the slot has no other references,
+/// the branches can go straight to the join's targets.
+fn oFoldCondBranches(f: IrFunc) -> bool {
+    let cfg = oCfgOf(f)
+    var changed = false
+    for (j in f.blocks) {
+        if (!(len(j.instrs) == 1)) {
+            continue
+        }
+        var cond = 0 - 1
+        var res = 0 - 1
+        match (j.instrs[0]) {
+            case IrInstr.LoadSlot(d, s) -> {
+                cond = d
+                res = s
+            }
+            case _ -> {
+                continue
+            }
+        }
+        var thenId = 0 - 1
+        var elseId = 0 - 1
+        match (j.term) {
+            case IrTerm.BranchIf(c, t, e) -> {
+                if (c != cond) {
+                    continue
+                }
+                thenId = t
+                elseId = e
+            }
+            case _ -> {
+                continue
+            }
+        }
+        let ps = cfg.pred[j.id]
+        if (!(len(ps) == 2)) {
+            continue
+        }
+        var rhsB = 0 - 1
+        var rhsV = 0 - 1
+        var shortB = 0 - 1
+        var shortV = false
+        var okRhs = false
+        var okShort = false
+        for (p in ps) {
+            let pb = f.blocks[p]
+            let ni = len(pb.instrs)
+            if (!(ni >= 1)) {
+                continue
+            }
+            var stored = 0 - 1
+            match (pb.instrs[ni - 1]) {
+                case IrInstr.StoreSlot(s, v) -> {
+                    if (s == res) {
+                        stored = v
+                    }
+                }
+                case _ -> {}
+            }
+            if (stored < 0) {
+                continue
+            }
+            var isShort = false
+            var shortLit = false
+            if (ni >= 2) {
+                match (pb.instrs[ni - 2]) {
+                    case IrInstr.Const(_, IrConst.Bool(bv)) -> {
+                        isShort = true
+                        shortLit = bv
+                    }
+                    case _ -> {}
+                }
+            }
+            if (isShort) {
+                if (!okShort) {
+                    shortB = p
+                    shortV = shortLit
+                    okShort = true
+                } else {
+                    okShort = false
+                }
+            } else {
+                if (!okRhs) {
+                    rhsB = p
+                    rhsV = stored
+                    okRhs = true
+                } else {
+                    okRhs = false
+                }
+            }
+        }
+        if (!(okRhs && okShort)) {
+            continue
+        }
+        if (!(oSlotRefs(f, res) == 3)) {
+            continue
+        }
+        let rb = f.blocks[rhsB]
+        let rbInstrs = rb.instrs
+        rbInstrs.pop()
+        rb.term = IrTerm.BranchIf(rhsV, thenId, elseId)
+        let sb = f.blocks[shortB]
+        let sbInstrs = sb.instrs
+        sbInstrs.pop()
+        sbInstrs.pop()
+        if (shortV) {
+            sb.term = IrTerm.Branch(thenId)
+        } else {
+            sb.term = IrTerm.Branch(elseId)
+        }
+        j.instrs = List<IrInstr>()
+        j.term = IrTerm.Unreachable
+        changed = true
+    }
+    changed
+}
+
 fn optimizeFunc(m: IrModule, f: IrFunc, selfId: int) {
+    // Fold `&&`/`||` join diamonds first so the rewrite below sees the real
+    // loop shape: a folded condition sends its true edge straight to the
+    // body, which makes the body a single-predecessor block and lets it
+    // inherit the condition block's loaded operands and products.
+    oFoldCondBranches(f)
     let types = oTypesOf(m, f)
     let addrs = oAddrTaken(f)
     let consts = oConstSlots(f, addrs)
     let uses = oUsesOf(f)
-    var i = 0
-    while (i < len(f.blocks)) {
-        f.blocks[i] = oRewriteBlock(m, f, types, addrs, uses.foreign, consts, i, f.blocks[i])
-        i = i + 1
+    let cfg = oCfgOf(f)
+    var entrySlot = Map<int, Map<int, int>>()
+    var entryCse = Map<int, Map<string, int>>()
+    for (b in f.blocks) {
+        entrySlot[b.id] = Map<int, int>()
+        entryCse[b.id] = Map<string, int>()
+    }
+    var done = Map<int, bool>()
+    var todo = List<int>()
+    todo.push(f.entry)
+    var guard = 0
+    while (len(todo) > 0 && guard < len(f.blocks) * 4 + 16) {
+        guard = guard + 1
+        let bid = todo.pop()
+        if (done.has(bid)) {
+            continue
+        }
+        done[bid] = true
+        let out = oRewriteBlock(m, f, types, addrs, uses.foreign, consts, bid, f.blocks[bid], entrySlot[bid], entryCse[bid])
+        f.blocks[bid] = out.block
+        for (s in cfg.succ[bid]) {
+            if (len(cfg.pred[s]) == 1) {
+                entrySlot[s] = out.slotVal
+                entryCse[s] = out.cse
+            }
+            todo.push(s)
+        }
+    }
+    for (b in f.blocks) {
+        if (!done.has(b.id)) {
+            let out = oRewriteBlock(m, f, types, addrs, uses.foreign, consts, b.id, b, Map<int, int>(), Map<string, int>())
+            f.blocks[b.id] = out.block
+        }
     }
     // Loop-invariant code motion runs to a fixed point so an inner preheader
     // becomes visible to the enclosing loop on the next round. The bound is

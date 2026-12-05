@@ -74,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in functions that cannot trigger a collection, where pinning runs before
   shadow cells are assigned and a pinned value needs no cell of its own.
 
+- ARM64 functions keep the local frame base in `x28`, so a slot or temp load
+  is one access instruction with a folded offset instead of an address
+  computation followed by a zero-offset access. Frames too large for the
+  scaled immediate keep the old two-instruction form.
+
 - Integer-keyed maps have dedicated lookup and store entry points. A lookup
   keeps its probe result so an immediately following store reuses the slot,
   and a store that only replaces a value no longer invalidates that cached
@@ -84,6 +89,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value in a block reuses the first box instead of allocating another.
 
 ### Fixed
+
+- String slot reads are no longer forwarded into the temps that follow them.
+  Forwarding hid the read from the append-owned analysis, which can otherwise
+  grow a buffer in place after a copy of it was stored elsewhere; the test
+  runner's group prefixes were the visible victim. Scalar and floating slot
+  forwarding are unchanged.
 
 - Windows environment lookup treated variable names as case-sensitive even
   though the platform is case-insensitive. Both the environment block and the

@@ -407,15 +407,98 @@ class A64Emitter {
         }
     }
 
-    /// x16 = x29 - k. A frame larger than the 12-bit immediate can address is
-    /// materialised in x16 first; `subReg` is fine here because both operands
-    /// are ordinary registers, never SP.
+    /// Offset of home `k` from the frame base. Homes grow down from x29, so
+    /// x28 sits at `x29 - totalK` and a home is a positive distance above it.
+    fn frameOff(k: int) -> int {
+        this.plan.totalK - k
+    }
+
+    /// Whether `off` fits the scaled immediate of a `w`-bit access. Homes are
+    /// eight-byte aligned, so no alignment check is needed for the scaled
+    /// forms.
+    fn homeOffFits(w: int, off: int) -> bool {
+        if (w == 8) {
+            return off <= 4095
+        }
+        if (w == 32) {
+            return off <= 16380
+        }
+        off <= 32760
+    }
+
+    /// reg = address of home `k`. Only the paths that pass a pointer to a call
+    /// need this; plain loads and stores fold the offset into the access.
     fn frameAddr(reg: int, k: int) {
-        if (k <= 4095) {
-            this.b.subImm(reg, 29, k)
+        let off = this.frameOff(k)
+        if (off <= 4095) {
+            this.b.addImm(reg, 28, off)
         } else {
-            this.b.movImm(reg, k)
-            this.b.subReg(reg, 29, reg)
+            this.b.movImm(reg, off)
+            this.b.addReg(reg, 28, reg)
+        }
+    }
+
+    fn loadHome(reg: int, w: int, k: int) {
+        let off = this.frameOff(k)
+        if (this.homeOffFits(w, off)) {
+            if (w == 8) {
+                this.b.ldrb(reg, 28, off)
+            } else if (w == 32) {
+                this.b.ldrW(reg, 28, off)
+            } else {
+                this.b.ldrX(reg, 28, off)
+            }
+        } else {
+            this.frameAddr(16, k)
+            if (w == 8) {
+                this.b.ldrb(reg, 16, 0)
+            } else if (w == 32) {
+                this.b.ldrW(reg, 16, 0)
+            } else {
+                this.b.ldrX(reg, 16, 0)
+            }
+        }
+    }
+
+    fn storeHome(k: int, reg: int, w: int) {
+        let off = this.frameOff(k)
+        if (this.homeOffFits(w, off)) {
+            if (w == 8) {
+                this.b.strb(reg, 28, off)
+            } else if (w == 32) {
+                this.b.strW(reg, 28, off)
+            } else {
+                this.b.strX(reg, 28, off)
+            }
+        } else {
+            this.frameAddr(16, k)
+            if (w == 8) {
+                this.b.strb(reg, 16, 0)
+            } else if (w == 32) {
+                this.b.strW(reg, 16, 0)
+            } else {
+                this.b.strX(reg, 16, 0)
+            }
+        }
+    }
+
+    fn loadHomeFloat(dreg: int, k: int) {
+        let off = this.frameOff(k)
+        if (off <= 32760) {
+            this.b.ldrD(dreg, 28, off)
+        } else {
+            this.frameAddr(16, k)
+            this.b.ldrD(dreg, 16, 0)
+        }
+    }
+
+    fn storeHomeFloat(k: int, dreg: int) {
+        let off = this.frameOff(k)
+        if (off <= 32760) {
+            this.b.strD(dreg, 28, off)
+        } else {
+            this.frameAddr(16, k)
+            this.b.strD(dreg, 16, 0)
         }
     }
 
@@ -430,39 +513,19 @@ class A64Emitter {
     }
 
     fn loadTmp(reg: int, w: int, t: int) {
-        let k = this.kOfTemp(t)
-        this.frameAddr(16, k)
-        if (w == 8) {
-            this.b.ldrb(reg, 16, 0)
-        } else if (w == 32) {
-            this.b.ldrW(reg, 16, 0)
-        } else {
-            this.b.ldrX(reg, 16, 0)
-        }
+        this.loadHome(reg, w, this.kOfTemp(t))
     }
 
     fn storeTmp(t: int, reg: int, w: int) {
-        let k = this.kOfTemp(t)
-        this.frameAddr(16, k)
-        if (w == 8) {
-            this.b.strb(reg, 16, 0)
-        } else if (w == 32) {
-            this.b.strW(reg, 16, 0)
-        } else {
-            this.b.strX(reg, 16, 0)
-        }
+        this.storeHome(this.kOfTemp(t), reg, w)
     }
 
     fn loadTmpFloat(dreg: int, t: int) {
-        let k = this.kOfTemp(t)
-        this.frameAddr(16, k)
-        this.b.ldrD(dreg, 16, 0)
+        this.loadHomeFloat(dreg, this.kOfTemp(t))
     }
 
     fn storeTmpFloat(t: int, dreg: int) {
-        let k = this.kOfTemp(t)
-        this.frameAddr(16, k)
-        this.b.strD(dreg, 16, 0)
+        this.storeHomeFloat(this.kOfTemp(t), dreg)
     }
 
     /// Load the address of `sym` into `reg` with a page-relative pair.
@@ -650,10 +713,24 @@ class A64Emitter {
         }
     }
 
+    /// x28 = x29 - totalK, the base of the local frame. Every home is then
+    /// `[x28, #(totalK - k)]`, which folds what used to be a separate address
+    /// computation into the load or store immediate.
+    fn frameBase() {
+        if (this.plan.totalK <= 4095) {
+            this.b.subImm(28, 29, this.plan.totalK)
+        } else {
+            this.b.movImm(28, this.plan.totalK)
+            this.b.subReg(28, 29, 28)
+        }
+    }
+
     fn prologue() {
-        this.b.stpPre(29, 30, 31, 0 - 16)
+        this.b.stpPre(29, 30, 31, 0 - 32)
+        this.b.strX(28, 31, 16)
         this.b.addImm(29, 31, 0)
         this.subSp(this.plan.totalK)
+        this.frameBase()
         if (this.plan.shadowed) {
             this.frameAddr(16, this.plan.shadowBytes)
             let packed = (SHADOW_FRAME_TAG << SHADOW_TAG_SHIFT) | (this.plan.totalK << 32) | this.plan.ncells
@@ -707,15 +784,10 @@ class A64Emitter {
                     this.b.movImm(17, 255)
                     this.b.andReg(r, r, 17)
                 }
-                this.frameAddr(16, k)
                 if (isFloatTy(ptys[i])) {
-                    this.b.strD(r, 16, 0)
-                } else if (w == 8) {
-                    this.b.strb(r, 16, 0)
-                } else if (w == 32) {
-                    this.b.strW(r, 16, 0)
+                    this.storeHomeFloat(k, r)
                 } else {
-                    this.b.strX(r, 16, 0)
+                    this.storeHome(k, r, w)
                 }
             }
             i = i + 1
@@ -724,13 +796,12 @@ class A64Emitter {
         while (i < len(ptys)) {
             let s = locs.stack[i]
             if (s >= 0) {
-                let off = 16 + 8 * s
+                let off = 32 + 8 * s
                 let k = this.kOfSlot(i)
                 if (isFloatTy(ptys[i])) {
                     this.paramAddr(16, off)
                     this.b.ldrD(0, 16, 0)
-                    this.frameAddr(16, k)
-                    this.b.strD(0, 16, 0)
+                    this.storeHomeFloat(k, 0)
                 } else {
                     this.paramAddr(16, off)
                     this.b.ldrX(17, 16, 0)
@@ -738,15 +809,7 @@ class A64Emitter {
                         this.b.movImm(16, 255)
                         this.b.andReg(17, 17, 16)
                     }
-                    this.frameAddr(16, k)
-                    let w = tyWidth(ptys[i])
-                    if (w == 8) {
-                        this.b.strb(17, 16, 0)
-                    } else if (w == 32) {
-                        this.b.strW(17, 16, 0)
-                    } else {
-                        this.b.strX(17, 16, 0)
-                    }
+                    this.storeHome(k, 17, tyWidth(ptys[i]))
                 }
             }
             i = i + 1
@@ -1536,19 +1599,11 @@ class A64Emitter {
                 let ty = this.fun.slots[s]
                 let k = this.kOfSlot(s)
                 if (isFloatTy(ty)) {
-                    this.frameAddr(16, k)
-                    this.b.ldrD(0, 16, 0)
+                    this.loadHomeFloat(0, k)
                     this.storeTmpFloat(d, 0)
                 } else {
                     let w = tyWidth(ty)
-                    this.frameAddr(16, k)
-                    if (w == 8) {
-                        this.b.ldrb(0, 16, 0)
-                    } else if (w == 32) {
-                        this.b.ldrW(0, 16, 0)
-                    } else {
-                        this.b.ldrX(0, 16, 0)
-                    }
+                    this.loadHome(0, w, k)
                     this.storeTmp(d, 0, w)
                 }
             }
@@ -1557,19 +1612,11 @@ class A64Emitter {
                 let k = this.kOfSlot(s)
                 if (isFloatTy(ty)) {
                     this.loadTmpFloat(0, v)
-                    this.frameAddr(16, k)
-                    this.b.strD(0, 16, 0)
+                    this.storeHomeFloat(k, 0)
                 } else {
                     let w = tyWidth(ty)
                     this.loadTmp(0, w, v)
-                    this.frameAddr(16, k)
-                    if (w == 8) {
-                        this.b.strb(0, 16, 0)
-                    } else if (w == 32) {
-                        this.b.strW(0, 16, 0)
-                    } else {
-                        this.b.strX(0, 16, 0)
-                    }
+                    this.storeHome(k, 0, w)
                 }
             }
             case IrInstr.LocalAddr(d, s) -> {
@@ -2093,7 +2140,8 @@ class A64Emitter {
                     case none -> {}
                 }
                 this.b.addImm(31, 29, 0)
-                this.b.ldpPost(29, 30, 31, 16)
+                this.b.ldrX(28, 31, 16)
+                this.b.ldpPost(29, 30, 31, 32)
                 this.b.ret()
             }
             case IrTerm.Unreachable -> this.b.brk(0)

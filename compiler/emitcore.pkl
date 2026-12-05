@@ -11497,10 +11497,253 @@ fn stmt1(em: Emitter, s: Stmt) -> bool {
     }
 }
 
+/// Matches the append-a-constant loop
+///
+///     while (i < n) { xs.push(c); i = i + 1 }
+///
+/// and lowers it to one `pickle_list_fill` call plus the loop's final value of
+/// `i`. The body has no other effect and `c` is a literal, so the receiver
+/// sees exactly the same sequence of elements; only the per-element push
+/// bookkeeping disappears. The fill count is clamped by the runtime, and
+/// `i` is set to `n` only on the branch where the loop would have run, so an
+/// already-finished loop leaves `i` untouched.
+fn fillPushLoop(em: Emitter, cond: Expr, body: Block) -> bool {
+    // The block parser keeps a trailing expression statement in `expr`, so a
+    // two-statement body arrives as one statement plus the step expression.
+    var stepE: Expr? = none
+    if (len(body.stmts) == 1) {
+        if (let some(e) = body.expr) {
+            stepE = e
+        } else {
+            return false
+        }
+    } else if (len(body.stmts) == 2) {
+        if (let some(_x) = body.expr) {
+            return false
+        }
+        match (body.stmts[1]) {
+            case Stmt.Expr(se) -> stepE = se
+            case _ -> {
+                return false
+            }
+        }
+    } else {
+        return false
+    }
+    var iName = ""
+    var nName = ""
+    match (cond.kind) {
+        case ExprKind.Binary(BinOp.Lt, lhs, rhs) -> {
+            match (lhs.kind) {
+                case ExprKind.Ident(a) -> iName = a
+                case _ -> {
+                    return false
+                }
+            }
+            match (rhs.kind) {
+                case ExprKind.Ident(b) -> nName = b
+                case _ -> {
+                    return false
+                }
+            }
+        }
+        case _ -> {
+            return false
+        }
+    }
+    var listName = ""
+    var listExpr: Expr? = none
+    var argV: Expr? = none
+    match (body.stmts[0]) {
+        case Stmt.Expr(pe) -> {
+            match (pe.kind) {
+                case ExprKind.Call(callee, args) -> {
+                    if (!(len(args) == 1)) {
+                        return false
+                    }
+                    if (args[0].spread) {
+                        return false
+                    }
+                    if (let some(_nm) = args[0].name) {
+                        return false
+                    }
+                    match (callee.kind) {
+                        case ExprKind.Member(obj, name) -> {
+                            if (name != "push") {
+                                return false
+                            }
+                            match (obj.kind) {
+                                case ExprKind.Ident(nm) -> {
+                                    listName = nm
+                                    listExpr = obj
+                                }
+                                case _ -> {
+                                    return false
+                                }
+                            }
+                        }
+                        case _ -> {
+                            return false
+                        }
+                    }
+                    argV = args[0].value
+                }
+                case _ -> {
+                    return false
+                }
+            }
+        }
+        case _ -> {
+            return false
+        }
+    }
+    var okArg = false
+    if (let some(ae) = argV) {
+        match (ae.kind) {
+            case ExprKind.Lit(_) -> okArg = true
+            case _ -> {}
+        }
+    }
+    if (!okArg) {
+        return false
+    }
+    var okStep = false
+    if (let some(se) = stepE) {
+        match (se.kind) {
+                case ExprKind.Assign(tgt, op, val) -> {
+                    if (op == AssignOp.Assign) {
+                        match (tgt.kind) {
+                            case ExprKind.Ident(tn) -> {
+                                if (tn == iName) {
+                                    match (val.kind) {
+                                        case ExprKind.Binary(BinOp.Add, la, ra) -> {
+                                            var lhsOk = false
+                                            match (la.kind) {
+                                                case ExprKind.Ident(ln) -> {
+                                                    if (ln == iName) {
+                                                        lhsOk = true
+                                                    }
+                                                }
+                                                case _ -> {}
+                                            }
+                                            var rhsOk = false
+                                            match (ra.kind) {
+                                                case ExprKind.Lit(l) -> {
+                                                    match (l) {
+                                                        case Lit.Int(c) -> {
+                                                            if (c == 1) {
+                                                                rhsOk = true
+                                                            }
+                                                        }
+                                                        case _ -> {}
+                                                    }
+                                                }
+                                                case _ -> {}
+                                            }
+                                            if (lhsOk && rhsOk) {
+                                                okStep = true
+                                            }
+                                        }
+                                        case _ -> {}
+                                    }
+                                }
+                            }
+                            case _ -> {}
+                        }
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    if (!okStep) {
+        return false
+    }
+    var elem = Ty.Unknown
+    var isList = false
+    var listRef = Expr(cond.span, ExprKind.Ident(listName))
+    if (let some(le) = listExpr) {
+        listRef = le
+    }
+    if (let some(pt) = tyOf(em, listRef.span)) {
+        match (pt) {
+            case Ty.List(inner) -> {
+                elem = inner
+                isList = true
+            }
+            case _ -> {}
+        }
+    }
+    if (!isList) {
+        return false
+    }
+    let repO = elemRep(em, elem, cond.span)
+    if (let none = repO) {
+        return false
+    }
+    let intElem = listIntElem(elem)
+    var iV = -1
+    if (let some(v) = expr(em, Expr(cond.span, ExprKind.Ident(iName)))) {
+        iV = v
+    } else {
+        return false
+    }
+    var nV = -1
+    if (let some(v) = expr(em, Expr(cond.span, ExprKind.Ident(nName)))) {
+        nV = v
+    } else {
+        return false
+    }
+    var cnt = temp(em)
+    instr(em, IrInstr.BinOp(cnt, IrBinOp.Sub, nV, iV))
+    let zero = intConst(em, 0)
+    var pos = temp(em)
+    instr(em, IrInstr.BinOp(pos, IrBinOp.Gt, cnt, zero))
+    let fillId = newBlock(em)
+    let endId = newBlock(em)
+    term(em, IrTerm.BranchIf(pos, fillId, endId))
+    em.cur = fillId
+    var objV = -1
+    if (let some(v) = expr(em, listRef)) {
+        objV = v
+    } else {
+        return false
+    }
+    if (let some(ae) = argV) {
+        var valV = -1
+        if (let some(v) = expr(em, ae)) {
+            valV = v
+        } else {
+            return false
+        }
+        if (intElem) {
+            externCallVoid(em, "pickle_list_fill_int", [IrTy.Ptr, IrTy.Int, IrTy.Int], [objV, valV, cnt])
+        } else if (let some(rep) = repO) {
+            let boxed = elemStoreValue(em, ae.span, valV, elem, rep)
+            if (let some(b) = boxed) {
+                externCallVoid(em, "pickle_list_fill", [IrTy.Ptr, IrTy.Ptr, IrTy.Int], [objV, b, cnt])
+            } else {
+                return false
+            }
+        }
+    }
+    let nRef = Expr(cond.span, ExprKind.Ident(nName))
+    let tgt = Expr(cond.span, ExprKind.Ident(iName))
+    let storeExpr = Expr(cond.span, ExprKind.Assign(tgt, AssignOp.Assign, nRef))
+    if (let none = expr(em, storeExpr)) {
+        return false
+    }
+    term(em, IrTerm.Branch(endId))
+    em.cur = endId
+    true
+}
+
 /// `while (cond)` lowering: the `cond` block branches into the body, which
 /// back-edges to `cond`.
 fn whileStmt(em: Emitter, cond: Expr, body: Block, span: Span) -> bool {
     let _ = span
+    if (fillPushLoop(em, cond, body)) {
+        return true
+    }
     var condId = newBlock(em)
     var bodyId = newBlock(em)
     var endId = newBlock(em)
