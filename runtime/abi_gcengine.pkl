@@ -55,7 +55,7 @@ import { shadowRegistryLockAcquire, shadowRegistryLockRelease, abiShadowRegistry
 import { abiClassOwnedMaskOf, abiClassFinalizerOf } from runtime.abi_classwords
 import { abiManagedRelease, abiRawParallelMode } from runtime.abi_raw
 import { rawLockAcquire, rawLockRelease, rawParkOn, rawWakeOn, rawWakeAllOn } from runtime.abi_lock
-import { MAP_BLOOM_OFF } from runtime.layout
+import { MAP_BLOOM_OFF, MAP_ALLOC_SIZE } from runtime.layout
 import { sysEnvPresent, sysEnvInt, sysExit } from runtime.abi_sys
 
 /// Managed class ids on object words (mirror of `runtime/object` labels).
@@ -73,6 +73,11 @@ const CLA_ENUM: int = 7
 const CLA_TUPLE: int = 8
 const CLA_STREAM: int = 9
 
+/// Object families eligible for header recycling. Bits: 1 list, 2 enum,
+/// 4 tuple, 8 user class, 16 int box, 32 stream, 64 float box, 128 bool box,
+/// 256 char box. Maps stay out until their private span pricing gets a soak.
+const GE_REUSE_CLASSES: int = 511
+
 /// Object word layout: 24-byte header + payload words.
 const HEADER_BYTES: int = 24
 const WO_CLASS: int = 1
@@ -80,6 +85,12 @@ const WO_SIZE: int = 2
 const WO_LIST_LEN: int = 3
 const WO_LIST_CAP: int = 4
 const WO_LIST_DATA: int = 5
+/// The list capacity word also carries the raw-storage flag and scalar kind in
+/// its top bits; the element span itself was allocated with the masked count.
+const LIST_CAP_MASK: int = 0x0FFFFFFFFFFFFFFF
+/// Mirrors `runtime.abi_list`'s `RAW_FLAG`: the capacity sign bit marks a list
+/// whose slots are raw scalar words, which the tracer treats as a leaf.
+const RAW_LIST_FLAG: int = 0 - 9223372036854775807 - 1
 const WO_MAP_LEN: int = 3
 const WO_MAP_CAP: int = 4
 const WO_MAP_ENTRIES: int = 5
@@ -907,6 +918,11 @@ fn geTrace(object: int) {
     if (classId == CLA_LIST) {
         unsafe {
             var header = object as *int
+            // A raw scalar list stores only int/byte/bool/char words; no slot
+            // can reference another object, so the whole span is a GC leaf.
+            if ((header[WO_LIST_CAP] & RAW_LIST_FLAG) != 0) {
+                return
+            }
             var length = header[WO_LIST_LEN]
             var data = header[WO_LIST_DATA] as *int
             if ((data as int) != 0) {
@@ -1068,16 +1084,21 @@ fn geReleaseOutOfLine(object: int) {
         var header = object as *int
         var classId = header[WO_CLASS]
         var span = 0
+        var bytes = 0
         if (classId == CLA_LIST) {
             span = header[WO_LIST_DATA]
+            bytes = (header[WO_LIST_CAP] & LIST_CAP_MASK) * 8
         } else if (classId == CLA_MAP) {
             span = header[WO_MAP_ENTRIES]
             if (span != 0) {
                 span = span - MAP_BLOOM_OFF
+                // The table allocation is the bloom words followed by `cap`
+                // key/value pairs.
+                bytes = MAP_BLOOM_OFF + header[WO_MAP_CAP] * 16
             }
         }
-        if (span != 0) {
-            abiManagedRelease(span)
+        if (span != 0 && GE_REUSE_SPANS) {
+            abiManagedRelease(span, bytes)
         }
     }
 }
@@ -1167,14 +1188,85 @@ fn geSweepCandidate(address: int) -> int {
         return 0
     }
     geReleaseOutOfLine(address)
-    // Read the size before freeing: `free` may overwrite the header.
-    var size = 0
-    unsafe {
-        size = (address as *int)[2]
-    }
+    // Read the size before handing the block back: the free-list link
+    // overwrites the header, and `regBytes` accounting needs the real bytes.
+    var size = geBlockAllocSize(address)
     regBytes = regBytes - size
-    abiManagedRelease(address)
+    geReleaseBlock(address)
     return 0
+}
+
+/// Bytes the arena reserved for an object. Header word 2 is the allocation
+/// size for every class, with the string flags packed into its low bits; maps
+/// are the one exception, because the map object reserves two private words
+/// (`MAP_MIRROR_OFF`, `MAP_OCC_OFF`) past the size it records.
+fn geBlockAllocSize(address: int) -> int {
+    unsafe {
+        var header = address as *int
+        if (header[WO_CLASS] == CLA_MAP) {
+            return MAP_ALLOC_SIZE
+        }
+        return header[WO_SIZE] & (0 - 8)
+    }
+}
+
+/// Compile-time switches for arena recycling. Dead list and map spans and
+/// dead object headers return their blocks to the owning arena's free list
+/// once the collector proves them unreachable.
+const GE_REUSE_SPANS: bool = true
+const GE_REUSE_OBJECTS: bool = true
+/// Whether a dead object of `classId` may return its block to the arena.
+fn geReuseClass(classId: int) -> bool {
+    var mask = GE_REUSE_CLASSES
+    if (classId == CLA_LIST) {
+        return (mask & 1) != 0
+    }
+    if (classId == CLA_ENUM) {
+        return (mask & 2) != 0
+    }
+    if (classId == CLA_TUPLE) {
+        return (mask & 4) != 0
+    }
+    if (classId >= 10) {
+        return (mask & 8) != 0
+    }
+    if (classId == CLA_BOX_INT) {
+        return (mask & 16) != 0
+    }
+    if (classId == CLA_STREAM) {
+        return (mask & 32) != 0
+    }
+    if (classId == CLA_BOX_FLOAT) {
+        return (mask & 64) != 0
+    }
+    if (classId == CLA_BOX_BOOL) {
+        return (mask & 128) != 0
+    }
+    if (classId == CLA_BOX_CHAR) {
+        return (mask & 256) != 0
+    }
+    false
+}
+
+fn geReleaseBlock(address: int) {
+    if (!GE_REUSE_OBJECTS) {
+        return
+    }
+    var classId = 0
+    unsafe {
+        classId = (address as *int)[WO_CLASS]
+    }
+    // Maps reserve two private words past the stored size, so their block is
+    // priced by `geBlockAllocSize`; keep them out until that path gets its own
+    // dedicated soak. Boxes are safe to recycle now that the per-value caches
+    // are unregistered and therefore never appear in the registry.
+    if (classId == CLA_MAP) {
+        return
+    }
+    if (!geReuseClass(classId)) {
+        return
+    }
+    abiManagedRelease(address, geBlockAllocSize(address))
 }
 
 /// Compact one thread's private registry block in place, exactly like the
@@ -1645,13 +1737,11 @@ fn abiEngineCollect(force: bool) {
         unsafe {
             obj = (defBase as *int)[di]
         }
-        // Read the size before freeing: `free` may overwrite the header.
-        var size = 0
-        unsafe {
-            size = (obj as *int)[2]
-        }
+        // Read the size before handing the block back: the free-list link
+        // overwrites the header.
+        var size = geBlockAllocSize(obj)
         regBytes = regBytes - size
-        abiManagedRelease(obj)
+        geReleaseBlock(obj)
         di = di + 1
     }
     defCount = 0
@@ -2005,6 +2095,6 @@ fn abiEngineManualFree(obj: *int) {
     geFreeOwnedFields(obj as int)
     geReleaseOutOfLine(obj as int)
     // Registry bookkeeping already happened inside `abiEngineUnregister`
-    // (count + bytes), so this is only the block release.
-    abiManagedRelease(obj as int)
+    // (count + bytes), so only the block itself is left.
+    geReleaseBlock(obj as int)
 }

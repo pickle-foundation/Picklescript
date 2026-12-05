@@ -371,6 +371,22 @@ class BranchFix {
     }
 }
 
+/// A list read's out-of-line result fixup. `kind` 0 decodes a boxed value,
+/// `kind` 1 returns the null element. Both live after every basic block so the
+/// raw case stays a straight-line fall-through: the only branch it executes is
+/// the not-taken `jns` that guards the decode.
+class ColdListBlock {
+    var kind: int
+    var label: int
+    var done: int
+
+    constructor(k: int, l: int, d: int) {
+        this.kind = k
+        this.label = l
+        this.done = d
+    }
+}
+
 class X64Func {
     var symbol: string
     var bytes: List<int>
@@ -665,19 +681,21 @@ class CB {
     /// `movq r64, xmm`: move the low 64 bits of an XMM register into a GPR
     /// (66 REX.W 0F 7E /r). The exact inverse of `movqXmmR11`, needed when a
     /// pinned float slot's bits are consumed as an integer (Copy, bitcast).
+    /// The ModRM reg field names the XMM source and rm names the GPR
+    /// destination, so REX.R extends `xr` and REX.B extends `reg`.
     fn movqXmmToR(reg: int, xr: int) {
         this.u8(0x66)
         var rex = 0x48
-        if (reg >= 8) {
+        if (xr >= 8) {
             rex = rex | 0x04
         }
-        if (xr >= 8) {
+        if (reg >= 8) {
             rex = rex | 0x01
         }
         this.u8(rex)
         this.u8(0x0F)
         this.u8(0x7E)
-        this.u8(0xC0 | ((reg & 7) << 3) | (xr & 7))
+        this.u8(0xC0 | ((xr & 7) << 3) | (reg & 7))
     }
 
     fn movabsImm(reg: int, imm: int) {
@@ -1058,6 +1076,49 @@ fn defTy(types: Map<int, IrTy>, v: int) -> IrTy {
     }
 }
 
+/// Copy a pin-alias map. The cross-block dataflow keeps one fresh map per
+/// block edge, so every transfer works on its own copy.
+fn aliasMapCopy(src: Map<int, int>) -> Map<int, int> {
+    var out = Map<int, int>()
+    for (k in src.keys()) {
+        out[k] = src[k]
+    }
+    out
+}
+
+fn aliasMapEq(a: Map<int, int>, b: Map<int, int>) -> bool {
+    if (len(a.keys()) != len(b.keys())) {
+        return false
+    }
+    for (k in a.keys()) {
+        if (!b.has(k) || b[k] != a[k]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Keep only the aliases present in both maps, with the same source slot.
+/// This is the meet at a control-flow join: an alias is only trustworthy when
+/// every path into the block established it.
+fn aliasMeet(a: Map<int, int>, b: Map<int, int>) {
+    let keys = a.keys()
+    for (k in keys) {
+        if (!b.has(k) || b[k] != a[k]) {
+            a.remove(k)
+        }
+    }
+}
+
+fn aliasKillSlot(m: Map<int, int>, s: int) {
+    let keys = m.keys()
+    for (k in keys) {
+        if (m.has(k) && m[k] == s) {
+            m.remove(k)
+        }
+    }
+}
+
 class TyDef {
     var d: int
     var ty: IrTy
@@ -1182,7 +1243,7 @@ const MAX_PINS: int = 7
 /// a pinned local survives every call without a spill. SysV x86-64 has no
 /// nonvolatile XMM registers, so it keeps the volatile xmm2..xmm5 pins and
 /// writes them to their homes around calls.
-const MAX_FLOAT_PINS: int = 4
+const MAX_FLOAT_PINS: int = 6
 fn floatPinRegAt(j: int, sysv: bool) -> int {
     if (sysv) {
         return 2 + j
@@ -1394,6 +1455,72 @@ fn instrReadsTmp(ins: IrInstr, t: int) -> bool {
                 if (a == t) { hit = true }
             }
         }
+    }
+    hit
+}
+
+/// True when `ins` redefines `t`. A read that follows a definition of the same
+/// temp belongs to the new value, so a cross-block flush only has to cover
+/// reads that precede any redefinition in their block.
+fn instrDefinesTmp(ins: IrInstr, t: int) -> bool {
+    var hit = false
+    match (ins) {
+        case IrInstr.Const(d, cst) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.UnOp(d, op, v) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.BinOp(d, op, a, b) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.Copy(d, v) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.Itof(d, v) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.Ftoi(d, v) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.Chartoi(d, v) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.Itochar(d, v) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.LoadSlot(d, s) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.LocalAddr(d, s) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.LoadRaw(d, addr, ty) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.GlobalAddr(d, id) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.LoadGlobal(d, id, ty) -> {
+            if (d == t) { hit = true }
+        }
+        case IrInstr.Call(d, callee, args) -> {
+            match (d) {
+                case some(dd) -> {
+                    if (dd == t) { hit = true }
+                }
+                case none -> {}
+            }
+        }
+        case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+            match (d) {
+                case some(dd) -> {
+                    if (dd == t) { hit = true }
+                }
+                case none -> {}
+            }
+        }
+        case _ -> {}
     }
     hit
 }
@@ -2734,6 +2861,8 @@ class X64Emitter {
     var cb: CB
     var fixes: List<BranchFix>
     var starts: Map<int, int>
+    /// Out-of-line list-read fixups, appended after the last block.
+    var coldList: List<ColdListBlock>
     /// True when this image can create a second Pickle thread; see
     /// `moduleCallsSpawn`. Only a spawn-capable image pays for the loop
     /// back-edge safepoints.
@@ -2786,6 +2915,11 @@ class X64Emitter {
     var fuseW: int
     var fuseImm: bool
     var fuseImmV: int
+    /// True when the fused comparison is a float one. `ucomisd` sets the same
+    /// flags as an unsigned compare, with unordered inputs setting PF as well,
+    /// so the branch sequence differs from the integer case.
+    var fuseFloat: bool
+    var fuseFloatOp: IrBinOp
     /// Counter for the negative pseudo-block ids used by backend-only inline
     /// sequences that need a local join/slow label. Real block ids are
     /// non-negative, so `-1 - n` can never collide with one in `starts`.
@@ -2805,6 +2939,13 @@ class X64Emitter {
     /// read it without a copy.
     var aliasXmm: Map<int, int>
     var aliasXSlot: Map<int, int>
+    /// Aliases every path into a block agrees on, keyed by block id. Seeded at
+    /// block entry so a value loaded in a predecessor can stay in its pin
+    /// register instead of being stored to its temp home at the edge.
+    var entryAliasInt: Map<int, Map<int, int>>
+    var entryAliasFlt: Map<int, Map<int, int>>
+    /// Successors of each block, from the same terminator scan.
+    var succs: Map<int, List<int>>
     /// Id of the block currently being lowered. `flushPend` uses it to tell a
     /// same-block consumer (the value is still in rax) from a read on another
     /// path or on the next loop iteration, which needs the home written.
@@ -2853,6 +2994,8 @@ class X64Emitter {
         this.cb = CB()
         this.fixes = [BranchFix(0, 0)]
         this.fixes.pop()
+        this.coldList = [ColdListBlock(0, 0, 0)]
+        this.coldList.pop()
         this.starts = {0: 0}
         this.starts.remove(0)
         this.loopHeads = {0: true}
@@ -2875,6 +3018,8 @@ class X64Emitter {
         this.fuseW = 64
         this.fuseImm = false
         this.fuseImmV = 0
+        this.fuseFloat = false
+        this.fuseFloatOp = IrBinOp.Add
         this.inlineLab = 0
         this.aliasReg = {0: 0}
         this.aliasReg.remove(0)
@@ -2886,6 +3031,12 @@ class X64Emitter {
         this.aliasXmm.remove(0)
         this.aliasXSlot = {0: 0}
         this.aliasXSlot.remove(0)
+        this.entryAliasInt = {0: Map<int, int>()}
+        this.entryAliasInt.remove(0)
+        this.entryAliasFlt = {0: Map<int, int>()}
+        this.entryAliasFlt.remove(0)
+        this.succs = {0: List<int>()}
+        this.succs.remove(0)
         // A private decrementing copy: plan.tempUses stays the static count the
         // deferral decisions use.
         this.tmpLeft = {0: 0}
@@ -3430,13 +3581,18 @@ class X64Emitter {
     }
 
     /// Spill every live alias of `s` except `keep` (the value about to be
-    /// written to the slot's register).
+    /// written to the slot's register). A dead alias is dropped outright: its
+    /// home is never read again, and writing it would be pure work.
     fn flushSlotAliases(s: int, keep: int) {
         let ts = this.aliasSlot.keys()
         for (t in ts) {
-            if (t != keep && this.aliasSlot.has(t) && this.aliasSlot[t] == s
-                && tempUseCount(this.tmpLeft, t) > 0) {
-                this.flushAlias(t)
+            if (t != keep && this.aliasSlot.has(t) && this.aliasSlot[t] == s) {
+                if (tempUseCount(this.tmpLeft, t) > 0
+                    || this.tempReadOutside(t, this.curBlock)) {
+                    this.flushAlias(t)
+                } else {
+                    this.dropAlias(t)
+                }
             }
         }
     }
@@ -3606,11 +3762,12 @@ class X64Emitter {
     fn flushXSlotAliases(s: int) {
         let ts = this.aliasXmm.keys()
         for (t in ts) {
-            if (this.aliasXmm.has(t) && this.aliasXSlot[t] == s
-                && tempUseCount(this.tmpLeft, t) > 0) {
-                this.cb.stsd(this.aliasXmm[t], this.kOfTemp(t))
-                this.aliasXmm.remove(t)
-                this.aliasXSlot.remove(t)
+            if (this.aliasXmm.has(t) && this.aliasXSlot[t] == s) {
+                if (tempUseCount(this.tmpLeft, t) > 0
+                    || this.tempReadOutside(t, this.curBlock)) {
+                    this.cb.stsd(this.aliasXmm[t], this.kOfTemp(t))
+                }
+                this.dropXAlias(t)
             }
         }
     }
@@ -3650,41 +3807,217 @@ class X64Emitter {
     }
 
     /// True when `t`, a `LoadSlot` result defined in block `bi`, is read from
-    /// any other block. Aliases only live in their pin register inside the
-    /// block that loaded them, so exactly these reads force a store to the
-    /// home before that block's terminator.
+    /// any other block before that block redefines it. Aliases only live in
+    /// their pin register inside the block that loaded them, so exactly these
+    /// reads force a store to the home before that block's terminator. A read
+    /// after a redefinition consumes the new value and does not count.
+    fn blockReadsBeforeDef(blk: IrBlock, t: int) -> bool {
+        for (ins in blk.instrs) {
+            if (instrReadsTmp(ins, t)) {
+                return true
+            }
+            if (instrDefinesTmp(ins, t)) {
+                return false
+            }
+        }
+        match (blk.term) {
+            case IrTerm.BranchIf(c, tn, el) -> {
+                if (c == t) {
+                    return true
+                }
+            }
+            case IrTerm.Return(v) -> {
+                match (v) {
+                    case some(tv) -> {
+                        if (tv == t) {
+                            return true
+                        }
+                    }
+                    case none -> {}
+                }
+            }
+            case _ -> {}
+        }
+        false
+    }
+
     fn tempReadOutside(t: int, bi: int) -> bool {
         var j = 0
         while (j < len(this.fun.blocks)) {
             if (j != bi) {
-                let blk = this.fun.blocks[j]
-                for (ins in blk.instrs) {
-                    if (instrReadsTmp(ins, t)) {
-                        return true
-                    }
-                }
-                match (blk.term) {
-                    case IrTerm.BranchIf(c, tn, el) -> {
-                        if (c == t) {
-                            return true
-                        }
-                    }
-                    case IrTerm.Return(v) -> {
-                        match (v) {
-                            case some(tv) -> {
-                                if (tv == t) {
-                                    return true
-                                }
-                            }
-                            case none -> {}
-                        }
-                    }
-                    case _ -> {}
+                if (this.blockReadsBeforeDef(this.fun.blocks[j], t)) {
+                    return true
                 }
             }
             j = j + 1
         }
         false
+    }
+
+    /// Compute the aliases valid at each block entry, and the aliases each
+    /// block leaves for its successors. A `LoadSlot` of a pinned slot names the
+    /// pin register without a copy; as long as no store to that slot and no
+    /// redefinition of the temp intervenes, the register still holds the value
+    /// in every successor. The flow is a standard forward intersection: a pair
+    /// survives a join only when every predecessor leaves it live.
+    fn computeAliasFlow() {
+        this.succs = {0: List<int>()}
+        this.succs.remove(0)
+        var preds = {0: List<int>()}
+        preds.remove(0)
+        for (b in this.fun.blocks) {
+            this.succs[b.id] = List<int>()
+            preds[b.id] = List<int>()
+        }
+        for (b in this.fun.blocks) {
+            match (b.term) {
+                case IrTerm.Branch(t) -> this.succs[b.id].push(t)
+                case IrTerm.BranchIf(_, tn, el) -> {
+                    this.succs[b.id].push(tn)
+                    this.succs[b.id].push(el)
+                }
+                case _ -> {}
+            }
+        }
+        for (b in this.fun.blocks) {
+            for (t in this.succs[b.id]) {
+                if (preds.has(t)) {
+                    preds[t].push(b.id)
+                }
+            }
+            this.entryAliasInt[b.id] = Map<int, int>()
+            this.entryAliasFlt[b.id] = Map<int, int>()
+        }
+        var outInt = Map<int, Map<int, int>>()
+        var outFlt = Map<int, Map<int, int>>()
+        for (b in this.fun.blocks) {
+            outInt[b.id] = Map<int, int>()
+            outFlt[b.id] = Map<int, int>()
+        }
+        var guard = 0
+        var changed = true
+        while (changed && guard < len(this.fun.blocks) * 16 + 64) {
+            changed = false
+            guard = guard + 1
+            for (b in this.fun.blocks) {
+                var inI = Map<int, int>()
+                var inF = Map<int, int>()
+                let ps = preds[b.id]
+                if (b.id != this.fun.entry && len(ps) > 0) {
+                    var first = true
+                    for (p in ps) {
+                        if (first) {
+                            inI = aliasMapCopy(outInt[p])
+                            inF = aliasMapCopy(outFlt[p])
+                            first = false
+                        } else {
+                            aliasMeet(inI, outInt[p])
+                            aliasMeet(inF, outFlt[p])
+                        }
+                    }
+                }
+                if (!aliasMapEq(inI, this.entryAliasInt[b.id])
+                    || !aliasMapEq(inF, this.entryAliasFlt[b.id])) {
+                    this.entryAliasInt[b.id] = inI
+                    this.entryAliasFlt[b.id] = inF
+                    changed = true
+                }
+                let oi = aliasMapCopy(inI)
+                let of = aliasMapCopy(inF)
+                this.aliasTransfer(b, oi, of)
+                if (!aliasMapEq(oi, outInt[b.id]) || !aliasMapEq(of, outFlt[b.id])) {
+                    outInt[b.id] = oi
+                    outFlt[b.id] = of
+                    changed = true
+                }
+            }
+        }
+    }
+
+    /// Transfer one block's instructions over its entry alias sets. A slot
+    /// store kills every alias of that slot; any other definition retires the
+    /// temp's old alias but leaves the pin alone.
+    fn aliasTransfer(b: IrBlock, a: Map<int, int>, f: Map<int, int>) {
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.LoadSlot(d, s) -> {
+                    a.remove(d)
+                    f.remove(d)
+                    if (this.plan.slotReg.has(s) && !isManaged(this.fun.slots[s])) {
+                        a[d] = s
+                    } else if (this.plan.floatSlotReg.has(s)) {
+                        f[d] = s
+                    }
+                }
+                case IrInstr.StoreSlot(s, v) -> {
+                    aliasKillSlot(a, s)
+                    aliasKillSlot(f, s)
+                }
+                case _ -> {
+                    match (insTyDef(this.m, this.fun, this.plan.types, ins)) {
+                        case some(td) -> {
+                            a.remove(td.d)
+                            f.remove(td.d)
+                        }
+                        case none -> {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// True when every successor inherits the alias `(t, s)` from this block,
+    /// so the edge needs no home store. A block with no successors has no
+    /// successor to please; the terminator consumes the value from the pin
+    /// directly.
+    fn aliasSurvivesEdge(bi: int, t: int, s: int, flt: bool) -> bool {
+        if (!this.succs.has(bi)) {
+            return false
+        }
+        let qs = this.succs[bi]
+        if (len(qs) == 0) {
+            return false
+        }
+        for (q in qs) {
+            if (flt) {
+                if (!this.entryAliasFlt.has(q) || !this.entryAliasFlt[q].has(t)
+                    || this.entryAliasFlt[q][t] != s) {
+                    return false
+                }
+            } else {
+                if (!this.entryAliasInt.has(q) || !this.entryAliasInt[q].has(t)
+                    || this.entryAliasInt[q][t] != s) {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    /// Install the aliases every path into `bi` agrees on. The defining block
+    /// already put the value in the pin register and nothing on the edge
+    /// clobbers it, so this only restores the emitter's bookkeeping.
+    fn seedAliases(bi: int) {
+        if (!this.entryAliasInt.has(bi) || !this.entryAliasFlt.has(bi)) {
+            return
+        }
+        let its = this.entryAliasInt[bi].keys()
+        for (t in its) {
+            let s = this.entryAliasInt[bi][t]
+            if (this.plan.slotReg.has(s)) {
+                this.aliasReg[t] = this.plan.slotReg[s]
+                this.aliasSlot[t] = s
+                this.aliasW[t] = tyWidth(this.fun.slots[s])
+            }
+        }
+        let fts = this.entryAliasFlt[bi].keys()
+        for (t in fts) {
+            let s = this.entryAliasFlt[bi][t]
+            if (this.plan.floatSlotReg.has(s)) {
+                this.aliasXmm[t] = this.plan.floatSlotReg[s]
+                this.aliasXSlot[t] = s
+            }
+        }
     }
 
     /// Materialise the aliases read outside the current block. Every path out
@@ -3695,14 +4028,18 @@ class X64Emitter {
         let ts = this.aliasSlot.keys()
         for (t in ts) {
             if (this.aliasSlot.has(t) && this.tempReadOutside(t, bi)) {
-                this.flushAlias(t)
+                if (!this.aliasSurvivesEdge(bi, t, this.aliasSlot[t], false)) {
+                    this.flushAlias(t)
+                }
             }
         }
         let xs = this.aliasXmm.keys()
         for (t in xs) {
             if (this.aliasXmm.has(t) && this.tempReadOutside(t, bi)) {
-                this.cb.stsd(this.aliasXmm[t], this.kOfTemp(t))
-                this.dropXAlias(t)
+                if (!this.aliasSurvivesEdge(bi, t, this.aliasXSlot[t], true)) {
+                    this.cb.stsd(this.aliasXmm[t], this.kOfTemp(t))
+                    this.dropXAlias(t)
+                }
             }
         }
     }
@@ -3827,6 +4164,7 @@ class X64Emitter {
                     case Callee.Extern(id) -> {
                         let e = this.m.externs[id]
                         if (w == 64 && (e.symbol == "pickle_list_get" && len(args) == 2
+                            || e.symbol == "pickle_list_get_int" && len(args) == 2
                             || e.symbol == "pickle_list_set" && len(args) == 3
                             || e.symbol == "pickle_list_set_int" && len(args) == 3
                             || e.symbol == "pickle_list_push" && len(args) == 2
@@ -4026,16 +4364,21 @@ class X64Emitter {
                 this.raxW = 32
             }
             case IrInstr.LoadSlot(d, s) -> {
-                if (!this.plan.slotReg.has(s)) {
+                // A pinned slot is read through its register without touching
+                // rax, integer or float. An unpinned float slot reads its bits
+                // into rax through the integer path.
+                if (!this.plan.slotReg.has(s) && !this.plan.floatSlotReg.has(s)) {
                     this.raxT = d
                     this.raxW = tyWidth(this.fun.slots[s])
                 }
             }
             case IrInstr.StoreSlot(s, v) -> {
-                // A pinned slot is written with a register move, which leaves
-                // the value in rax alone only when the source was not loaded
-                // there; the deflection below covers the common case.
-                if (!this.plan.slotReg.has(s)) {
+                // An unpinned integer store loads the value into rax before
+                // writing the home. Every other store either moves a pin
+                // register or goes through an XMM register, so rax does not
+                // hold `v` afterwards and must not claim it.
+                if (!this.plan.slotReg.has(s) && !this.plan.floatSlotReg.has(s)
+                    && !isFloatTy(this.fun.slots[s])) {
                     this.raxT = v
                     this.raxW = tyWidth(this.fun.slots[s])
                 }
@@ -4722,6 +5065,50 @@ class X64Emitter {
         }
     }
 
+    /// Emit `xmm0 = xmm0 op operand` for scalar doubles. `modrm` names the
+    /// second register: 0xC1 reads xmm1, 0xC0 reads xmm0 again.
+    fn emitFloatArith(op: IrBinOp, modrm: int) {
+        this.cb.u8(0xF2)
+        this.cb.u8(0x0F)
+        match (op) {
+            case IrBinOp.Add -> this.cb.u8(0x58)
+            case IrBinOp.Sub -> this.cb.u8(0x5C)
+            case IrBinOp.Mul -> this.cb.u8(0x59)
+            case IrBinOp.Div -> this.cb.u8(0x5E)
+            case _ -> this.fail("bad float binop")
+        }
+        this.cb.u8(modrm)
+    }
+
+    /// If `t` is a float constant equal to 2^k with k >= 1 and a representable
+    /// reciprocal, return the bits of 2^-k. Dividing by such a constant can be
+    /// rewritten to multiplication, because an exact power of two scales the
+    /// exponent without rounding: both forms produce the same IEEE result.
+    fn floatPow2Recip(t: int) -> int {
+        if (!this.plan.constVals.has(t)) {
+            return 0 - 1
+        }
+        let bits = this.plan.constVals[t]
+        // Positive finite power of two: sign clear, zero mantissa, exponent in
+        // the normal range.
+        if (bits < 0 || (bits & 0x000FFFFFFFFFFFFF) != 0) {
+            return 0 - 1
+        }
+        let ef = (bits >> 52) & 0x7FF
+        if (ef < 1 || ef >= 2047) {
+            return 0 - 1
+        }
+        let e = ef - 1023
+        if (e < 1) {
+            return 0 - 1
+        }
+        if (e <= 1022) {
+            return (1023 - e) << 52
+        }
+        // 2^-e is subnormal: zero exponent field and one mantissa bit.
+        return 1 << (1074 - e)
+    }
+
     fn emitBinOp(d: int, op: IrBinOp, a: int, b: int) {
         let ta = this.typeOfT(a)
         let kd = this.kOfTemp(d)
@@ -4748,48 +5135,50 @@ class X64Emitter {
                 this.floatCmpSeq(op)
                 this.putRes(d, 8, kd)
             } else {
-                // `b` may already be the tracked value in xmm0 (the divisor
-                // `itof` just produced, for instance). Park it in xmm1 before
-                // `a` claims xmm0, moving any deferred home with it.
-                if (b != a && this.fxOf(0) == b) {
-                    let bk = this.fxK[0]
-                    this.dropFxReg(1)
-                    this.cb.movsdRR(1, 0)
-                    this.fxT[1] = b
-                    this.fxK[1] = bk
-                    this.fxT[0] = 0 - 1
-                    this.fxK[0] = 0 - 1
+                let rec = if (op == IrBinOp.Div) { this.floatPow2Recip(b) } else { 0 - 1 }
+                if (a == b) {
+                    // `x op x` needs the value in one slot only; the ModRM byte
+                    // names xmm0 on both sides instead of copying to xmm1.
+                    this.loadTmpFloat(0, a)
+                    this.emitFloatArith(op, 0xC0)
+                    this.putResFloat(d, kd)
+                } else if (rec >= 0) {
+                    // `x / 2^k` equals `x * 2^-k` for every input: the
+                    // reciprocal is exact, so the rounded result is identical,
+                    // and a multiply has a much shorter latency than a divide.
+                    this.loadTmpFloat(0, a)
+                    this.parkFxReg(1)
+                    this.cb.movabsImm(11, rec)
+                    this.cb.movqXmmR11(1)
+                    this.noteOverwriteFx(1)
+                    this.emitFloatArith(IrBinOp.Mul, 0xC1)
+                    this.putResFloat(d, kd)
+                } else {
+                    // `b` may already be the tracked value in xmm0 (the divisor
+                    // `itof` just produced, for instance). Park it in xmm1 before
+                    // `a` claims xmm0, moving any deferred home with it.
+                    if (b != a && this.fxOf(0) == b) {
+                        let bk = this.fxK[0]
+                        this.dropFxReg(1)
+                        this.cb.movsdRR(1, 0)
+                        this.fxT[1] = b
+                        this.fxK[1] = bk
+                        this.fxT[0] = 0 - 1
+                        this.fxK[0] = 0 - 1
+                    }
+                    this.loadTmpFloat(0, a)
+                    // A value already cached in a spare XMM can be named by
+                    // the ModRM byte directly. A copy through xmm1 would add
+                    // an instruction on the critical path for no reason.
+                    let ar = this.fxFind(b)
+                    if (ar >= 1) {
+                        this.emitFloatArith(op, 0xC0 + ar)
+                    } else {
+                        this.loadTmpFloat(1, b)
+                        this.emitFloatArith(op, 0xC1)
+                    }
+                    this.putResFloat(d, kd)
                 }
-                this.loadTmpFloat(0, a)
-                this.loadTmpFloat(1, b)
-                match (op) {
-                    case IrBinOp.Add -> {
-                        this.cb.u8(0xF2)
-                        this.cb.u8(0x0F)
-                        this.cb.u8(0x58)
-                        this.cb.u8(0xC1)
-                    }
-                    case IrBinOp.Sub -> {
-                        this.cb.u8(0xF2)
-                        this.cb.u8(0x0F)
-                        this.cb.u8(0x5C)
-                        this.cb.u8(0xC1)
-                    }
-                    case IrBinOp.Mul -> {
-                        this.cb.u8(0xF2)
-                        this.cb.u8(0x0F)
-                        this.cb.u8(0x59)
-                        this.cb.u8(0xC1)
-                    }
-                    case IrBinOp.Div -> {
-                        this.cb.u8(0xF2)
-                        this.cb.u8(0x0F)
-                        this.cb.u8(0x5E)
-                        this.cb.u8(0xC1)
-                    }
-                    case _ -> this.fail("bad float binop")
-                }
-                this.putResFloat(d, kd)
             }
         } else {
             let w = tyWidth(ta)
@@ -5258,18 +5647,21 @@ class X64Emitter {
         }
     }
 
-    /// `pickle_list_get(list, index)` inlined: signed bounds check, then the
-    /// element load. Mirrors `abiListGet` exactly: a negative index is rejected
-    /// before the element address is formed. Static bounds checks cover literal
-    /// indexes, but a runtime-computed `0 - 1` reaches this path.
+    /// `pickle_list_get(list, index)` inlined: bounded element load for the
+    /// ordinary tagged/boxed spelling. A raw scalar list cannot hand its slot
+    /// word back as a pointer, so the sign bit of the capacity word routes it
+    /// to the runtime body, which re-boxes with the stored scalar kind.
     fn emitInlineListGet(d: int, listT: int, indexT: int) {
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let isNull = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, indexT)
-        // The hot path falls through: load the data pointer, compare the
-        // index against the length in memory, and jump straight to the
-        // element load. A negative index reads as a huge unsigned value and
-        // lands on the same cold arm as an index past the end. Only the cold
-        // arm pays a jump.
+        // rax = data; a negative index reads as a huge unsigned value and
+        // lands on the same null arm as an index past the end.
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
@@ -5278,19 +5670,74 @@ class X64Emitter {
         this.cb.u8(0x3B)
         this.cb.u8(0x51)
         this.cb.u8(24)
-        this.cb.u8(0x72)
-        this.cb.u8(0x04)
-        // null:
-        this.cb.u8(0x31)
-        this.cb.u8(0xC0)
-        this.cb.u8(0xEB)
-        this.cb.u8(0x04)
+        this.emitJcc(0x03, isNull)
         // rax = ((*int) list[DATA_WORD])[index]
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x04)
         this.cb.u8(0xD0)
+        // cmp qword [rcx + 32], 0; js slow (raw capacity is negative)
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x08, slow)
+        this.emitJmp(done)
+        this.starts[isNull] = this.cb.size()
+        this.cb.u8(0x31)
+        this.cb.u8(0xC0)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(2)
+        this.callIndirectFx("pickle_list_get")
+        this.starts[done] = this.cb.size()
         this.putRes(d, 64, this.kOfTemp(d))
+        this.clobberRcx()
+    }
+
+    /// `pickle_list_get_int` / `_bool` / `_char` inlined. A raw list answers
+    /// its stored word directly; the tagged/boxed spelling decodes through the
+    /// low bit and the box payload, exactly like `listSlotToInt`. `w` is the
+    /// result width (64, 8 or 32) so each family stores only its own bits.
+    fn emitInlineListGetScalar(d: int, listT: int, indexT: int, w: int) {
+        let boxed = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let isNull = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, listT)
+        this.loadTmp(2, 64, indexT)
+        // rax = data; if (index >=u len) -> 0.
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(40)
+        this.cb.u8(0x48)
+        this.cb.u8(0x3B)
+        this.cb.u8(0x51)
+        this.cb.u8(24)
+        this.emitJcc(0x03, isNull)
+        // rax = data[index]
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x04)
+        this.cb.u8(0xD0)
+        // A raw slot already holds the scalar word: only a boxed element needs
+        // a decode, and that block is emitted after every basic block. A raw
+        // read therefore takes no branch at all beyond the bounds check.
+        // cmp qword [rcx + 32], 0; jns boxed
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x09, boxed)
+        this.starts[done] = this.cb.size()
+        this.putRes(d, w, this.kOfTemp(d))
+        this.coldList.push(ColdListBlock(0, boxed, done))
+        this.coldList.push(ColdListBlock(1, isNull, done))
     }
 
     /// `pickle_list_set(list, index, value)` inlined. The runtime rejects
@@ -5299,6 +5746,10 @@ class X64Emitter {
     /// The store cannot allocate or collect, so publishing the already-rooted
     /// value directly into the existing element span is safe.
     fn emitInlineListSet(listT: int, indexT: int, valT: int) {
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, indexT)
         this.loadTmp(8, 64, valT)
@@ -5313,24 +5764,40 @@ class X64Emitter {
         this.cb.u8(0x3B)
         this.cb.u8(0x51)
         this.cb.u8(24)
-        this.cb.u8(0x73)
-        this.cb.u8(0x04)
+        this.emitJcc(0x03, done)
+        // A raw list stores a scalar word, so writing a boxed pointer would
+        // corrupt it; let the runtime decode by the stored kind.
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x08, slow)
         // data[index] = value
         this.cb.u8(0x4C)
         this.cb.u8(0x89)
         this.cb.u8(0x04)
         this.cb.u8(0xD0)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(3)
+        this.callIndirectFx("pickle_list_set")
+        this.starts[done] = this.cb.size()
+        this.clobberRcx()
     }
 
     /// `pickle_list_set_int(list, index, value)` inlined. Same bounds rules as
-    /// `emitInlineListSet`, then the scalar word is tagged as `(v << 1) | 1`.
-    /// Values outside the tagged window keep the runtime path, which boxes
-    /// them. The range check is `(v << 1) >> 1 == v`, an exact test that costs
-    /// three instructions on the always-small hot path.
+    /// `emitInlineListSet`. A raw list stores the value word as-is; the
+    /// tagged/boxed spelling tags it as `(v << 1) | 1` and keeps the runtime
+    /// path for values outside the tagged window. The range check is
+    /// `(v << 1) >> 1 == v`, an exact test that costs three instructions on
+    /// the always-small hot path.
     fn emitInlineListSetInt(listT: int, indexT: int, valT: int) {
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, indexT)
         this.loadTmp(8, 64, valT)
+        let raw = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
         let slow = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
         let done = 0 - 1 - this.inlineLab
@@ -5345,6 +5812,13 @@ class X64Emitter {
         this.cb.u8(0x39)
         this.cb.u8(0xC2)
         this.emitJcc(0x03, done)
+        // cmp qword [rcx + 32], 0; js raw
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x08, raw)
         // rax = (v << 1) >> 1; if (rax != v), the value needs a box.
         this.cb.u8(0x4C)
         this.cb.u8(0x89)
@@ -5379,6 +5853,17 @@ class X64Emitter {
         this.cb.u8(0x04)
         this.cb.u8(0xD1)
         this.emitJmp(done)
+        this.starts[raw] = this.cb.size()
+        // r9 = data; data[index] = value (no tag, no window check).
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x49)
+        this.cb.u8(40)
+        this.cb.u8(0x4D)
+        this.cb.u8(0x89)
+        this.cb.u8(0x04)
+        this.cb.u8(0xD1)
+        this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(3)
         this.callIndirectFx("pickle_list_set_int")
@@ -5393,10 +5878,42 @@ class X64Emitter {
     fn emitInlineListPushInt(listT: int, valT: int) {
         this.loadTmp(1, 64, listT)
         this.loadTmp(2, 64, valT)
+        let raw = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
         let slow = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
         let done = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
+        // rax = len (24); r8 = cap (32); if (len >= cap), grow. The capacity
+        // word also carries the raw flag and scalar kind in its top bits, so
+        // shift them out before the compare.
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(32)
+        this.cb.u8(0x49)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x04)
+        this.cb.u8(0x49)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE8)
+        this.cb.u8(0x04)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC0)
+        this.emitJcc(0x03, slow)
+        // cmp qword [rcx + 32], 0; js raw
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x08, raw)
         // rax = (v << 1) >> 1; if (rax != v), the value needs a box.
         this.cb.u8(0x48)
         this.cb.u8(0x89)
@@ -5411,19 +5928,11 @@ class X64Emitter {
         this.cb.u8(0x39)
         this.cb.u8(0xC2)
         this.emitJcc(0x05, slow)
-        // rax = len (24); r8 = cap (32); if (len >= cap), grow.
+        // The tag check used rax as scratch; reload len before indexing.
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
         this.cb.u8(24)
-        this.cb.u8(0x4C)
-        this.cb.u8(0x8B)
-        this.cb.u8(0x41)
-        this.cb.u8(32)
-        this.cb.u8(0x4C)
-        this.cb.u8(0x39)
-        this.cb.u8(0xC0)
-        this.emitJcc(0x03, slow)
         // r10 = tag; r9 = data; data[len] = tag; len = len + 1.
         this.cb.u8(0x49)
         this.cb.u8(0x89)
@@ -5451,9 +5960,133 @@ class X64Emitter {
         this.cb.u8(0x41)
         this.cb.u8(24)
         this.emitJmp(done)
+        this.starts[raw] = this.cb.size()
+        // r9 = data; data[len] = value; len = len + 1.
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x49)
+        this.cb.u8(40)
+        this.cb.u8(0x49)
+        this.cb.u8(0x89)
+        this.cb.u8(0x14)
+        this.cb.u8(0xC1)
+        this.cb.u8(0x48)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xC0)
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.sysvArgShuffle(2)
         this.callIndirectFx("pickle_list_push_int")
+        this.starts[done] = this.cb.size()
+        this.clobberRcx()
+    }
+
+    /// `pickle_list_push_bool` / `_char` inlined. Only the raw spelling has a
+    /// leaf fast path (one store plus the length bump); a non-raw list has to
+    /// box the value, which is the runtime body's job.
+    fn emitInlineListPushScalar(listT: int, valT: int, valW: int, sym: string) {
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, listT)
+        this.loadTmp(2, valW, valT)
+        // rax = len; r8 = cap with the meta bits cleared; if (len >= cap) slow.
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(32)
+        this.cb.u8(0x49)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x04)
+        this.cb.u8(0x49)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE8)
+        this.cb.u8(0x04)
+        this.cb.u8(0x4C)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC0)
+        this.emitJcc(0x03, slow)
+        // cmp qword [rcx + 32], 0; js slow (non-raw needs a box)
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x09, slow)
+        // r9 = data; data[len] = value; len = len + 1.
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x49)
+        this.cb.u8(40)
+        this.cb.u8(0x49)
+        this.cb.u8(0x89)
+        this.cb.u8(0x14)
+        this.cb.u8(0xC1)
+        this.cb.u8(0x48)
+        this.cb.u8(0xFF)
+        this.cb.u8(0xC0)
+        this.cb.u8(0x48)
+        this.cb.u8(0x89)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(2)
+        this.callIndirectFx(sym)
+        this.starts[done] = this.cb.size()
+        this.clobberRcx()
+    }
+
+    /// `pickle_list_set_bool` / `_char` inlined for a raw list. The bound rule
+    /// matches `emitInlineListSet`; a non-raw list re-enters the runtime body
+    /// so the value is boxed with the right class.
+    fn emitInlineListSetScalar(listT: int, indexT: int, valT: int, valW: int, sym: string) {
+        let slow = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        let done = 0 - 1 - this.inlineLab
+        this.inlineLab = this.inlineLab + 1
+        this.loadTmp(1, 64, listT)
+        this.loadTmp(2, 64, indexT)
+        this.loadTmp(8, valW, valT)
+        // rax = len; if (index >=u len) return.
+        this.cb.u8(0x48)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x41)
+        this.cb.u8(24)
+        this.cb.u8(0x48)
+        this.cb.u8(0x39)
+        this.cb.u8(0xC2)
+        this.emitJcc(0x03, done)
+        // cmp qword [rcx + 32], 0; js slow
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x09, slow)
+        // r9 = data; data[index] = value.
+        this.cb.u8(0x4C)
+        this.cb.u8(0x8B)
+        this.cb.u8(0x49)
+        this.cb.u8(40)
+        this.cb.u8(0x4D)
+        this.cb.u8(0x89)
+        this.cb.u8(0x04)
+        this.cb.u8(0xD1)
+        this.emitJmp(done)
+        this.starts[slow] = this.cb.size()
+        this.sysvArgShuffle(3)
+        this.callIndirectFx(sym)
         this.starts[done] = this.cb.size()
         this.clobberRcx()
     }
@@ -5482,7 +6115,8 @@ class X64Emitter {
         this.inlineLab = this.inlineLab + 1
         let done = 0 - 1 - this.inlineLab
         this.inlineLab = this.inlineLab + 1
-        // rax = list[LEN_WORD] (24); r8 = list[CAP_WORD] (32).
+        // rax = list[LEN_WORD] (24); r8 = list[CAP_WORD] (32), with the raw
+        // flag and scalar kind shifted out before the capacity compare.
         this.cb.u8(0x48)
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
@@ -5491,12 +6125,28 @@ class X64Emitter {
         this.cb.u8(0x8B)
         this.cb.u8(0x41)
         this.cb.u8(32)
+        this.cb.u8(0x49)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE0)
+        this.cb.u8(0x04)
+        this.cb.u8(0x49)
+        this.cb.u8(0xC1)
+        this.cb.u8(0xE8)
+        this.cb.u8(0x04)
         // cmp rax, r8; jae slow - unsigned, so a full list takes the growth
         // path and no other value can pass.
         this.cb.u8(0x4C)
         this.cb.u8(0x39)
         this.cb.u8(0xC0)
         this.emitJcc(0x03, slow)
+        // A raw list holds scalar words; a pointer store would corrupt the
+        // slot, so the runtime body decodes and stores by the scalar kind.
+        this.cb.u8(0x48)
+        this.cb.u8(0x83)
+        this.cb.u8(0x79)
+        this.cb.u8(32)
+        this.cb.u8(0x00)
+        this.emitJcc(0x08, slow)
         // r9 = list[DATA_WORD] (40); data[len] = value; len = len + 1.
         this.cb.u8(0x4C)
         this.cb.u8(0x8B)
@@ -6566,14 +7216,15 @@ class X64Emitter {
         this.cb.u8(0x85)
         this.cb.u8(0xC0)
         this.emitJcc(0x05, done)
-        // Small-value miss: allocate, stamp, register, then publish into the
-        // table so later calls canonicalise to the same box.
+        // Small-value miss: allocate, stamp, publish into the table, and
+        // deliberately skip registration. The table is raw storage the
+        // collector cannot trace, so a registered entry would look dead once
+        // the local dies, get swept, and have its block handed out again while
+        // the cache still returns that address. Unregistered means unfreed,
+        // which is exactly the cache's contract (mirrors `abiBoxI64`).
         this.emitInlineManagedAllocConst(d, 32)
         this.loadTmp(0, 64, d)
         this.emitStampIntBox(arg)
-        this.cb.st(0, 64, this.kOfTemp(d))
-        this.emitInlineEngineRegister(none, d)
-        this.cb.ld(0, 64, this.kOfTemp(d))
         this.cb.movabsReloc(8, "pkl_global_smallBoxTab")
         this.cb.u8(0x4D)
         this.cb.u8(0x8B)
@@ -7823,12 +8474,47 @@ class X64Emitter {
                 case none -> {}
             }
         }
+        if (sum == "pickle_list_get_int" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineListGetScalar(dd, args[0], args[1], 64)
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_list_get_bool" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineListGetScalar(dd, args[0], args[1], 8)
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_list_get_char" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineListGetScalar(dd, args[0], args[1], 32)
+                    return
+                }
+                case none -> {}
+            }
+        }
         if (sum == "pickle_list_set" && len(args) == 3) {
             this.emitInlineListSet(args[0], args[1], args[2])
             return
         }
         if (sum == "pickle_list_set_int" && len(args) == 3) {
             this.emitInlineListSetInt(args[0], args[1], args[2])
+            return
+        }
+        if (sum == "pickle_list_set_bool" && len(args) == 3) {
+            this.emitInlineListSetScalar(args[0], args[1], args[2], 8, "pickle_list_set_bool")
+            return
+        }
+        if (sum == "pickle_list_set_char" && len(args) == 3) {
+            this.emitInlineListSetScalar(args[0], args[1], args[2], 32, "pickle_list_set_char")
             return
         }
         if (sum == "pickle_list_push" && len(args) == 2 && ret == IrTy.Unit) {
@@ -7844,6 +8530,24 @@ class X64Emitter {
             match (d) {
                 case none -> {
                     this.emitInlineListPushInt(args[0], args[1])
+                    return
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_list_push_bool" && len(args) == 2 && ret == IrTy.Unit) {
+            match (d) {
+                case none -> {
+                    this.emitInlineListPushScalar(args[0], args[1], 8, "pickle_list_push_bool")
+                    return
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_list_push_char" && len(args) == 2 && ret == IrTy.Unit) {
+            match (d) {
+                case none -> {
+                    this.emitInlineListPushScalar(args[0], args[1], 32, "pickle_list_push_char")
                     return
                 }
                 case some(_) -> {}
@@ -8427,6 +9131,87 @@ class X64Emitter {
         this.fixes.push(BranchFix(field, target))
     }
 
+    /// Branch on the flags `ucomisd` just produced for `xmm0 op xmm1`.
+    /// Unordered inputs set ZF, PF and CF together. `Gt`/`Ge` follow directly
+    /// from CF (an unordered compare fails both), while the ordered predicates
+    /// need a parity jump to the false arm first: otherwise `jb`/`jbe`/`je`
+    /// would also fire on NaN. `Ne` is true on NaN, so it jumps to the true arm
+    /// on parity.
+    fn emitFusedFloatBranch(op: IrBinOp, tn: int, el: int, nextId: int) {
+        if (tn == el) {
+            if (tn != nextId) {
+                this.emitJmp(tn)
+            }
+            return
+        }
+        match (op) {
+            case IrBinOp.Eq -> {
+                this.emitJcc(0x0A, el)
+                if (tn == nextId) {
+                    // Both remaining outcomes are false, so one jump does it.
+                    this.emitJcc(0x05, el)
+                } else {
+                    this.emitJcc(0x04, tn)
+                    if (el != nextId) {
+                        this.emitJmp(el)
+                    }
+                }
+            }
+            case IrBinOp.Ne -> {
+                this.emitJcc(0x0A, tn)
+                this.emitJcc(0x05, tn)
+                if (el != nextId) {
+                    this.emitJmp(el)
+                }
+            }
+            case IrBinOp.Lt -> {
+                this.emitJcc(0x0A, el)
+                if (tn == nextId) {
+                    this.emitJcc(0x03, el)
+                } else {
+                    this.emitJcc(0x02, tn)
+                    if (el != nextId) {
+                        this.emitJmp(el)
+                    }
+                }
+            }
+            case IrBinOp.Le -> {
+                this.emitJcc(0x0A, el)
+                if (tn == nextId) {
+                    this.emitJcc(0x07, el)
+                } else {
+                    this.emitJcc(0x06, tn)
+                    if (el != nextId) {
+                        this.emitJmp(el)
+                    }
+                }
+            }
+            case IrBinOp.Gt -> {
+                if (el == nextId) {
+                    this.emitJcc(0x07, tn)
+                } else if (tn == nextId) {
+                    // The true arm falls through; jump only on the false
+                    // outcome. `jbe` also covers NaN, which `Gt` rejects.
+                    this.emitJcc(0x06, el)
+                } else {
+                    this.emitJcc(0x07, tn)
+                    this.emitJmp(el)
+                }
+            }
+            case IrBinOp.Ge -> {
+                if (el == nextId) {
+                    this.emitJcc(0x03, tn)
+                } else if (tn == nextId) {
+                    this.emitJcc(0x02, el)
+                } else {
+                    this.emitJcc(0x03, tn)
+                    this.emitJmp(el)
+                }
+            }
+            case _ -> this.fail("fused float branch on a non-comparison")
+        }
+    }
+
     fn lowerTerm(t: IrTerm, nextId: int) {
         // A carry has to be visible in its home at every branch target. It is
         // consumed here only on the cold terminator path, so a store is fine.
@@ -8442,7 +9227,18 @@ class X64Emitter {
                 }
             }
             case IrTerm.BranchIf(c, tn, el) -> {
-                if (this.fuseCc >= 0) {
+                if (this.fuseFloat) {
+                    // Fused float compare: one `ucomisd` and at most two
+                    // branches. Unordered inputs set PF, so ordered predicates
+                    // branch to the false arm first (see the helper).
+                    this.loadTmpFloat(0, this.fuseA)
+                    this.loadTmpFloat(1, this.fuseB)
+                    this.cb.u8(0x66)
+                    this.cb.u8(0x0F)
+                    this.cb.u8(0x2E)
+                    this.cb.u8(0xC1)
+                    this.emitFusedFloatBranch(this.fuseFloatOp, tn, el, nextId)
+                } else if (this.fuseCc >= 0) {
                     // Fused `cmp` + `jcc`: the comparison's 0/1 result was only
                     // ever consumed by this branch, so materialising it in a
                     // byte register and testing it again is pure overhead.
@@ -8577,6 +9373,7 @@ class X64Emitter {
     }
 
     fn emitFunc() -> X64Func? {
+        this.computeAliasFlow()
         this.prologue()
         this.seedParams()
         this.pushShadow()
@@ -8632,21 +9429,29 @@ class X64Emitter {
             this.pendT = 0 - 1
             this.carryT = 0 - 1
             this.fuseCc = 0 - 1
+            this.fuseFloat = false
             // A loop header carries the per-iteration safepoint. It sits after
             // `starts[id]` so a back-edge lands on the poll, and before any
             // instruction so no live value is clobbered.
             if (this.isLoopHeader(blk.id)) {
                 this.emitGcPoll()
             }
+            // Values loaded in a predecessor and kept in their pin register are
+            // visible here without a reload. Install them after the poll: a
+            // collecting call may have flushed and restored the float pins.
+            this.seedAliases(blk.id)
             let n = len(blk.instrs)
             if (n > 0 && this.planFuse(blk.instrs[n - 1], blk.term)) {
                 // The trailing comparison feeds only this `BranchIf`; its
-                // `cmp` is emitted by `lowerTerm` right before the branch.
+                // `cmp` is emitted by `lowerTerm` right before the branch. Its
+                // reads still count as spent: the terminator consumes them, and
+                // leaving them in `tmpLeft` would keep dead pin aliases alive.
                 var fi = 0
                 while (fi < n - 1) {
                     this.lowerInstr(blk.instrs[fi])
                     fi = fi + 1
                 }
+                spendInstrUses(this.tmpLeft, blk.instrs[n - 1])
             } else {
                 for (ins in blk.instrs) {
                     this.lowerInstr(ins)
@@ -8659,6 +9464,38 @@ class X64Emitter {
         }
         if (this.failed) {
             return none
+        }
+        // Out-of-line fixups for the inline list reads. Appending them after
+        // every block keeps the raw path a straight fall-through; a boxed or
+        // out-of-range element jumps out here and back to the read's join.
+        var cbi = 0
+        while (cbi < len(this.coldList)) {
+            let cb0 = this.coldList[cbi]
+            this.starts[cb0.label] = this.cb.size()
+            if (cb0.kind == 1) {
+                // xor eax,eax
+                this.cb.u8(0x31)
+                this.cb.u8(0xC0)
+                this.emitJmp(cb0.done)
+            } else {
+                // test al,1; jz ptr; sar rax,1; jmp done; ptr: mov rax,[rax+24]
+                let ptrL = 0 - 1 - this.inlineLab
+                this.inlineLab = this.inlineLab + 1
+                this.cb.u8(0xA8)
+                this.cb.u8(0x01)
+                this.emitJcc(0x04, ptrL)
+                this.cb.u8(0x48)
+                this.cb.u8(0xD1)
+                this.cb.u8(0xF8)
+                this.emitJmp(cb0.done)
+                this.starts[ptrL] = this.cb.size()
+                this.cb.u8(0x48)
+                this.cb.u8(0x8B)
+                this.cb.u8(0x40)
+                this.cb.u8(24)
+                this.emitJmp(cb0.done)
+            }
+            cbi = cbi + 1
         }
         this.patchFixes()
         if (this.failed) {
@@ -8675,10 +9512,21 @@ class X64Emitter {
             case IrTerm.BranchIf(c, tn, el) -> {
                 match (last) {
                     case IrInstr.BinOp(d, op, a, b) -> {
-                        if (d != c || !isCmp(op) || isFloatTy(this.typeOfT(a))
+                        if (d != c || !isCmp(op)
                             || tempUseCount(this.plan.tempUses, c) != 1) {
                             return false
                             }
+                        if (isFloatTy(this.typeOfT(a))) {
+                            // A float comparison only feeds this branch, so its
+                            // 0/1 materialisation can be skipped entirely. The
+                            // flags come straight from `ucomisd`.
+                            this.fuseFloat = true
+                            this.fuseFloatOp = op
+                            this.fuseA = a
+                            this.fuseB = b
+                            this.fuseCc = 0
+                            return true
+                        }
                         let w = tyWidth(this.typeOfT(a))
                         var aa = a
                         var bb = b

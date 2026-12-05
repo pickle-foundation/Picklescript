@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
+  itself in each element slot instead of a tagged word or a box. Typed reads,
+  writes, appends, fills, sorting, hashing, equality, and the collection
+  helpers all use the compact spelling; generic access and serialization still
+  present the boxed form, and range and byte-buffer builders keep the boxed
+  spelling so programs compiled by an earlier compiler keep working.
+
 - Map lookups for scalar and immediate-enum keys take an inline hash and
   probe path instead of entering the generic boxed-key body. String,
   composite, and mixed-representation keys keep the existing slow path, so
@@ -88,7 +95,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compiler's inline boxing path reads the same bound. Repeated boxing of one
   value in a block reuses the first box instead of allocating another.
 
+- Dead list spans, map tables, and object headers return their blocks to the
+  managed arena for reuse instead of growing the process. Small blocks use
+  exact-size bins and larger ones power-of-two bins up to 256 KiB; only
+  main-chunk blocks enter the shared bins, per-thread chunks stay private,
+  strings are never recycled, and maps keep their separate allocation size
+  until that sizing gets its own soak.
+
+- Windows artifacts import `RtlMoveMemory` and `RtlFillMemory` from KERNEL32
+  for the memory primitives instead of the Universal CRT. A generated
+  trampoline swaps the value and length arguments for `memset`, so a produced
+  executable now imports only KERNEL32 and starts without loading `ucrtbase`.
+
 ### Fixed
+
+- The runtime's small-integer box cache and bool singletons are no longer
+  registered with the collector. Their tables are raw storage the tracer
+  cannot follow, so a registered entry could be swept while the cache still
+  handed it out. The inline boxing path now publishes a small-value box into
+  the cache table without registering it, and only boxes allocated outside
+  the cache are registered.
+
+- The x64 backend no longer records a float value as living in `rax` after a
+  float slot store or a pinned float-slot load. Those forms move data through
+  XMM registers, so a following copy could read stale `rax` and replace a
+  stored float with the value left by an earlier instruction.
+
+- The x64 encoder built the `movq r64, xmm` form with its ModRM fields and REX
+  bits reversed. A float copied out of any XMM register other than `xmm0`
+  wrote the wrong GPR, and the following store used whatever the compiler
+  still believed was in `rax`.
 
 - String slot reads are no longer forwarded into the temps that follow them.
   Forwarding hid the read from the append-owned analysis, which can otherwise

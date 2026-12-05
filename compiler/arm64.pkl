@@ -314,6 +314,21 @@ class A64Fix {
     }
 }
 
+/// An out-of-line list-read fixup, emitted after every block so the raw case
+/// stays a straight fall-through. `kind` 0 decodes a non-raw word, `kind` 1
+/// yields the null element.
+class A64ColdList {
+    var kind: int
+    var label: int
+    var done: int
+
+    constructor(k: int, l: int, d: int) {
+        this.kind = k
+        this.label = l
+        this.done = d
+    }
+}
+
 class A64Emitter {
     var m: IrModule
     var fun: IrFunc
@@ -337,6 +352,8 @@ class A64Emitter {
     var b: A64Buf
     var fixes: List<A64Fix>
     var starts: Map<int, int>
+    /// Out-of-line list-read fixups, appended after the last block.
+    var coldList: List<A64ColdList>
     /// True when this image can create a second Pickle thread; see
     /// `moduleCallsSpawn`. Only a spawn-capable image pays for the loop
     /// back-edge safepoints.
@@ -363,6 +380,7 @@ class A64Emitter {
         this.fixes = List<A64Fix>()
         this.starts = {0: 0}
         this.starts.remove(0)
+        this.coldList = List<A64ColdList>()
         this.loopHeads = {0: false}
         this.loopHeads.remove(0)
         this.loopHeadsComputed = false
@@ -1289,8 +1307,11 @@ class A64Emitter {
 
     /// `pickle_list_get(list, index)` inlined: signed lower-bound guard, then
     /// the length check, then one element load. The data pointer is word 5 at
-    /// byte 40; out-of-range answers null exactly like the runtime body.
+    /// byte 40; out-of-range answers null exactly like the runtime body. A raw
+    /// scalar list cannot hand back its slot word as a pointer, so the sign bit
+    /// of the capacity word routes it to the runtime body, which re-boxes.
     fn emitInlineListGet(d: int, listT: int, indexT: int) {
+        let slow = this.newLabel()
         let isNull = this.newLabel()
         let done = this.newLabel()
         this.loadTmp(0, 64, listT)
@@ -1300,17 +1321,55 @@ class A64Emitter {
         this.b.ldrX(2, 0, 24)
         this.b.cmpReg(1, 2)
         this.emitBcond(COND_CS, isNull)
+        // A raw capacity word is negative; the runtime decodes and boxes.
+        this.b.ldrX(3, 0, 32)
+        this.b.cmpImm(3, 0)
+        this.emitBcond(COND_MI, slow)
         // data[index] with an eight-byte stride
         this.b.ldrX(2, 0, 40)
         this.b.movImm(3, 3)
         this.b.lslv(1, 1, 3)
-        this.b.addReg(0, 2, 1)
-        this.b.ldrX(0, 0, 0)
+        this.b.addReg(2, 2, 1)
+        this.b.ldrX(0, 2, 0)
         this.emitB(done)
         this.starts[isNull] = this.b.size()
         this.b.movz(0, 0, 0)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.callSym("pickle_list_get")
         this.starts[done] = this.b.size()
         this.storeTmp(d, 0, 64)
+    }
+
+    /// `pickle_list_get_int` / `_bool` / `_char` inlined. A raw list answers
+    /// its stored word directly; the tagged/boxed spelling decodes through the
+    /// low bit and the box payload. `w` is the result width.
+    fn emitInlineListGetScalar(d: int, listT: int, indexT: int, w: int) {
+        let boxed = this.newLabel()
+        let isNull = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, listT)
+        this.loadTmp(1, 64, indexT)
+        // if (index >=u len) -> 0.
+        this.b.ldrX(2, 0, 24)
+        this.b.cmpReg(1, 2)
+        this.emitBcond(COND_CS, isNull)
+        // word = data[index]
+        this.b.ldrX(3, 0, 32)
+        this.b.ldrX(2, 0, 40)
+        this.b.movImm(4, 3)
+        this.b.lslv(1, 1, 4)
+        this.b.addReg(2, 2, 1)
+        this.b.ldrX(0, 2, 0)
+        // A raw capacity word is negative: the word is already the value. Only
+        // a non-raw word needs decoding, and that block is emitted after every
+        // basic block, so a raw read takes no branch beyond the bounds check.
+        this.b.cmpImm(3, 0)
+        this.emitBcond(COND_PL, boxed)
+        this.starts[done] = this.b.size()
+        this.storeTmp(d, 0, w)
+        this.coldList.push(A64ColdList(0, boxed, done))
+        this.coldList.push(A64ColdList(1, isNull, done))
     }
 
     /// `pickle_list_set_int(list, index, value)` inlined. The bounds rules
@@ -1318,6 +1377,7 @@ class A64Emitter {
     /// `(v << 1) | 1`, and a value outside the tagged window falls back to the
     /// runtime entry point, which boxes it.
     fn emitInlineListSetInt(listT: int, indexT: int, valT: int) {
+        let raw = this.newLabel()
         let slow = this.newLabel()
         let done = this.newLabel()
         this.loadTmp(0, 64, listT)
@@ -1328,6 +1388,10 @@ class A64Emitter {
         this.b.ldrX(3, 0, 24)
         this.b.cmpReg(1, 3)
         this.emitBcond(COND_CS, done)
+        // A raw capacity word is negative: store the value word as-is.
+        this.b.ldrX(3, 0, 32)
+        this.b.cmpImm(3, 0)
+        this.emitBcond(COND_MI, raw)
         // if ((v << 1) >> 1 != v) slow
         this.b.movImm(5, 1)
         this.b.movImm(7, 3)
@@ -1343,6 +1407,14 @@ class A64Emitter {
         this.b.addReg(4, 4, 1)
         this.b.strX(3, 4, 0)
         this.emitB(done)
+        this.starts[raw] = this.b.size()
+        // data[index] = value
+        this.b.ldrX(4, 0, 40)
+        this.b.movImm(7, 3)
+        this.b.lslv(1, 1, 7)
+        this.b.addReg(4, 4, 1)
+        this.b.strX(2, 4, 0)
+        this.emitB(done)
         this.starts[slow] = this.b.size()
         this.b.callSym("pickle_list_set_int")
         this.starts[done] = this.b.size()
@@ -1353,22 +1425,31 @@ class A64Emitter {
     /// the length; anything else re-enters the runtime body with both
     /// arguments intact.
     fn emitInlineListPushInt(listT: int, valT: int) {
+        let raw = this.newLabel()
         let slow = this.newLabel()
         let done = this.newLabel()
         this.loadTmp(0, 64, listT)
         this.loadTmp(1, 64, valT)
+        // if (len >= cap) slow. The capacity word also carries the raw flag and
+        // scalar kind in its top bits, so shift them out before the compare.
+        this.b.ldrX(2, 0, 24)
+        this.b.ldrX(3, 0, 32)
+        this.b.movImm(5, 4)
+        this.b.lslv(3, 3, 5)
+        this.b.lsrv(3, 3, 5)
+        this.b.cmpReg(2, 3)
+        this.emitBcond(COND_CS, slow)
+        // A raw capacity word is negative: store the value word as-is.
+        this.b.ldrX(3, 0, 32)
+        this.b.cmpImm(3, 0)
+        this.emitBcond(COND_MI, raw)
         this.b.movImm(5, 1)
         this.b.movImm(7, 3)
         // if ((v << 1) >> 1 != v) slow
-        this.b.lslv(2, 1, 5)
-        this.b.asrv(2, 2, 5)
-        this.b.cmpReg(2, 1)
+        this.b.lslv(3, 1, 5)
+        this.b.asrv(3, 3, 5)
+        this.b.cmpReg(3, 1)
         this.emitBcond(COND_NE, slow)
-        // if (len >= cap) slow
-        this.b.ldrX(2, 0, 24)
-        this.b.ldrX(3, 0, 32)
-        this.b.cmpReg(2, 3)
-        this.emitBcond(COND_GE, slow)
         // tag = (v << 1) | 1; data[len] = tag; len = len + 1
         this.b.lslv(4, 1, 5)
         this.b.addImm(4, 4, 1)
@@ -1379,8 +1460,83 @@ class A64Emitter {
         this.b.addImm(2, 2, 1)
         this.b.strX(2, 0, 24)
         this.emitB(done)
+        this.starts[raw] = this.b.size()
+        // data[len] = value; len = len + 1
+        this.b.ldrX(3, 0, 40)
+        this.b.movImm(7, 3)
+        this.b.lslv(6, 2, 7)
+        this.b.addReg(3, 3, 6)
+        this.b.strX(1, 3, 0)
+        this.b.addImm(2, 2, 1)
+        this.b.strX(2, 0, 24)
+        this.emitB(done)
         this.starts[slow] = this.b.size()
         this.b.callSym("pickle_list_push_int")
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_list_push_bool` / `_char` inlined. Only the raw spelling has a
+    /// leaf fast path; a non-raw list must box the value, which is the runtime
+    /// body's job.
+    fn emitInlineListPushScalar(listT: int, valT: int, valW: int, sym: string) {
+        let raw = this.newLabel()
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, listT)
+        this.loadTmp(1, valW, valT)
+        // if (len >= cap) slow, with the capacity meta bits shifted out.
+        this.b.ldrX(2, 0, 24)
+        this.b.ldrX(3, 0, 32)
+        this.b.movImm(5, 4)
+        this.b.lslv(3, 3, 5)
+        this.b.lsrv(3, 3, 5)
+        this.b.cmpReg(2, 3)
+        this.emitBcond(COND_CS, slow)
+        this.b.ldrX(3, 0, 32)
+        this.b.cmpImm(3, 0)
+        this.emitBcond(COND_MI, raw)
+        this.emitB(slow)
+        this.starts[raw] = this.b.size()
+        // data[len] = value; len = len + 1
+        this.b.movImm(7, 3)
+        this.b.ldrX(3, 0, 40)
+        this.b.lslv(6, 2, 7)
+        this.b.addReg(3, 3, 6)
+        this.b.strX(1, 3, 0)
+        this.b.addImm(2, 2, 1)
+        this.b.strX(2, 0, 24)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.callSym(sym)
+        this.starts[done] = this.b.size()
+    }
+
+    /// `pickle_list_set_bool` / `_char` inlined for a raw list. The bound rule
+    /// matches `emitInlineListSetInt`; a non-raw list re-enters the runtime
+    /// body so the value is boxed with the right class.
+    fn emitInlineListSetScalar(listT: int, indexT: int, valT: int, valW: int, sym: string) {
+        let raw = this.newLabel()
+        let slow = this.newLabel()
+        let done = this.newLabel()
+        this.loadTmp(0, 64, listT)
+        this.loadTmp(1, 64, indexT)
+        this.loadTmp(2, valW, valT)
+        this.b.ldrX(3, 0, 24)
+        this.b.cmpReg(1, 3)
+        this.emitBcond(COND_CS, done)
+        this.b.ldrX(3, 0, 32)
+        this.b.cmpImm(3, 0)
+        this.emitBcond(COND_MI, raw)
+        this.emitB(slow)
+        this.starts[raw] = this.b.size()
+        this.b.movImm(7, 3)
+        this.b.ldrX(4, 0, 40)
+        this.b.lslv(1, 1, 7)
+        this.b.addReg(4, 4, 1)
+        this.b.strX(2, 4, 0)
+        this.emitB(done)
+        this.starts[slow] = this.b.size()
+        this.b.callSym(sym)
         this.starts[done] = this.b.size()
     }
 
@@ -1805,14 +1961,67 @@ class A64Emitter {
                 case none -> {}
             }
         }
+        if (sum == "pickle_list_get_int" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineListGetScalar(dd, args[0], args[1], 64)
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_list_get_bool" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineListGetScalar(dd, args[0], args[1], 8)
+                    return
+                }
+                case none -> {}
+            }
+        }
+        if (sum == "pickle_list_get_char" && len(args) == 2) {
+            match (d) {
+                case some(dd) -> {
+                    this.emitInlineListGetScalar(dd, args[0], args[1], 32)
+                    return
+                }
+                case none -> {}
+            }
+        }
         if (sum == "pickle_list_set_int" && len(args) == 3) {
             this.emitInlineListSetInt(args[0], args[1], args[2])
+            return
+        }
+        if (sum == "pickle_list_set_bool" && len(args) == 3) {
+            this.emitInlineListSetScalar(args[0], args[1], args[2], 8, "pickle_list_set_bool")
+            return
+        }
+        if (sum == "pickle_list_set_char" && len(args) == 3) {
+            this.emitInlineListSetScalar(args[0], args[1], args[2], 32, "pickle_list_set_char")
             return
         }
         if (sum == "pickle_list_push_int" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPushInt(args[0], args[1])
+                    return
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_list_push_bool" && len(args) == 2 && ret == IrTy.Unit) {
+            match (d) {
+                case none -> {
+                    this.emitInlineListPushScalar(args[0], args[1], 8, "pickle_list_push_bool")
+                    return
+                }
+                case some(_) -> {}
+            }
+        }
+        if (sum == "pickle_list_push_char" && len(args) == 2 && ret == IrTy.Unit) {
+            match (d) {
+                case none -> {
+                    this.emitInlineListPushScalar(args[0], args[1], 32, "pickle_list_push_char")
                     return
                 }
                 case some(_) -> {}
@@ -2201,6 +2410,31 @@ class A64Emitter {
         }
         if (this.failed) {
             return none
+        }
+        // Out-of-line fixups for the inline list reads. Appending them after
+        // every block keeps the raw path a straight fall-through; a non-raw or
+        // out-of-range element branches out here and back to the read's join.
+        var cbi = 0
+        while (cbi < len(this.coldList)) {
+            let cb0 = this.coldList[cbi]
+            this.starts[cb0.label] = this.b.size()
+            if (cb0.kind == 1) {
+                this.b.movz(0, 0, 0)
+                this.emitB(cb0.done)
+            } else {
+                // tag bit set -> signed tag decode; clear -> payload at byte 24
+                let tagL = this.newLabel()
+                this.b.movImm(2, 1)
+                this.b.andReg(2, 0, 2)
+                this.emitCbnz(2, tagL)
+                this.b.ldrX(0, 0, 24)
+                this.emitB(cb0.done)
+                this.starts[tagL] = this.b.size()
+                this.b.movImm(2, 1)
+                this.b.asrv(0, 0, 2)
+                this.emitB(cb0.done)
+            }
+            cbi = cbi + 1
         }
         this.patchFixes()
         if (this.failed) {
