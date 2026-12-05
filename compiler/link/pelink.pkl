@@ -1,0 +1,1481 @@
+module compiler.link.pelink
+
+import { CoffObj, CoffSym } from compiler.link.objread
+import { IrExport } from compiler.midend.ir
+import { u16Blob, u32wBlob } from compiler.link.coff
+import { OrderedMap } from std.collections.orderedmap
+
+class FailBox {
+    var text: string
+
+    constructor() {
+        this.text = ""
+    }
+}
+
+fn hex8(v: int) -> string {
+    var h = "0123456789abcdef"
+    var t = ""
+    var x = v
+    if (x < 0) {
+        x = x + 0x100000000
+    }
+    var n = 0
+    while (n <= 7) {
+        t = chr(h[((x >> (4 * n)) & 15) as int] as int) + t
+        n = n + 1
+    }
+    t
+}
+
+fn algn(n: int, a: int) -> int {
+    if ((n % a) == 0) {
+        return n
+    }
+    ((n / a) + 1) * a
+}
+
+fn pushByte(bs: List<int>, v: int) {
+    bs.push(v & 255)
+}
+
+fn push64(bs: List<int>, v: int) {
+    var i = 0
+    while (i < 8) {
+        bs.push((v >> (8 * i)) & 255)
+        i = i + 1
+    }
+}
+
+fn push32(bs: List<int>, v: int) {
+    var i = 0
+    while (i < 4) {
+        bs.push((v >> (8 * i)) & 255)
+        i = i + 1
+    }
+}
+
+/// PE base-relocation blob (`IMAGE_BASE_RELOCATION` blocks) for every 8-byte
+/// absolute site the linker writes. The sites are RVAs. Windows relocates an
+/// image whose preferred base is taken (mandatory ASLR / ForceRelocateImages),
+/// and without this table every baked-in absolute VA points at the old base.
+/// Entries are `IMAGE_REL_BASED_DIR64` (type 10); each block is padded to a
+/// 4-byte boundary with an `IMAGE_REL_BASED_ABSOLUTE` (type 0) entry.
+fn baseRelocBlob(sites: List<int>) -> List<int> {
+    sites.sort()
+    var out = List<int>()
+    var i = 0
+    while (i < len(sites)) {
+        let page = (sites[i] / 4096) * 4096
+        let entries = List<int>()
+        while (i < len(sites) && sites[i] < page + 4096) {
+            let word = 0xA000 + (sites[i] - page)
+            if (len(entries) == 0 || entries[len(entries) - 1] != word) {
+                entries.push(word)
+            }
+            i = i + 1
+        }
+        if (len(entries) % 2 == 1) {
+            entries.push(0)
+        }
+        push32(out, page)
+        push32(out, 8 + 2 * len(entries))
+        for (e in entries) {
+            out.push(e & 255)
+            out.push((e >> 8) & 255)
+        }
+    }
+    out
+}
+
+fn write64(bs: List<int>, at: int, v: int) {
+    var i = 0
+    while (i < 8) {
+        bs[at + i] = (v >> (8 * i)) & 255
+        i = i + 1
+    }
+}
+
+fn write32(bs: List<int>, at: int, v: int) {
+    var i = 0
+    while (i < 4) {
+        bs[at + i] = (v >> (8 * i)) & 255
+        i = i + 1
+    }
+}
+
+fn read32s(bs: List<int>, at: int) -> int {
+    var v = 0
+    var i = 0
+    while (i < 4) {
+        v = v | (bs[at + i] << (8 * i))
+        i = i + 1
+    }
+    if (v >= 0x80000000) {
+        v = v - 0x100000000
+    }
+    return v
+}
+
+/// Read an 8-byte little-endian addend. `int` is 64-bit two's complement, so a
+/// value with the top bit set is already sign-extended after the final OR.
+fn read64(bs: List<int>, at: int) -> int {
+    var v = 0
+    var i = 0
+    while (i < 8) {
+        v = v | (bs[at + i] << (8 * i))
+        i = i + 1
+    }
+    v
+}
+
+fn zerosInts(n: int) -> List<int> {
+    var l = [0]
+    l.pop()
+    var i = 0
+    while (i < n) {
+        l.push(0)
+        i = i + 1
+    }
+    l
+}
+
+fn startupBytes() -> List<int> {
+    var b = [0]
+    b.pop()
+    let push = fn(xs: List<int>, v: int) -> void {
+        xs.push(v)
+    }
+    push(b, 0x48)
+    push(b, 0x83)
+    push(b, 0xEC)
+    push(b, 0x28)
+    push(b, 0x49)
+    push(b, 0xBA)
+    push64(b, 0)
+    push(b, 0x41)
+    push(b, 0xFF)
+    push(b, 0xD2)
+    push(b, 0x31)
+    push(b, 0xC9)
+    push(b, 0x49)
+    push(b, 0xBA)
+    push64(b, 0)
+    push(b, 0x41)
+    push(b, 0xFF)
+    push(b, 0xD2)
+    push(b, 0x49)
+    push(b, 0xBA)
+    push64(b, 0)
+    push(b, 0x41)
+    push(b, 0xFF)
+    push(b, 0xD2)
+    push(b, 0x31)
+    push(b, 0xC9)
+    push(b, 0x49)
+    push(b, 0xBA)
+    push64(b, 0)
+    push(b, 0x41)
+    push(b, 0xFF)
+    push(b, 0x12)
+    b
+}
+
+fn importIndex(m: OrderedMap<string, int>, nm: string) -> int {
+    if (let some(v) = m.get(nm)) {
+        return v
+    }
+    -1
+}
+
+fn isCrtImp(nm: string) -> bool {
+    if (nm == "memcpy") {
+        return true
+    }
+    if (nm == "memmove") {
+        return true
+    }
+    if (nm == "memset") {
+        return true
+    }
+    if (nm == "memcmp") {
+        return true
+    }
+    false
+}
+
+/// The two memory primitives the emitter calls from ordinary code (`memcpy`
+/// for list/string payloads, `memset` for fresh tables). KERNEL32 re-exports
+/// NTDLL's optimized versions under the `Rtl*` names, so these two need no
+/// Universal CRT import and therefore no ucrtbase load at startup.
+fn isKernelMemImp(nm: string) -> bool {
+    if (nm == "memcpy") {
+        return true
+    }
+    if (nm == "memset") {
+        return true
+    }
+    false
+}
+
+/// The name KERNEL32 exports for a memory primitive. `RtlFillMemory` takes
+/// `(dst, len, value)` while `memset` takes `(dst, value, len)`, so its
+/// trampoline swaps the last two argument registers.
+fn kernelMemName(nm: string) -> string {
+    if (nm == "memcpy") {
+        return "RtlMoveMemory"
+    }
+    if (nm == "memset") {
+        return "RtlFillMemory"
+    }
+    nm
+}
+
+/// Bytes of argument fixup a KERNEL32 memory trampoline runs before its
+/// `jmp *IAT(%rip)` (6 bytes). `xchg %rdx,%r8` is three bytes.
+fn impThunkPrefix(nm: string) -> int {
+    if (nm == "memset") {
+        return 3
+    }
+    0
+}
+
+fn isShellImp(nm: string) -> bool {
+    if (nm == "CommandLineToArgvW") {
+        return true
+    }
+    false
+}
+
+fn isWs2Imp(nm: string) -> bool {
+    // Winsock2 / ws2tcpip symbols (TCP v1 and near-term net). Keep this list
+    // explicit: pelink groups imports by DLL and must not guess.
+    match (nm) {
+        case "WSAStartup" -> true
+        case "WSACleanup" -> true
+        case "WSAGetLastError" -> true
+        case "socket" -> true
+        case "closesocket" -> true
+        case "bind" -> true
+        case "listen" -> true
+        case "accept" -> true
+        case "connect" -> true
+        case "send" -> true
+        case "recv" -> true
+        case "sendto" -> true
+        case "recvfrom" -> true
+        case "shutdown" -> true
+        case "setsockopt" -> true
+        case "getsockopt" -> true
+        case "getsockname" -> true
+        case "getpeername" -> true
+        case "getaddrinfo" -> true
+        case "freeaddrinfo" -> true
+        case "getnameinfo" -> true
+        case "inet_pton" -> true
+        case "inet_ntop" -> true
+        case "htons" -> true
+        case "htonl" -> true
+        case "ntohs" -> true
+        case "ntohl" -> true
+        case "ioctlsocket" -> true
+        case "select" -> true
+        case "WSAPoll" -> true
+        case _ -> false
+    }
+}
+
+/// SSPI / Schannel entry points (TLS). Explicit list, like `isWs2Imp`.
+fn isSecurImp(nm: string) -> bool {
+    match (nm) {
+        case "AcquireCredentialsHandleW" -> true
+        case "InitializeSecurityContextW" -> true
+        case "AcceptSecurityContext" -> true
+        case "DeleteSecurityContext" -> true
+        case "FreeCredentialsHandle" -> true
+        case "FreeContextBuffer" -> true
+        case "QueryContextAttributesW" -> true
+        case "EncryptMessage" -> true
+        case "DecryptMessage" -> true
+        case "ApplyControlToken" -> true
+        case _ -> false
+    }
+}
+
+/// CryptoAPI certificate store / chain verification entry points (TLS).
+fn isCryptImp(nm: string) -> bool {
+    match (nm) {
+        case "PFXImportCertStore" -> true
+        case "CertFindCertificateInStore" -> true
+        case "CertFreeCertificateContext" -> true
+        case "CertCloseStore" -> true
+        case "CertOpenStore" -> true
+        case "CertCreateCertificateContext" -> true
+        case "CertAddCertificateContextToStore" -> true
+        case "CertCreateCertificateChainEngine" -> true
+        case "CertFreeCertificateChainEngine" -> true
+        case "CertGetCertificateChain" -> true
+        case "CertFreeCertificateChain" -> true
+        case "CertVerifyCertificateChainPolicy" -> true
+        case _ -> false
+    }
+}
+
+/// The `#` that separates an import name from its declared library. `#[extern]`
+/// encodes the pair in one COFF symbol (`__imp_sqrt#libm.so.6`), so the linker
+/// stays the only place that knows about libraries and the IR keeps one string.
+fn impHashIndex(nm: string) -> int {
+    var i = 0
+    while (i < len(nm)) {
+        if ((nm[i] as int) == 35) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// The import name without the `#library` suffix. Every existing fixed import
+/// has no suffix and is returned unchanged.
+fn impBaseName(nm: string) -> string {
+    let h = impHashIndex(nm)
+    if (h < 0) {
+        return nm
+    }
+    sliceRange(nm, 0, h)
+}
+
+/// The import table key. A fixed builtin has no library suffix; a declared
+/// `#[extern]` key includes the library, so `sqrt#ucrtbase.dll` and
+/// `sqrt#msvcrt.dll` stay separate IAT slots.
+fn impToken(name: string, library: string) -> string {
+    if (library == "") {
+        return name
+    }
+    name + "#" + library
+}
+
+/// The declared library, or the empty string for a fixed builtin import that
+/// still goes through `dllForImp`.
+fn impLibraryName(nm: string) -> string {
+    let h = impHashIndex(nm)
+    if (h < 0) {
+        return ""
+    }
+    sliceRange(nm, h + 1, len(nm))
+}
+
+fn dllForImp(nm: string) -> string {
+    if (isKernelMemImp(nm)) {
+        return "KERNEL32.dll"
+    }
+    if (isCrtImp(nm)) {
+        // The remaining UCRT memory primitives (memmove/memcmp) are not on the
+        // KERNEL32 export list. The compiler itself only emits memcpy/memset,
+        // so a program using these still gets the UCRT, but a normal build
+        // imports nothing beyond KERNEL32.
+        return "ucrtbase.dll"
+    }
+    if (isShellImp(nm)) {
+        return "SHELL32.dll"
+    }
+    if (isWs2Imp(nm)) {
+        return "WS2_32.dll"
+    }
+    if (isSecurImp(nm)) {
+        return "SECUR32.dll"
+    }
+    if (isCryptImp(nm)) {
+        return "CRYPT32.dll"
+    }
+    if (nm == "BCryptGenRandom") {
+        return "BCRYPT.dll"
+    }
+    "KERNEL32.dll"
+}
+
+fn secChars(nm: string, isBss: bool) -> int {
+    if (len(nm) >= 5 && sliceRange(nm, 0, 5) == ".text") {
+        return 0x60000020
+    }
+    if (len(nm) >= 6 && sliceRange(nm, 0, 6) == ".rdata") {
+        return 0x40000040
+    }
+    if (isBss) {
+        0xC0000080
+    } else {
+        0xC0000040
+    }
+}
+
+fn pushAscii(bs: List<int>, s: string) {
+    var i = 0
+    while (i < len(s)) {
+        bs.push(s[i] as int)
+        i = i + 1
+    }
+}
+
+fn findSym(ob: CoffObj, nm: string) -> int {
+    var i = 0
+    while (i < len(ob.syms)) {
+        if (ob.syms[i].name == nm) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// One name in a PE export table. The symbol is resolved after the object
+/// sections have their final RVAs, so a `#[symbol]` override still points the
+/// export at the body the emitter actually defined.
+class PeExport {
+    var name: string
+    var symbol: string
+
+    constructor(n: string, s: string) {
+        this.name = n
+        this.symbol = s
+    }
+}
+
+fn exportNameLess(a: string, b: string) -> bool {
+    var i = 0
+    while (i < len(a) && i < len(b)) {
+        let ca = a[i] as int
+        let cb = b[i] as int
+        if (ca != cb) {
+            return ca < cb
+        }
+        i = i + 1
+    }
+    len(a) < len(b)
+}
+
+/// The file name the export directory should report. It is metadata only;
+/// loader lookup does not compare it with the path passed to `LoadLibrary`.
+fn peModuleName(outputPath: string) -> string {
+    var i = len(outputPath) - 1
+    while (i >= 0) {
+        let ch = outputPath[i] as int
+        if (ch == 92 || ch == 47) {
+            return sliceRange(outputPath, i + 1, len(outputPath))
+        }
+        i = i - 1
+    }
+    outputPath
+}
+
+fn exportTableSize(names: List<string>, dllName: string) -> int {
+    var total = 40 + 10 * len(names) + len(dllName) + 1
+    for (n in names) {
+        total = total + len(n) + 1
+    }
+    total
+}
+
+/// Append the reserved `pickle_init` body to `.text` and register a synthetic
+/// symbol for it. The body is Win64 code:
+///
+///   sub rsp, 0x28
+///   call pickle_runtime_init
+///   call pickle_library_begin
+///   test eax, eax
+///   jz done
+///   call pkl_library_setup
+/// done:
+///   xor eax, eax
+///   add rsp, 0x28
+///   ret
+///
+/// The call displacements are filled after section RVAs are known. All are
+/// PC-relative, so they need no base relocation and the thunk adds no
+/// absolute address to the image. `pickle_library_begin` makes the sequence
+/// one-shot even if the host initializes twice.
+fn appendLibInitThunk(ob: CoffObj) -> int {
+    let off = len(ob.secs[0].raw)
+    let raw = ob.secs[0].raw
+    raw.push(0x48)
+    raw.push(0x83)
+    raw.push(0xEC)
+    raw.push(0x28)
+    raw.push(0xE8)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0xE8)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0x85)
+    raw.push(0xC0)
+    raw.push(0x74)
+    raw.push(0x05)
+    raw.push(0xE8)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0)
+    raw.push(0x31)
+    raw.push(0xC0)
+    raw.push(0x48)
+    raw.push(0x83)
+    raw.push(0xC4)
+    raw.push(0x28)
+    raw.push(0xC3)
+    var s = CoffSym()
+    s.name = "pickle_init"
+    s.value = off
+    s.sec = 1
+    s.scl = 2
+    s.nAux = 0
+    ob.syms.push(s)
+    off
+}
+
+/// Encode `IMAGE_EXPORT_DIRECTORY` plus its four trailing arrays.
+///
+/// Names are emitted in ascending byte order: `GetProcAddress` binary-searches
+/// `AddressOfNames`, so an unsorted table makes some exports unreachable even
+/// though the bytes are present. The function array is ordered the same way,
+/// and `AddressOfNameOrdinals` maps each name back to its function slot.
+fn buildExportTable(peExports: List<PeExport>, ob: CoffObj, secRva: List<int>, preText: int, baseRva: int, dllName: string, fb: FailBox) -> List<int>? {
+    let n = len(peExports)
+    var names = List<string>()
+    var rvas = List<int>()
+    var textLen = len(ob.secs[0].raw)
+    for (e in peExports) {
+        let idx = findSym(ob, e.symbol)
+        if (idx < 0) {
+            fb.text = "export symbol not found: " + e.symbol
+            return none
+        }
+        let sy = ob.syms[idx]
+        if (sy.sec != 1) {
+            fb.text = "export symbol is not in .text: " + e.symbol
+            return none
+        }
+        if (sy.value >= textLen) {
+            fb.text = "export symbol value is outside .text: " + e.symbol
+            return none
+        }
+        names.push(e.name)
+        rvas.push(secRva[0] + preText + sy.value)
+    }
+
+    // Stable insertion sort over the two parallel arrays. Export counts are
+    // small, and sorting here keeps the on-disk table deterministic.
+    var a = 1
+    while (a < n) {
+        let keyName = names[a]
+        let keyRva = rvas[a]
+        var j = a - 1
+        while (j >= 0 && exportNameLess(keyName, names[j])) {
+            names[j + 1] = names[j]
+            rvas[j + 1] = rvas[j]
+            j = j - 1
+        }
+        names[j + 1] = keyName
+        rvas[j + 1] = keyRva
+        a = a + 1
+    }
+    var d = 0
+    while (d + 1 < n) {
+        if (names[d] == names[d + 1]) {
+            fb.text = "duplicate export name: " + names[d]
+            return none
+        }
+        d = d + 1
+    }
+
+    let functionsOff = 40
+    let namesOff = functionsOff + 4 * n
+    let ordsOff = namesOff + 4 * n
+    let stringsOff = ordsOff + 2 * n
+    var nameBytes = 0
+    for (nm in names) {
+        nameBytes = nameBytes + len(nm) + 1
+    }
+    let dllNameOff = stringsOff + nameBytes
+    var blob = zerosInts(exportTableSize(names, dllName))
+
+    u32wBlob(blob, 0, 0)
+    u32wBlob(blob, 4, 0)
+    u16Blob(blob, 8, 0)
+    u16Blob(blob, 10, 0)
+    u32wBlob(blob, 12, baseRva + dllNameOff)
+    u32wBlob(blob, 16, 1)
+    u32wBlob(blob, 20, n)
+    u32wBlob(blob, 24, n)
+    u32wBlob(blob, 28, baseRva + functionsOff)
+    u32wBlob(blob, 32, baseRva + namesOff)
+    u32wBlob(blob, 36, baseRva + ordsOff)
+
+    var strOff = stringsOff
+    var k = 0
+    while (k < n) {
+        u32wBlob(blob, functionsOff + 4 * k, rvas[k])
+        u32wBlob(blob, namesOff + 4 * k, baseRva + strOff)
+        u16Blob(blob, ordsOff + 2 * k, k)
+        var c = 0
+        while (c < len(names[k])) {
+            blob[strOff + c] = names[k][c] as int
+            c = c + 1
+        }
+        blob[strOff + len(names[k])] = 0
+        strOff = strOff + len(names[k]) + 1
+        k = k + 1
+    }
+    var dw = 0
+    while (dw < len(dllName)) {
+        blob[strOff + dw] = dllName[dw] as int
+        dw = dw + 1
+    }
+    blob[strOff + len(dllName)] = 0
+    blob
+}
+
+fn buildExe(ob: CoffObj, mainName: string, fb: FailBox) -> List<int>? {
+    return buildPe(ob, mainName, List<IrExport>(), "", false, fb)
+}
+
+/// Link a PE DLL from the same merged object an executable uses.
+///
+/// A DLL has no process entry point: `AddressOfEntryPoint` stays zero, so the
+/// loader maps the image and resolves imports without running Pickle code under
+/// the loader lock. A host calls the reserved `pickle_init` export before its
+/// first non-trivial export. That thunk runs `pickle_runtime_init` and, exactly
+/// once, the module setup (class registration and static initializers).
+fn buildDll(ob: CoffObj, exports: List<IrExport>, outputPath: string, fb: FailBox) -> List<int>? {
+    return buildPe(ob, "", exports, peModuleName(outputPath), true, fb)
+}
+
+fn secHdr(hd: List<int>, off: int, nm: string, virtSz: int, virtAddr: int, sizeRaw: int, ptrRaw: int, chars: int) {
+    var k = 0
+    while (k < 8) {
+        if (k < len(nm)) {
+            hd[off + k] = nm[k] as int
+        } else {
+            hd[off + k] = 0
+        }
+        k = k + 1
+    }
+    u32wBlob(hd, off + 8, virtSz)
+    u32wBlob(hd, off + 12, virtAddr)
+    u32wBlob(hd, off + 16, sizeRaw)
+    u32wBlob(hd, off + 20, ptrRaw)
+    u32wBlob(hd, off + 24, 0)
+    u32wBlob(hd, off + 28, 0)
+    u16Blob(hd, off + 32, 0)
+    u16Blob(hd, off + 34, 0)
+    u32wBlob(hd, off + 36, chars)
+}
+
+fn buildPe(ob: CoffObj, mainName: string, exports: List<IrExport>, dllName: string, isDll: bool, fb: FailBox) -> List<int>? {
+    let imageBase = 0x140000000
+    let textRva = 0x1000
+    if (!ob.valid) {
+        fb.text = "malformed COFF object"
+        return none
+    }
+    if (len(ob.secs) < 1 || ob.secs[0].name != ".text") {
+        fb.text = "merged sections missing .text first"
+        return none
+    }
+    if (ob.secs[0].isBss || len(ob.secs[0].raw) == 0) {
+        fb.text = "text section has no file bytes"
+        return none
+    }
+    var pre = startupBytes()
+    var preText = algn(len(pre), 16)
+    if (isDll) {
+        // A DLL has no process startup trampoline. Leaving `.text` at its
+        // natural offset also means the export RVAs are the symbol values plus
+        // the section RVA, with no preamble bias.
+        pre = [0]
+        pre.pop()
+        preText = 0
+    }
+    if (isDll && len(exports) == 0) {
+        fb.text = "a DLL needs at least one #[export] function"
+        return none
+    }
+    var modName = dllName
+    if (modName == "") {
+        modName = "pickle.dll"
+    }
+    var peExports = List<PeExport>()
+    for (e in exports) {
+        peExports.push(PeExport(e.name, e.symbol))
+    }
+    var libInitOff = 0 - 1
+    if (isDll) {
+        if (findSym(ob, "pickle_init") >= 0) {
+            fb.text = "symbol pickle_init is reserved for the library entry point"
+            return none
+        }
+        // Reserved host entry point. The thunk calls `pickle_runtime_init`
+        // and then the module setup preamble (class registration, global
+        // roots, static initializers), in that order.
+        libInitOff = appendLibInitThunk(ob)
+        peExports.push(PeExport("pickle_init", "pickle_init"))
+    }
+    let hasExports = len(peExports) > 0
+
+    var thunkOff = OrderedMap<string, int>("", 0)
+    var ri0 = 0
+    while (ri0 < len(ob.secs)) {
+        let csT = ob.secs[ri0]
+        if (len(csT.raw) > 0 || csT.isBss) {
+            var rr0 = 0
+            while (rr0 < len(csT.relocs)) {
+                let rl0 = csT.relocs[rr0]
+                if (let some(sy0) = symByIdx(ob, rl0.symIdx)) {
+                    if (sy0.sec == 0 && len(sy0.name) >= 6 && sliceRange(sy0.name, 0, 6) == "__imp_") {
+                        let imp0 = impBaseName(sliceRange(sy0.name, 6, len(sy0.name)))
+                        if (isCrtImp(imp0) && !thunkOff.has(sy0.name)) {
+                            thunkOff.set(sy0.name, len(ob.secs[0].raw))
+                            if (impThunkPrefix(imp0) > 0) {
+                                // xchg %rdx,%r8: RtlFillMemory(dst, len, fill)
+                                // takes the memset arguments in the opposite
+                                // order for the two trailing registers.
+                                ob.secs[0].raw.push(0x49)
+                                ob.secs[0].raw.push(0x87)
+                                ob.secs[0].raw.push(0xD0)
+                            }
+                            ob.secs[0].raw.push(255)
+                            ob.secs[0].raw.push(37)
+                            ob.secs[0].raw.push(0)
+                            ob.secs[0].raw.push(0)
+                            ob.secs[0].raw.push(0)
+                            ob.secs[0].raw.push(0)
+                        }
+                    }
+                }
+                rr0 = rr0 + 1
+            }
+        }
+        ri0 = ri0 + 1
+    }
+
+    // .text is always present; a library also has .edata, and the synthesized
+    // .reloc section is always last.
+    var sectionCount = 2
+    if (hasExports) {
+        sectionCount = sectionCount + 1
+    }
+    var ri = 0
+    while (ri < len(ob.secs)) {
+        let cs = ob.secs[ri]
+        if (len(cs.raw) > 0 || cs.isBss) {
+            sectionCount = sectionCount + 1
+        }
+        ri = ri + 1
+    }
+    // PE images are limited to 96 sections. Rejecting an oversized table here
+    // also keeps `sectionCount` inside the u16 header field.
+    if (sectionCount > 96) {
+        fb.text = "too many PE sections"
+        return none
+    }
+
+    var secRva = zerosInts(len(ob.secs))
+    var secOff = zerosInts(len(ob.secs))
+    var secFileSize = zerosInts(len(ob.secs))
+    var cursorRva = textRva
+    var cursorFile = 0
+    ri = 0
+    while (ri < len(ob.secs)) {
+        let cs = ob.secs[ri]
+        if (len(cs.raw) > 0 || cs.isBss) {
+            var content = len(cs.raw)
+            if (ri == 0) {
+                content = preText + content
+            }
+            cursorRva = algn(cursorRva, 0x1000)
+            secRva[ri] = cursorRva
+            if (cs.isBss) {
+                var spanRva = algn(cs.sizeVirt, 0x1000)
+                if (spanRva == 0) {
+                    spanRva = 0x1000
+                }
+                cursorRva = cursorRva + spanRva
+            } else {
+                cursorRva = cursorRva + algn(content, 0x1000)
+                secOff[ri] = cursorFile
+                secFileSize[ri] = algn(content, 0x200)
+                cursorFile = cursorFile + secFileSize[ri]
+            }
+        }
+        ri = ri + 1
+    }
+    if (secRva[0] == 0) {
+        fb.text = "text section empty"
+        return none
+    }
+    let importsRva = cursorRva
+    let importsFileOff = cursorFile
+
+    // Imports are keyed by the raw `symbol#library` token, not by the bare
+    // symbol. Two DLLs may export the same name (`sqrt` in both ucrtbase and
+    // msvcrt), and each needs its own IAT slot and hint/name entry.
+    var importKeys = [""]
+    importKeys.pop()
+    let importIndexMap = OrderedMap<string, int>("", 0)
+    let importNameByKey = OrderedMap<string, string>("", "")
+    let importLibByKey = OrderedMap<string, string>("", "")
+    if (!isDll) {
+        importKeys.push("ExitProcess")
+        importIndexMap.set("ExitProcess", 0)
+        importNameByKey.set("ExitProcess", "ExitProcess")
+        importLibByKey.set("ExitProcess", "")
+    }
+    ri = 0
+    while (ri < len(ob.secs)) {
+        let cs = ob.secs[ri]
+        if (len(cs.raw) > 0 || cs.isBss) {
+            var rr = 0
+            while (rr < len(cs.relocs)) {
+                let rl = cs.relocs[rr]
+                if (let some(sy) = symByIdx(ob, rl.symIdx)) {
+                    if (sy.sec == 0) {
+                        let nm = sy.name
+                        if (len(nm) >= 6 && sliceRange(nm, 0, 6) == "__imp_") {
+                            let full = sliceRange(nm, 6, len(nm))
+                            let imp = impBaseName(full)
+                            let lib = impLibraryName(full)
+                            let key = impToken(imp, lib)
+                            if (!importIndexMap.has(key)) {
+                                importIndexMap.set(key, len(importKeys))
+                                importKeys.push(key)
+                                var impName = imp
+                                if (lib == "" && isKernelMemImp(imp)) {
+                                    impName = kernelMemName(imp)
+                                }
+                                importNameByKey.set(key, impName)
+                                importLibByKey.set(key, lib)
+                            }
+                        } else {
+                            fb.text = "unresolved extern " + nm
+                            return none
+                        }
+                    }
+                }
+                rr = rr + 1
+            }
+        }
+        ri = ri + 1
+    }
+    let importCount = len(importKeys)
+
+    // Group imports by DLL. The fixed builtins keep their historical order;
+    // user `#[extern]` imports append their declared DLL on first use, so the
+    // output stays deterministic without a fixed name list.
+    var dllOrder: List<string> = ["KERNEL32.dll", "SHELL32.dll", "WS2_32.dll", "SECUR32.dll", "CRYPT32.dll", "BCRYPT.dll", "ucrtbase.dll"]
+    var im = 0
+    while (im < importCount) {
+        let key = importKeys[im]
+        var n2 = key
+        if (let some(nm2) = importNameByKey.get(key)) {
+            n2 = nm2
+        }
+        var dll = dllForImp(n2)
+        if (let some(lib) = importLibByKey.get(key)) {
+            if (lib != "") {
+                dll = lib
+            }
+        }
+        var have = false
+        var dk = 0
+        while (dk < len(dllOrder)) {
+            if (dllOrder[dk] == dll) {
+                have = true
+            }
+            dk = dk + 1
+        }
+        if (!have) {
+            dllOrder.push(dll)
+        }
+        im = im + 1
+    }
+    var groups = List<List<string>>()
+    var gi0 = 0
+    while (gi0 < len(dllOrder)) {
+        groups.push(List<string>())
+        gi0 = gi0 + 1
+    }
+    im = 0
+    while (im < importCount) {
+        let key = importKeys[im]
+        var n2 = key
+        if (let some(nm2) = importNameByKey.get(key)) {
+            n2 = nm2
+        }
+        var dll = dllForImp(n2)
+        if (let some(lib) = importLibByKey.get(key)) {
+            if (lib != "") {
+                dll = lib
+            }
+        }
+        var gk = 0
+        while (gk < len(dllOrder)) {
+            if (dllOrder[gk] == dll) {
+                groups[gk].push(key)
+                break
+            }
+            gk = gk + 1
+        }
+        im = im + 1
+    }
+    var dlls = [""]
+    dlls.pop()
+    var used = List<List<string>>()
+    var gu = 0
+    while (gu < len(dllOrder)) {
+        if (len(groups[gu]) > 0) {
+            dlls.push(dllOrder[gu])
+            used.push(groups[gu])
+        }
+        gu = gu + 1
+    }
+    let dllCount = len(dlls)
+
+    var idata = [0]
+    idata.pop()
+    var d = 0
+    while (d < 20 * (dllCount + 1)) {
+        idata.push(0)
+        d = d + 1
+    }
+    let hintRva = OrderedMap<string, int>("", 0)
+    let iatSlot = OrderedMap<string, int>("", 0)
+    let dllIatBase = OrderedMap<string, int>("", 0)
+    var di = 0
+    while (di < dllCount) {
+        let grp = used[di]
+        var h2 = 0
+        while (h2 < len(grp)) {
+            let key = grp[h2]
+            var nm = key
+            if (let some(n2) = importNameByKey.get(key)) {
+                nm = n2
+            }
+            hintRva.set(key, len(idata))
+            idata.push(0)
+            idata.push(0)
+            pushAscii(idata, nm)
+            idata.push(0)
+            while ((len(idata) % 8) != 0) {
+                idata.push(0)
+            }
+            h2 = h2 + 1
+        }
+        dllIatBase.set(dlls[di], len(idata))
+        h2 = 0
+        while (h2 < len(grp)) {
+            iatSlot.set(grp[h2], len(idata))
+            push64(idata, 0)
+            h2 = h2 + 1
+        }
+        push64(idata, 0)
+        di = di + 1
+    }
+    let dllNameRva = OrderedMap<string, int>("", 0)
+    var dn = 0
+    while (dn < dllCount) {
+        dllNameRva.set(dlls[dn], len(idata))
+        pushAscii(idata, dlls[dn])
+        idata.push(0)
+        dn = dn + 1
+    }
+    // A DLL must stay relocatable even when its code is fully RIP-relative:
+    // reserve one writable 8-byte slot and, if the relocation pass finds no
+    // other absolute address, point a DIR64 entry at it. The slot is never
+    // read; it exists so the loader can choose an ASLR base instead of being
+    // forced to the preferred one.
+    var relocGuardRva = 0
+    if (isDll) {
+        relocGuardRva = importsRva + len(idata)
+        push64(idata, 0)
+    }
+    let importsSize = len(idata)
+    var ug = 0
+    while (ug < len(used)) {
+        var pv = 0
+        while (pv < len(used[ug])) {
+            let nm2 = used[ug][pv]
+            if (let some(sl) = iatSlot.get(nm2)) {
+                if (let some(hr) = hintRva.get(nm2)) {
+                    write64(idata, sl, importsRva + hr)
+                }
+            }
+            pv = pv + 1
+        }
+        ug = ug + 1
+    }
+    var dzi = 0
+    while (dzi < dllCount) {
+        if (let some(ib) = dllIatBase.get(dlls[dzi])) {
+            if (let some(dv) = dllNameRva.get(dlls[dzi])) {
+                u32wBlob(idata, 20 * dzi, importsRva + ib)
+                u32wBlob(idata, 20 * dzi + 12, importsRva + dv)
+                u32wBlob(idata, 20 * dzi + 16, importsRva + ib)
+            }
+        }
+        dzi = dzi + 1
+    }
+    let importsFileSize = algn(importsSize, 0x200)
+
+    var exportNames = List<string>()
+    for (e in peExports) {
+        exportNames.push(e.name)
+    }
+    var exportSize = 0
+    if (hasExports) {
+        exportSize = exportTableSize(exportNames, modName)
+    }
+    let exportRva = algn(importsRva + importsSize, 0x1000)
+    let exportFileOff = algn(importsFileOff + importsFileSize, 0x200)
+    let exportFileSize = algn(exportSize, 0x200)
+
+    // `.edata` follows `.idata`; `.reloc` follows both. The relocation blob's
+    // byte size is known only after the pass below fills `relocSites`, but its
+    // address can be reserved now because nothing follows it.
+    let relocRva = algn(exportRva + exportSize, 0x1000)
+    let relocFileOff = algn(exportFileOff + exportFileSize, 0x200)
+    var edata = [0]
+    edata.pop()
+    if (hasExports) {
+        if (let some(blob) = buildExportTable(peExports, ob, secRva, preText, exportRva, modName, fb)) {
+            edata = blob
+        } else {
+            return none
+        }
+    }
+
+    var body = [0]
+    body.pop()
+    var b = 0
+    while (b < preText) {
+        if (b < len(pre)) {
+            body.push(pre[b])
+        } else {
+            body.push(0)
+        }
+        b = b + 1
+    }
+    ri = 0
+    while (ri < len(ob.secs)) {
+        let cs = ob.secs[ri]
+        if (!cs.isBss && len(cs.raw) > 0) {
+            while (len(body) < secOff[ri]) {
+                body.push(0)
+            }
+            var bb = 0
+            while (bb < len(cs.raw)) {
+                body.push(cs.raw[bb])
+                bb = bb + 1
+            }
+            while (len(body) < secOff[ri] + secFileSize[ri]) {
+                body.push(0)
+            }
+        }
+        ri = ri + 1
+    }
+    while (len(body) < importsFileOff) {
+        body.push(0)
+    }
+    while (len(body) < importsFileOff + importsFileSize) {
+        body.push(0)
+    }
+    var b2 = 0
+    while (b2 < importsSize) {
+        body[importsFileOff + b2] = idata[b2]
+        b2 = b2 + 1
+    }
+    if (hasExports) {
+        while (len(body) < exportFileOff) {
+            body.push(0)
+        }
+        var eb = 0
+        while (eb < len(edata)) {
+            body.push(edata[eb])
+            eb = eb + 1
+        }
+        while (len(body) < exportFileOff + exportFileSize) {
+            body.push(0)
+        }
+    }
+
+    var relocSites = List<int>()
+    if (!isDll) {
+        let initIdx = findSym(ob, "pickle_runtime_init")
+        let mainIdx = findSym(ob, mainName)
+        let flushIdx = findSym(ob, "pickle_flush")
+        if (initIdx < 0 || mainIdx < 0 || flushIdx < 0) {
+            fb.text = "missing startup symbol"
+            return none
+        }
+        // The startup stubs take an absolute address into `.text`; a symbol in
+        // another section, or one whose value runs past the section payload, would
+        // make `_start` jump into unrelated bytes.
+        if (ob.syms[initIdx].sec != 1 || ob.syms[mainIdx].sec != 1 || ob.syms[flushIdx].sec != 1) {
+            fb.text = "startup symbol is not in .text"
+            return none
+        }
+        let textLen = len(ob.secs[0].raw)
+        if (ob.syms[initIdx].value >= textLen || ob.syms[mainIdx].value >= textLen || ob.syms[flushIdx].value >= textLen) {
+            fb.text = "startup symbol value is outside .text"
+            return none
+        }
+        let initVa = imageBase + secRva[0] + preText + ob.syms[initIdx].value
+        let mainVa = imageBase + secRva[0] + preText + ob.syms[mainIdx].value
+        let flushVa = imageBase + secRva[0] + preText + ob.syms[flushIdx].value
+        write64(body, 6, initVa)
+        relocSites.push(textRva + 6)
+        write64(body, 21, mainVa)
+        relocSites.push(textRva + 21)
+        write64(body, 34, flushVa)
+        relocSites.push(textRva + 34)
+        let ex = importIndex(importIndexMap, "ExitProcess")
+        if (ex < 0) {
+            fb.text = "no ExitProcess import"
+            return none
+        }
+        if (let some(es) = iatSlot.get("ExitProcess")) {
+            write64(body, 49, imageBase + importsRva + es)
+            relocSites.push(textRva + 49)
+        }
+    }
+    if (isDll) {
+        let initIdx = findSym(ob, "pickle_runtime_init")
+        let beginIdx = findSym(ob, "pickle_library_begin")
+        let setupIdx = findSym(ob, "pkl_library_setup")
+        if (initIdx < 0 || beginIdx < 0 || setupIdx < 0) {
+            fb.text = "missing library startup symbol"
+            return none
+        }
+        if (ob.syms[initIdx].sec != 1 || ob.syms[beginIdx].sec != 1 || ob.syms[setupIdx].sec != 1) {
+            fb.text = "library startup symbol is not in .text"
+            return none
+        }
+        let thunkTextLen = len(ob.secs[0].raw)
+        if (ob.syms[initIdx].value >= thunkTextLen || ob.syms[beginIdx].value >= thunkTextLen || ob.syms[setupIdx].value >= thunkTextLen) {
+            fb.text = "library startup symbol value is outside .text"
+            return none
+        }
+        let initRva = secRva[0] + preText + ob.syms[initIdx].value
+        let beginRva = secRva[0] + preText + ob.syms[beginIdx].value
+        let setupRva = secRva[0] + preText + ob.syms[setupIdx].value
+        let thunkRva = secRva[0] + preText + libInitOff
+        let thunkSite = secOff[0] + preText + libInitOff
+        if (thunkSite > len(body) || 30 > (len(body) - thunkSite)) {
+            fb.text = "library init thunk runs past the image"
+            return none
+        }
+        write32(body, thunkSite + 5, initRva - (thunkRva + 9))
+        write32(body, thunkSite + 10, beginRva - (thunkRva + 14))
+        write32(body, thunkSite + 19, setupRva - (thunkRva + 23))
+    }
+
+    ri = 0
+    while (ri < len(ob.secs)) {
+        let cs = ob.secs[ri]
+        if (len(cs.raw) > 0 || cs.isBss) {
+            var rr = 0
+            while (rr < len(cs.relocs)) {
+                let rl = cs.relocs[rr]
+                var textPad = 0
+                if (ri == 0) {
+                    textPad = preText
+                }
+                if (cs.isBss) {
+                    fb.text = "relocation in BSS section"
+                    return none
+                }
+                var width = 4
+                if (rl.type == 1) {
+                    width = 8
+                } else if (rl.type != 3 && rl.type != 4) {
+                    fb.text = "unsupported reloc type " + str(rl.type)
+                    return none
+                }
+                // The relocation names a field inside this section's file
+                // bytes. Without this check a malformed `va` moves the write
+                // into the headers or into an unrelated section.
+                if (rl.va > len(cs.raw) || width > (len(cs.raw) - rl.va)) {
+                    fb.text = "relocation site runs past its section"
+                    return none
+                }
+                let site = secOff[ri] + textPad + rl.va
+                if (site < 0 || site > len(body) || width > (len(body) - site)) {
+                    fb.text = "relocation site runs past the image"
+                    return none
+                }
+                let siteAbs = imageBase + secRva[ri] + textPad + rl.va
+                var tgt = 0
+                var ok = false
+                if (let some(sy) = symByIdx(ob, rl.symIdx)) {
+                    if (sy.sec >= 1 && sy.sec <= len(ob.secs)) {
+                        let tsec = ob.secs[sy.sec - 1]
+                        var limit = len(tsec.raw)
+                        if (tsec.isBss) {
+                            limit = tsec.sizeVirt
+                        }
+                        if (sy.value <= limit && secRva[sy.sec - 1] != 0) {
+                            var tw = sy.value
+                            if (sy.sec - 1 == 0) {
+                                tw = tw + preText
+                            }
+                            tgt = imageBase + secRva[sy.sec - 1] + tw
+                            ok = true
+                        }
+                    } else if (sy.sec == 0) {
+                        if (len(sy.name) >= 6 && sliceRange(sy.name, 0, 6) == "__imp_") {
+                            let full = sliceRange(sy.name, 6, len(sy.name))
+                            let imp = impBaseName(full)
+                            let key = impToken(imp, impLibraryName(full))
+                            if (isCrtImp(imp)) {
+                                if (let some(to2) = thunkOff.get(sy.name)) {
+                                    if (let some(sl) = iatSlot.get(key)) {
+                                        let pre2 = impThunkPrefix(imp)
+                                        let thunkLen = 6 + pre2
+                                        let textLen2 = len(ob.secs[0].raw)
+                                        if (to2 > textLen2 || thunkLen > (textLen2 - to2)) {
+                                            fb.text = "import thunk runs past .text"
+                                            return none
+                                        }
+                                        let thunkSite = secOff[0] + preText + to2
+                                        if (thunkSite > len(body) || thunkLen > (len(body) - thunkSite)) {
+                                            fb.text = "import thunk runs past the image"
+                                            return none
+                                        }
+                                        let ta = imageBase + secRva[0] + preText + to2
+                                        write32(body, thunkSite + pre2 + 2, (imageBase + importsRva + sl) - (ta + pre2 + 6))
+                                        tgt = ta
+                                        ok = true
+                                    }
+                                }
+                            } else {
+                                if (let some(sl) = iatSlot.get(key)) {
+                                    tgt = imageBase + importsRva + sl
+                                    ok = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!ok) {
+                    fb.text = "reloc target unresolved"
+                    return none
+                }
+                if (rl.type == 1) {
+                    // IMAGE_REL_AMD64_ADDR64 is S + A: preserve the COFF addend
+                    // normally stored at the site by the assembler.
+                    let addend = read64(body, site)
+                    write64(body, site, tgt + addend)
+                    relocSites.push(siteAbs - imageBase)
+                } else if (rl.type == 4) {
+                    // IMAGE_REL_AMD64_REL32 is S + A - P; P is the field end.
+                    write32(body, site, tgt + read32s(body, site) - (siteAbs + 4))
+                } else {
+                    // IMAGE_REL_AMD64_ADDR32NB is S + A - ImageBase.
+                    let addend = read32s(body, site)
+                    u32wBlob(body, site, tgt - imageBase + addend)
+                }
+                rr = rr + 1
+            }
+        }
+        ri = ri + 1
+    }
+
+    if (len(relocSites) == 0 && isDll) {
+        relocSites.push(relocGuardRva)
+    }
+    let relocBlob = baseRelocBlob(relocSites)
+    if (len(relocBlob) == 0) {
+        fb.text = "no base relocation sites"
+        return none
+    }
+    let relocFileSize = algn(len(relocBlob), 0x200)
+    let textSz = secFileSize[0]
+    var initDataSize = 0
+    var uninitDataSize = 0
+    ri = 0
+    while (ri < len(ob.secs)) {
+        let cs = ob.secs[ri]
+        if (len(cs.raw) > 0 || cs.isBss) {
+            if (ri != 0 && !cs.isBss) {
+                initDataSize = initDataSize + secFileSize[ri]
+            }
+            if (cs.isBss) {
+                uninitDataSize = uninitDataSize + cs.sizeVirt
+            }
+        }
+        ri = ri + 1
+    }
+    initDataSize = initDataSize + importsFileSize + exportFileSize + relocFileSize
+    let sizeOfImage = algn(relocRva + algn(len(relocBlob), 0x1000), 0x1000)
+
+    while (len(body) < relocFileOff) {
+        body.push(0)
+    }
+    var rb = 0
+    while (rb < len(relocBlob)) {
+        body.push(relocBlob[rb])
+        rb = rb + 1
+    }
+    while (len(body) < relocFileOff + relocFileSize) {
+        body.push(0)
+    }
+
+    var head = [0]
+    head.pop()
+    var headSz = 0x188 + 40 * sectionCount
+    if (headSz < 0x200) {
+        headSz = 0x200
+    }
+    let headerSize = algn(headSz, 0x200)
+    var h = 0
+    while (h < headerSize) {
+        head.push(0)
+        h = h + 1
+    }
+
+    head[0] = 0x4D
+    head[1] = 0x5A
+    u32wBlob(head, 0x3C, 0x80)
+    head[0x80] = 0x50
+    head[0x81] = 0x45
+    u16Blob(head, 0x84, 0x8664)
+    u16Blob(head, 0x86, sectionCount)
+    u32wBlob(head, 0x88, 0)
+    u32wBlob(head, 0x8C, 0)
+    u32wBlob(head, 0x90, 0)
+    u16Blob(head, 0x94, 0xF0)
+    if (isDll) {
+        // IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE |
+        // IMAGE_FILE_DLL.
+        u16Blob(head, 0x96, 0x2022)
+    } else {
+        u16Blob(head, 0x96, 0x0022)
+    }
+
+    u16Blob(head, 0x98, 0x20B)
+    head[0x9A] = 14
+    head[0x9B] = 0
+    u32wBlob(head, 0x9C, textSz)
+    u32wBlob(head, 0xA0, initDataSize)
+    u32wBlob(head, 0xA4, uninitDataSize)
+    // A DLL has no entry point: the loader must not run Pickle code while it
+    // holds the loader lock. Exports call `pickle_init` explicitly instead.
+    var entryRva = textRva
+    if (isDll) {
+        entryRva = 0
+    }
+    u32wBlob(head, 0xA8, entryRva)
+    u32wBlob(head, 0xAC, textRva)
+    write64(head, 0xB0, imageBase)
+    u32wBlob(head, 0xB8, 0x1000)
+    u32wBlob(head, 0xBC, 0x200)
+    u16Blob(head, 0xC0, 6)
+    u16Blob(head, 0xC2, 0)
+    u16Blob(head, 0xC4, 0)
+    u16Blob(head, 0xC6, 0)
+    u16Blob(head, 0xC8, 6)
+    u16Blob(head, 0xCA, 0)
+    u32wBlob(head, 0xCC, 0)
+    u32wBlob(head, 0xD0, sizeOfImage)
+    u32wBlob(head, 0xD4, headerSize)
+    u32wBlob(head, 0xD8, 0)
+    u16Blob(head, 0xDC, 3)
+    // DYNAMICBASE: the image carries a .reloc table, so let the loader pick an
+    // ASLR base. Mandatory ASLR would relocate it anyway when configured.
+    u16Blob(head, 0xDE, 0x40)
+    // Stack reserve/commit. Pickle's lowering is recursive and its per-function
+    // frames are large (every managed value needs a GC root cell), so the
+    // linker's 1 MiB default runs out while compiling even small programs. The
+    // reserve is address space only and costs nothing until touched. Keep this
+    // in step with STACK_RESERVE/STACK_COMMIT in cli/src/build.rs.
+    write64(head, 0xE0, 0x10000000)
+    write64(head, 0xE8, 0x100000)
+    write64(head, 0xF0, 0x100000)
+    write64(head, 0xF8, 0x1000)
+    u32wBlob(head, 0x100, 0)
+    u32wBlob(head, 0x104, 16)
+    if (hasExports) {
+        u32wBlob(head, 0x108, exportRva)
+        u32wBlob(head, 0x10C, exportSize)
+    }
+    u32wBlob(head, 0x110, importsRva)
+    u32wBlob(head, 0x114, 20 * (dllCount + 1))
+    u32wBlob(head, 0x130, relocRva)
+    u32wBlob(head, 0x134, len(relocBlob))
+
+    var headerCount = 0
+    var hDst = 0x188
+    ri = 0
+    while (ri < len(ob.secs)) {
+        let cs = ob.secs[ri]
+        if (len(cs.raw) > 0 || cs.isBss) {
+            var hVirtSz = len(cs.raw)
+            if (ri == 0) {
+                hVirtSz = preText + hVirtSz
+            }
+            if (cs.isBss) {
+                hVirtSz = cs.sizeVirt
+            }
+            var hRawSz = secFileSize[ri]
+            var hPtr = 0
+            if (!cs.isBss) {
+                hPtr = secOff[ri] + headerSize
+            }
+            secHdr(head, hDst, cs.name, hVirtSz, secRva[ri], hRawSz, hPtr, secChars(cs.name, cs.isBss))
+            hDst = hDst + 40
+            headerCount = headerCount + 1
+        }
+        ri = ri + 1
+    }
+    secHdr(head, hDst, ".idata", importsSize, importsRva, importsFileSize, importsFileOff + headerSize, 0xC0000040)
+    headerCount = headerCount + 1
+    hDst = hDst + 40
+    if (hasExports) {
+        secHdr(head, hDst, ".edata", exportSize, exportRva, exportFileSize, exportFileOff + headerSize, 0x40000040)
+        headerCount = headerCount + 1
+        hDst = hDst + 40
+    }
+    secHdr(head, hDst, ".reloc", len(relocBlob), relocRva, relocFileSize, relocFileOff + headerSize, 0x42000040)
+    headerCount = headerCount + 1
+    if (headerCount != sectionCount) {
+        fb.text = "section count mismatch"
+        return none
+    }
+
+    var out = [0]
+    out.pop()
+    var w = 0
+    while (w < len(head)) {
+        out.push(head[w])
+        w = w + 1
+    }
+    w = 0
+    while (w < len(body)) {
+        out.push(body[w])
+        w = w + 1
+    }
+    out
+}
+
+fn symByIdx(ob: CoffObj, rawIdx: int) -> CoffSym? {
+    if (!(rawIdx >= 0) || rawIdx >= len(ob.mapIdx)) {
+        return none
+    }
+    let c = ob.mapIdx[rawIdx]
+    if (!(c >= 0) || c >= len(ob.syms)) {
+        return none
+    }
+    ob.syms[c]
+}

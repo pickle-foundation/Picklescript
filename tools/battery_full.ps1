@@ -446,7 +446,7 @@ if (-not $placeholder) {
 # Deepest build-path proof: cli/build.pkl is AOT-built to a
 # native driver (Rust only bootstraps that link), then with no Rust compiler in the loop it
 # lowers every battery main to a real PE .exe via the ported x64 backend, COFF writer, and
-# ported PE linker (compiler.linklib). It lowers the program together with the PICKLE
+# ported PE linker (compiler.link.linklib). It lowers the program together with the PICKLE
 # runtime sources, so there are no Rust objects, no cargo, no combined.lib, and no
 # runtime archive. Each produced exe
 # must then run with stdout+exit byte-identical to the frozen `pickle run` golden

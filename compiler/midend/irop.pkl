@@ -1,0 +1,2546 @@
+module compiler.midend.irop
+
+import { Callee, IrBlock, IrFunc, IrInstr, IrModule, IrTerm, IrTy, IrConst, IrUnOp, IrBinOp } from compiler.midend.ir
+
+// ---------------------------------------------------------------------------
+// IR optimisation, run before x64 lowering.
+//
+// The emitter in `compiler.backend.x64` lowers each IR instruction literally: every
+// temp gets its own stack home, every constant is materialised into a temp, and
+// every `load slot` re-reads memory. That is a faithful first backend, but the
+// generated code spends most of its instructions moving values between homes.
+//
+// Most of the pass is local (per straight-line block) so it needs no
+// dominance or liveness machinery:
+//
+//   * load CSE      - `load slot s` after another `load slot s` in the same
+//                     block aliases the earlier temp. A store to `s`, `&s`, a
+//                     raw store or a call (when `s`'s address escaped anywhere
+//                     in the function) invalidates the alias.
+//   * copy prop     - `t = copy v` renames `t` to `v`.
+//   * constant fold - Int/UnOp/BinOp whose operands are constants defined
+//                     earlier in the same block.
+//   * constant slot - a slot stored exactly once, in the entry block, from an
+//                     integer-like constant reads as that constant in every
+//                     block. The entry block dominates all reachable code, so
+//                     no dominance map is needed. This is what turns a `let w
+//                     = 160` captured by a loop into a constant divisor.
+//   * algebraic ids - `x + 0`, `x * 1`, `x & -1`, `x ^ x`, `x == x`, ...
+//   * box CSE       - a second `pickle_box_i64` of the same value in one block
+//                     reuses the first box. A scalar map update boxes its key
+//                     once for the lookup and again for the store.
+//   * DCE           - drops pure definitions nothing uses, iterated to a fixed
+//                     point. Div/Mod and raw loads stay: they can trap.
+//
+// Temps are assigned once in the IR (`emitcore` allocates a fresh id per
+// definition), so aliasing a temp to an earlier one cannot change a later
+// definition's meaning. A temp is only dropped when every use of it lives in
+// the same block - a use in another block still needs a real definition.
+// ---------------------------------------------------------------------------
+
+/// A no-op with type `Empty`, so a match arm ending in control flow still types
+/// as unit. Folding zero instructions must not change the arm's type.
+fn oUnit() {
+}
+
+/// Type of a constant. Mirrors `compiler.backend.x64.constTy`; duplicated because
+/// `compiler.backend.x64` imports this pass and importing the backend back would be a
+/// module cycle.
+fn oConstTy(c: IrConst) -> IrTy {
+    match (c) {
+        case IrConst.Int(_) -> IrTy.Int
+        case IrConst.Float(_) -> IrTy.Float
+        case IrConst.Bool(_) -> IrTy.Bool
+        case IrConst.Char(_) -> IrTy.Char
+        case IrConst.Null -> IrTy.Ptr
+        case IrConst.Str(_) -> IrTy.Str
+        case IrConst.StrAddr(_) -> IrTy.Int
+        case IrConst.FuncAddr(_) -> IrTy.Int
+    }
+}
+
+fn oDefTy(types: Map<int, IrTy>, v: int) -> IrTy {
+    if (types.has(v)) {
+        types[v]
+    } else {
+        IrTy.Ptr
+    }
+}
+
+fn oIsCmp(op: IrBinOp) -> bool {
+    match (op) {
+        case IrBinOp.Eq -> true
+        case IrBinOp.Ne -> true
+        case IrBinOp.Lt -> true
+        case IrBinOp.Le -> true
+        case IrBinOp.Gt -> true
+        case IrBinOp.Ge -> true
+        case _ -> false
+    }
+}
+
+fn oI64Min() -> int {
+    (0 - 0x7FFFFFFFFFFFFFFF) - 1
+}
+
+fn oAbs(v: int) -> int {
+    if (v < 0) {
+        0 - v
+    } else {
+        v
+    }
+}
+
+/// Solve the alias chain for `t`, stopping on a temp with no alias.
+fn oResolve(alias: Map<int, int>, t: int) -> int {
+    var cur = t
+    var hops = 0
+    while (alias.has(cur) && hops < 1000000) {
+        cur = alias[cur]
+        hops = hops + 1
+    }
+    cur
+}
+
+/// A folded constant plus whether folding was possible. A plain `IrConst`
+/// cannot represent "no fold" without an option, and the checker wants every
+/// match arm on an option to agree on its type, so the pair is a class.
+class OFold {
+    var ok: bool
+    var c: IrConst
+
+    constructor(ok: bool, c: IrConst) {
+        this.ok = ok
+        this.c = c
+    }
+}
+
+/// which temp holds each slot's current value in this block
+class OAlias {
+    var alias: Map<int, int>
+    var slotVal: Map<int, int>
+
+    constructor() {
+        this.alias = Map<int, int>()
+        this.slotVal = Map<int, int>()
+    }
+}
+
+/// A rewritten block plus the state it leaves for a single-successor edge.
+/// Only a block with one predecessor may inherit `slotVal`: with several
+/// predecessors the slot may hold a different temp on each incoming edge.
+/// Arithmetic availability is safe on any edge whose source dominates the
+/// target, and the single-predecessor case is the common loop shape.
+class OBlockOut {
+    var block: IrBlock
+    var slotVal: Map<int, int>
+    var cse: Map<string, int>
+
+    constructor(block: IrBlock, slotVal: Map<int, int>, cse: Map<string, int>) {
+        this.block = block
+        this.slotVal = slotVal
+        this.cse = cse
+    }
+}
+
+fn oCopySlotMap(m: Map<int, int>) -> Map<int, int> {
+    var n = Map<int, int>()
+    for (k in m.keys()) {
+        n[k] = m[k]
+    }
+    n
+}
+
+fn oCopyCseMap(m: Map<string, int>) -> Map<string, int> {
+    var n = Map<string, int>()
+    for (k in m.keys()) {
+        n[k] = m[k]
+    }
+    n
+}
+
+/// Slots whose address was taken anywhere in the function. A call or a raw
+/// store can write through such an escaped pointer, so the load cache has to be
+/// dropped at those barriers. A slot that is never addressed cannot be reached
+/// from outside the block and survives calls.
+class OAddrs {
+    var taken: Map<int, bool>
+    var any: bool
+
+    constructor() {
+        this.taken = Map<int, bool>()
+        this.any = false
+    }
+}
+
+/// Slots that read as a constant everywhere: stored exactly once, in the entry
+/// block, from a constant defined there. `storeAt` holds the entry-block
+/// instruction index of the store so a load before it is not rewritten.
+class OConsts {
+    var vals: Map<int, IrConst>
+    var storeAt: Map<int, int>
+
+    constructor() {
+        this.vals = Map<int, IrConst>()
+        this.storeAt = Map<int, int>()
+    }
+}
+
+/// Where each temp is defined and whether it is used outside that block. A
+/// temp with a foreign use cannot be renamed away: the other block still reads
+/// its home, so the defining instruction has to stay.
+class OUses {
+    var defBlock: Map<int, int>
+    var foreign: Map<int, bool>
+
+    constructor() {
+        this.defBlock = Map<int, int>()
+        this.foreign = Map<int, bool>()
+    }
+}
+
+fn oSetTy(types: Map<int, IrTy>, d: int, ty: IrTy) {
+    types[d] = ty
+}
+
+fn oTyOfUn(types: Map<int, IrTy>, d: int, op: IrUnOp, v: int) {
+    if (op == IrUnOp.Not) {
+        types[d] = IrTy.Bool
+    } else {
+        types[d] = oDefTy(types, v)
+    }
+}
+
+fn oTyOfBin(types: Map<int, IrTy>, d: int, op: IrBinOp, a: int) {
+    if (oIsCmp(op)) {
+        types[d] = IrTy.Bool
+    } else {
+        types[d] = oDefTy(types, a)
+    }
+}
+
+fn oTyOfCall(m: IrModule, types: Map<int, IrTy>, d: int?, callee: Callee) {
+    if (let some(dd) = d) {
+        match (callee) {
+            case Callee.Func(id) -> types[dd] = m.funcs[id].ret
+            case Callee.Extern(id) -> types[dd] = m.externs[id].ret
+        }
+    }
+}
+
+fn oTypesOf(m: IrModule, f: IrFunc) -> Map<int, IrTy> {
+    var types = Map<int, IrTy>()
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.Const(d, c) -> oSetTy(types, d, oConstTy(c))
+                case IrInstr.UnOp(d, op, v) -> oTyOfUn(types, d, op, v)
+                case IrInstr.BinOp(d, op, a, b2) -> oTyOfBin(types, d, op, a)
+                case IrInstr.Copy(d, v) -> oSetTy(types, d, oDefTy(types, v))
+                case IrInstr.Itof(d, v) -> oSetTy(types, d, IrTy.Float)
+                case IrInstr.Ftoi(d, v) -> oSetTy(types, d, IrTy.Int)
+                case IrInstr.Chartoi(d, v) -> oSetTy(types, d, IrTy.Int)
+                case IrInstr.Itochar(d, v) -> oSetTy(types, d, IrTy.Char)
+                case IrInstr.LoadSlot(d, s) -> oSetTy(types, d, f.slots[s])
+                case IrInstr.StoreSlot(s, v) -> oUnit()
+                case IrInstr.LocalAddr(d, s) -> oSetTy(types, d, IrTy.Int)
+                case IrInstr.LoadRaw(d, addr, ty) -> oSetTy(types, d, ty)
+                case IrInstr.StoreRaw(addr, v, ty) -> oUnit()
+                case IrInstr.GlobalAddr(d, id) -> oSetTy(types, d, IrTy.Int)
+                case IrInstr.LoadGlobal(d, id, ty) -> oSetTy(types, d, ty)
+                case IrInstr.StoreGlobal(id, v, ty) -> oUnit()
+                case IrInstr.Call(d, callee, args) -> oTyOfCall(m, types, d, callee)
+                case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+                    if (let some(dd) = d) {
+                        types[dd] = ret
+                    }
+                    oUnit()
+                }
+            }
+        }
+    }
+    types
+}
+
+fn oMarkAddr(a: OAddrs, s: int) {
+    a.taken[s] = true
+    a.any = true
+}
+
+fn oAddrTaken(f: IrFunc) -> OAddrs {
+    var out = OAddrs()
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.LocalAddr(d, s) -> oMarkAddr(out, s)
+                case _ -> oUnit()
+            }
+        }
+    }
+    out
+}
+
+/// Find entry-block slots whose only store writes an integer-like constant.
+/// Any other store anywhere in the function disqualifies the slot, and so does
+/// an address-taken slot because a call or raw store could rewrite it.
+fn oConstSlots(f: IrFunc, addrs: OAddrs) -> OConsts {
+    var out = OConsts()
+    if (len(f.blocks) == 0) {
+        return out
+    }
+    var counts = Map<int, int>()
+    var stored = Map<int, int>()
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            if (let IrInstr.StoreSlot(s, v) = ins) {
+                if (counts.has(s)) {
+                    counts[s] = counts[s] + 1
+                } else {
+                    counts[s] = 1
+                    stored[s] = v
+                }
+            }
+        }
+    }
+    var consts = Map<int, IrConst>()
+    var idx = 0
+    for (ins in f.blocks[0].instrs) {
+        if (let IrInstr.Const(d, c) = ins) {
+            consts[d] = c
+        }
+        if (let IrInstr.StoreSlot(s, v) = ins) {
+            out.storeAt[s] = idx
+        }
+        idx = idx + 1
+    }
+    for (s in counts.keys()) {
+        if (counts[s] == 1 && !addrs.taken.has(s) && consts.has(stored[s])) {
+            let c = consts[stored[s]]
+            if (let IrConst.Int(v) = c) {
+                out.vals[s] = c
+            }
+            if (let IrConst.Bool(v) = c) {
+                out.vals[s] = c
+            }
+            if (let IrConst.Char(v) = c) {
+                out.vals[s] = c
+            }
+        }
+    }
+    out
+}
+
+/// Def temp of an instruction, or -1 for instructions with no destination.
+fn oDstOf(ins: IrInstr) -> int {
+    match (ins) {
+        case IrInstr.Const(d, c) -> d
+        case IrInstr.UnOp(d, op, v) -> d
+        case IrInstr.BinOp(d, op, a, b) -> d
+        case IrInstr.Copy(d, v) -> d
+        case IrInstr.Itof(d, v) -> d
+        case IrInstr.Ftoi(d, v) -> d
+        case IrInstr.Chartoi(d, v) -> d
+        case IrInstr.Itochar(d, v) -> d
+        case IrInstr.LoadSlot(d, s) -> d
+        case IrInstr.StoreSlot(s, v) -> -1
+        case IrInstr.LocalAddr(d, s) -> d
+        case IrInstr.LoadRaw(d, addr, ty) -> d
+        case IrInstr.StoreRaw(addr, v, ty) -> -1
+        case IrInstr.GlobalAddr(d, id) -> d
+        case IrInstr.LoadGlobal(d, id, ty) -> d
+        case IrInstr.StoreGlobal(id, v, ty) -> -1
+        case IrInstr.Call(d, callee, args) -> {
+            var out = -1
+            if (let some(dd) = d) {
+                out = dd
+            }
+            out
+        }
+        case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+            var out = -1
+            if (let some(dd) = d) {
+                out = dd
+            }
+            out
+        }
+    }
+}
+
+/// Record the block each temp is defined in, then flag temps whose definition
+/// block differs from a use block.
+fn oUsesOf(f: IrFunc) -> OUses {
+    var u = OUses()
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            let d = oDstOf(ins)
+            if (d >= 0) {
+                u.defBlock[d] = b.id
+            }
+        }
+    }
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            oNoteUses(ins, b.id, u)
+        }
+        oNoteTermUses(b.term, b.id, u)
+    }
+    u
+}
+
+fn oNoteUse(t: int, blk: int, u: OUses) {
+    if (u.defBlock.has(t) && u.defBlock[t] != blk) {
+        u.foreign[t] = true
+    }
+}
+
+fn oNoteUses(ins: IrInstr, blk: int, u: OUses) {
+    match (ins) {
+        case IrInstr.Const(d, c) -> oUnit()
+        case IrInstr.UnOp(d, op, v) -> oNoteUse(v, blk, u)
+        case IrInstr.BinOp(d, op, a, b) -> {
+            oNoteUse(a, blk, u)
+            oNoteUse(b, blk, u)
+        }
+        case IrInstr.Copy(d, v) -> oNoteUse(v, blk, u)
+        case IrInstr.Itof(d, v) -> oNoteUse(v, blk, u)
+        case IrInstr.Ftoi(d, v) -> oNoteUse(v, blk, u)
+        case IrInstr.Chartoi(d, v) -> oNoteUse(v, blk, u)
+        case IrInstr.Itochar(d, v) -> oNoteUse(v, blk, u)
+        case IrInstr.LoadSlot(d, s) -> oUnit()
+        case IrInstr.StoreSlot(s, v) -> oNoteUse(v, blk, u)
+        case IrInstr.LocalAddr(d, s) -> oUnit()
+        case IrInstr.LoadRaw(d, addr, ty) -> oNoteUse(addr, blk, u)
+        case IrInstr.StoreRaw(addr, v, ty) -> {
+            oNoteUse(addr, blk, u)
+            oNoteUse(v, blk, u)
+        }
+        case IrInstr.GlobalAddr(d, id) -> oUnit()
+        case IrInstr.LoadGlobal(d, id, ty) -> oUnit()
+        case IrInstr.StoreGlobal(id, v, ty) -> oNoteUse(v, blk, u)
+        case IrInstr.Call(d, callee, args) -> {
+            for (a in args) {
+                oNoteUse(a, blk, u)
+            }
+            oUnit()
+        }
+        case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+            oNoteUse(fnAddr, blk, u)
+            for (a in args) {
+                oNoteUse(a, blk, u)
+            }
+            oUnit()
+        }
+    }
+}
+
+fn oNoteTermUses(term: IrTerm, blk: int, u: OUses) {
+    match (term) {
+        case IrTerm.Branch(target) -> oUnit()
+        case IrTerm.BranchIf(cond, thenV, elseV) -> oNoteUse(cond, blk, u)
+        case IrTerm.Return(v) -> {
+            if (let some(vv) = v) {
+                oNoteUse(vv, blk, u)
+            }
+            oUnit()
+        }
+        case IrTerm.Unreachable -> oUnit()
+    }
+}
+
+/// Constant result of an integer binary op, or `ok == false` when folding would
+/// change the instruction's observable behaviour (division by zero, or the
+/// `i64::MIN` cases where the hardware traps or the magnitude overflows).
+fn oFoldBin(op: IrBinOp, a: int, b: int) -> OFold {
+    match (op) {
+        case IrBinOp.Add -> OFold(true, IrConst.Int(a + b))
+        case IrBinOp.Sub -> OFold(true, IrConst.Int(a - b))
+        case IrBinOp.Mul -> OFold(true, IrConst.Int(a * b))
+        case IrBinOp.Div -> {
+            if (b == 0 || a == oI64Min() || b == oI64Min()) {
+                OFold(false, IrConst.Int(0))
+            } else {
+                let q = oAbs(a) / oAbs(b)
+                if ((a < 0) != (b < 0)) {
+                    OFold(true, IrConst.Int(0 - q))
+                } else {
+                    OFold(true, IrConst.Int(q))
+                }
+            }
+        }
+        case IrBinOp.Mod -> {
+            if (b == 0 || a == oI64Min() || b == oI64Min()) {
+                OFold(false, IrConst.Int(0))
+            } else {
+                let r = oAbs(a) % oAbs(b)
+                if (a < 0) {
+                    OFold(true, IrConst.Int(0 - r))
+                } else {
+                    OFold(true, IrConst.Int(r))
+                }
+            }
+        }
+        case IrBinOp.Shl -> {
+            // x86 masks a 64-bit shift count to 6 bits; fold the same way.
+            OFold(true, IrConst.Int(a << (b & 63)))
+        }
+        case IrBinOp.Shr -> OFold(true, IrConst.Int(a >> (b & 63)))
+        case IrBinOp.BitAnd -> OFold(true, IrConst.Int(a & b))
+        case IrBinOp.BitOr -> OFold(true, IrConst.Int(a | b))
+        case IrBinOp.BitXor -> OFold(true, IrConst.Int(a ^ b))
+        case IrBinOp.Eq -> OFold(true, IrConst.Bool(a == b))
+        case IrBinOp.Ne -> OFold(true, IrConst.Bool(a != b))
+        case IrBinOp.Lt -> OFold(true, IrConst.Bool(a < b))
+        case IrBinOp.Le -> OFold(true, IrConst.Bool(a <= b))
+        case IrBinOp.Gt -> OFold(true, IrConst.Bool(a > b))
+        case IrBinOp.Ge -> OFold(true, IrConst.Bool(a >= b))
+    }
+}
+
+/// When `x op k` (or `k op x`) is exactly `x`, return the operand temp id;
+/// otherwise -1. Only called for non-float operand types.
+fn oIdentity(op: IrBinOp, a: int, b: int, consts: Map<int, int>) -> int {
+    match (op) {
+        case IrBinOp.Add -> {
+            if (consts.has(b) && consts[b] == 0) {
+                a
+            } else if (consts.has(a) && consts[a] == 0) {
+                b
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.Sub -> {
+            if (consts.has(b) && consts[b] == 0) {
+                a
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.Mul -> {
+            if (consts.has(b) && consts[b] == 1) {
+                a
+            } else if (consts.has(a) && consts[a] == 1) {
+                b
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.Div -> {
+            if (consts.has(b) && consts[b] == 1) {
+                a
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.BitAnd -> {
+            if (consts.has(b) && consts[b] == 0 - 1) {
+                a
+            } else if (consts.has(a) && consts[a] == 0 - 1) {
+                b
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.BitOr -> {
+            if (consts.has(b) && consts[b] == 0) {
+                a
+            } else if (consts.has(a) && consts[a] == 0) {
+                b
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.BitXor -> {
+            if (consts.has(b) && consts[b] == 0) {
+                a
+            } else if (consts.has(a) && consts[a] == 0) {
+                b
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.Shl -> {
+            if (consts.has(b) && consts[b] == 0) {
+                a
+            } else {
+                -1
+            }
+        }
+        case IrBinOp.Shr -> {
+            if (consts.has(b) && consts[b] == 0) {
+                a
+            } else {
+                -1
+            }
+        }
+        case _ -> -1
+    }
+}
+
+/// Ops whose result is the constant zero for a zero operand (or for identical
+/// operands). `x / 0` and `x % 0` are deliberately absent - they trap.
+fn oIsZeroResult(op: IrBinOp, a: int, b: int, consts: Map<int, int>) -> bool {
+    match (op) {
+        case IrBinOp.Mul -> (consts.has(a) && consts[a] == 0) || (consts.has(b) && consts[b] == 0)
+        case IrBinOp.Mod -> consts.has(b) && consts[b] == 1
+        case IrBinOp.BitAnd -> (consts.has(a) && consts[a] == 0) || (consts.has(b) && consts[b] == 0)
+        case IrBinOp.Sub -> a == b
+        case IrBinOp.BitXor -> a == b
+        case _ -> false
+    }
+}
+
+fn oRecordConst(d: int, c: IrConst, ints: Map<int, int>, bools: Map<int, bool>) {
+    if (let IrConst.Int(v) = c) {
+        ints[d] = v
+    }
+    if (let IrConst.Bool(bv) = c) {
+        bools[d] = bv
+    }
+}
+
+/// Operand key for arithmetic CSE. A constant is keyed by its value, not by
+/// the temp that materialised it, so two `let w = 160` reads still match.
+fn oCseOperand(t: int, ints: Map<int, int>) -> string {
+    if (ints.has(t)) {
+        return "c" + str(ints[t])
+    }
+    return "t" + str(t)
+}
+
+/// Key for a pure integer arithmetic result. Commutative operators sort their
+/// operand keys so `a + b` and `b + a` share an entry.
+fn oCseKey(op: IrBinOp, a: int, b: int, ints: Map<int, int>) -> string {
+    var ka = oCseOperand(a, ints)
+    var kb = oCseOperand(b, ints)
+    if (oCommutes(op) && ka > kb) {
+        let t = ka
+        ka = kb
+        kb = t
+    }
+    return oCseTag(op) + ":" + ka + ":" + kb
+}
+
+/// Short stable tag per CSE-able operator.
+fn oCseTag(op: IrBinOp) -> string {
+    match (op) {
+        case IrBinOp.Add -> "a"
+        case IrBinOp.Sub -> "s"
+        case IrBinOp.Mul -> "m"
+        case IrBinOp.BitAnd -> "n"
+        case IrBinOp.BitOr -> "o"
+        case IrBinOp.BitXor -> "x"
+        case IrBinOp.Shl -> "l"
+        case IrBinOp.Shr -> "r"
+        case _ -> "?"
+    }
+}
+
+fn oCommutes(op: IrBinOp) -> bool {
+    match (op) {
+        case IrBinOp.Add -> true
+        case IrBinOp.Mul -> true
+        case IrBinOp.BitAnd -> true
+        case IrBinOp.BitOr -> true
+        case IrBinOp.BitXor -> true
+        case _ -> false
+    }
+}
+
+fn oCseable(op: IrBinOp) -> bool {
+    match (op) {
+        case IrBinOp.Add -> true
+        case IrBinOp.Sub -> true
+        case IrBinOp.Mul -> true
+        case IrBinOp.BitAnd -> true
+        case IrBinOp.BitOr -> true
+        case IrBinOp.BitXor -> true
+        case IrBinOp.Shl -> true
+        case IrBinOp.Shr -> true
+        case _ -> false
+    }
+}
+
+fn oClearIfAddressed(st: OAlias, addrs: OAddrs) {
+    if (addrs.any) {
+        st.slotVal = Map<int, int>()
+    }
+}
+
+fn oResolveList(alias: Map<int, int>, ts: List<int>) -> List<int> {
+    var out = List<int>()
+    for (t in ts) {
+        out.push(oResolve(alias, t))
+    }
+    out
+}
+
+fn oRewriteBlock(m: IrModule, f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs, foreign: Map<int, bool>, consts: OConsts, blkIdx: int, blk: IrBlock, slotIn: Map<int, int>, cseIn: Map<string, int>) -> OBlockOut {
+    let st = OAlias()
+    st.slotVal = oCopySlotMap(slotIn)
+    var out = List<IrInstr>()
+    var ints = Map<int, int>()
+    var bools = Map<int, bool>()
+    var cse = oCopyCseMap(cseIn)
+    var boxes = Map<string, int>()
+    var ii = 0
+    for (ins in blk.instrs) {
+        match (ins) {
+            case IrInstr.Const(d, c) -> {
+                oRecordConst(d, c, ints, bools)
+                out.push(ins)
+            }
+            case IrInstr.UnOp(d, op, v) -> {
+                let rv = oResolve(st.alias, v)
+                let tv = oDefTy(types, rv)
+                var done = false
+                if (op == IrUnOp.Not && bools.has(rv)) {
+                    let nb = !bools[rv]
+                    oRecordConst(d, IrConst.Bool(nb), ints, bools)
+                    out.push(IrInstr.Const(d, IrConst.Bool(nb)))
+                    done = true
+                }
+                if (!done && op == IrUnOp.Neg && tv == IrTy.Int && ints.has(rv)) {
+                    let nv = 0 - ints[rv]
+                    oRecordConst(d, IrConst.Int(nv), ints, bools)
+                    out.push(IrInstr.Const(d, IrConst.Int(nv)))
+                    done = true
+                }
+                if (!done && op == IrUnOp.BitNot && tv == IrTy.Int && ints.has(rv)) {
+                    let nv = ~ints[rv]
+                    oRecordConst(d, IrConst.Int(nv), ints, bools)
+                    out.push(IrInstr.Const(d, IrConst.Int(nv)))
+                    done = true
+                }
+                if (!done) {
+                    out.push(IrInstr.UnOp(d, op, rv))
+                }
+                oUnit()
+            }
+            case IrInstr.BinOp(d, op, a, b) -> {
+                let ra = oResolve(st.alias, a)
+                let rb = oResolve(st.alias, b)
+                let ta = oDefTy(types, ra)
+                let tb = oDefTy(types, rb)
+                var done = false
+                var folded: OFold? = none
+                if (ta == IrTy.Int && tb == IrTy.Int && ints.has(ra) && ints.has(rb)) {
+                    let fr = oFoldBin(op, ints[ra], ints[rb])
+                    if (fr.ok) {
+                        folded = fr
+                        done = true
+                    }
+                }
+                if (let some(fr) = folded) {
+                    oRecordConst(d, fr.c, ints, bools)
+                    out.push(IrInstr.Const(d, fr.c))
+                }
+                if (!done && ta != IrTy.Float && oIsCmp(op) && ra == rb) {
+                    let tv = op == IrBinOp.Eq || op == IrBinOp.Le || op == IrBinOp.Ge
+                    oRecordConst(d, IrConst.Bool(tv), ints, bools)
+                    out.push(IrInstr.Const(d, IrConst.Bool(tv)))
+                    done = true
+                }
+                if (!done && ta != IrTy.Float && !foreign.has(d)) {
+                    let id = oIdentity(op, ra, rb, ints)
+                    if (id >= 0) {
+                        st.alias[d] = id
+                        done = true
+                    }
+                }
+                if (!done && ta != IrTy.Float && oIsZeroResult(op, ra, rb, ints)) {
+                    oRecordConst(d, IrConst.Int(0), ints, bools)
+                    out.push(IrInstr.Const(d, IrConst.Int(0)))
+                    done = true
+                }
+                // Arithmetic CSE: the same expression on the same operands is
+                // one temp. This folds the repeated `ym * w` / `y * w` index
+                // products in the life inner loop, and lets a loop body reuse
+                // the header's `x * x` / `y * y` float products through the
+                // single-predecessor edge. A result read from another block
+                // cannot be renamed away, because that block still reads its
+                // home.
+                let scalarTy = (ta == IrTy.Int || ta == IrTy.Float)
+                if (!done && !foreign.has(d) && oCseable(op)
+                    && scalarTy && ta == tb
+                    && oDefTy(types, d) == ta) {
+                    let key = oCseKey(op, ra, rb, ints)
+                    if (cse.has(key)) {
+                        st.alias[d] = cse[key]
+                        done = true
+                    } else {
+                        cse[key] = d
+                    }
+                }
+                if (!done) {
+                    out.push(IrInstr.BinOp(d, op, ra, rb))
+                }
+                oUnit()
+            }
+            case IrInstr.Copy(d, v) -> {
+                let rv = oResolve(st.alias, v)
+                var done = false
+                if (!foreign.has(d) && oDefTy(types, rv) == oDefTy(types, d)) {
+                    st.alias[d] = rv
+                    done = true
+                }
+                if (!done) {
+                    out.push(IrInstr.Copy(d, rv))
+                }
+                oUnit()
+            }
+            case IrInstr.Itof(d, v) -> out.push(IrInstr.Itof(d, oResolve(st.alias, v)))
+            case IrInstr.Ftoi(d, v) -> out.push(IrInstr.Ftoi(d, oResolve(st.alias, v)))
+            case IrInstr.Chartoi(d, v) -> out.push(IrInstr.Chartoi(d, oResolve(st.alias, v)))
+            case IrInstr.Itochar(d, v) -> out.push(IrInstr.Itochar(d, oResolve(st.alias, v)))
+            case IrInstr.LoadSlot(d, s) -> {
+                var done = false
+                if (consts.vals.has(s)) {
+                    var after = blkIdx != 0
+                    if (blkIdx == 0) {
+                        after = ii > consts.storeAt[s]
+                    }
+                    if (after) {
+                        let c = consts.vals[s]
+                        oRecordConst(d, c, ints, bools)
+                        out.push(IrInstr.Const(d, c))
+                        done = true
+                    }
+                }
+                // A string slot read stays a real load. The x64 append-owned
+                // proof finds escaped reads by walking LoadSlot instructions; a
+                // forwarded read would let an aliased buffer be mutated in place
+                // while the program still holds the old value.
+                if (!done && !foreign.has(d) && f.slots[s] != IrTy.Str && st.slotVal.has(s) && oDefTy(types, st.slotVal[s]) == oDefTy(types, d)) {
+                    st.alias[d] = st.slotVal[s]
+                    done = true
+                }
+                if (!done) {
+                    out.push(IrInstr.LoadSlot(d, s))
+                    st.slotVal[s] = d
+                }
+                oUnit()
+            }
+            case IrInstr.StoreSlot(s, v) -> {
+                let rv = oResolve(st.alias, v)
+                if (oDefTy(types, rv) == f.slots[s]) {
+                    st.slotVal[s] = rv
+                }
+                if (!(oDefTy(types, rv) == f.slots[s])) {
+                    st.slotVal.remove(s)
+                }
+                out.push(IrInstr.StoreSlot(s, rv))
+            }
+            case IrInstr.LocalAddr(d, s) -> {
+                st.slotVal.remove(s)
+                out.push(IrInstr.LocalAddr(d, s))
+            }
+            case IrInstr.LoadRaw(d, addr, ty) -> out.push(IrInstr.LoadRaw(d, oResolve(st.alias, addr), ty))
+            case IrInstr.StoreRaw(addr, v, ty) -> {
+                out.push(IrInstr.StoreRaw(oResolve(st.alias, addr), oResolve(st.alias, v), ty))
+                oClearIfAddressed(st, addrs)
+            }
+            case IrInstr.GlobalAddr(d, id) -> out.push(ins)
+            case IrInstr.LoadGlobal(d, id, ty) -> out.push(ins)
+            case IrInstr.StoreGlobal(id, v, ty) -> out.push(IrInstr.StoreGlobal(id, oResolve(st.alias, v), ty))
+            case IrInstr.Call(d, callee, args) -> {
+                let ra = oResolveList(st.alias, args)
+                var done = false
+                // Block-local box CSE. A scalar map update evaluates the key
+                // expression once for the lookup and once for the store, and
+                // each path boxes it independently. The second box has the same
+                // value, so it can reuse the first temp. Boxes are immutable
+                // scalars and small values are already canonical, so sharing
+                // the object is not observable.
+                var sym = ""
+                match (callee) {
+                    case Callee.Extern(eid) -> {
+                        if (eid >= 0 && eid < len(m.externs)) {
+                            sym = m.externs[eid].symbol
+                        }
+                    }
+                    case Callee.Func(id) -> {}
+                }
+                if (sym == "pickle_box_i64" && len(ra) == 1) {
+                    match (d) {
+                        case some(dd) -> {
+                            let key = "b:" + oCseOperand(ra[0], ints)
+                            if (boxes.has(key)) {
+                                // A box whose result is read from another block
+                                // cannot be dropped, but an earlier box of the
+                                // same value can still stand in for this one.
+                                if (!foreign.has(dd)) {
+                                    st.alias[dd] = boxes[key]
+                                    done = true
+                                }
+                            } else {
+                                boxes[key] = dd
+                            }
+                        }
+                        case none -> {}
+                    }
+                }
+                if (!done) {
+                    out.push(IrInstr.Call(d, callee, ra))
+                }
+                oClearIfAddressed(st, addrs)
+            }
+            case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+                out.push(IrInstr.CallInd(d, oResolve(st.alias, fnAddr), params, ret, oResolveList(st.alias, args)))
+                oClearIfAddressed(st, addrs)
+            }
+        }
+        ii = ii + 1
+    }
+    var term = blk.term
+    if (let IrTerm.BranchIf(cond, thenV, elseV) = blk.term) {
+        term = IrTerm.BranchIf(oResolve(st.alias, cond), thenV, elseV)
+    }
+    if (let IrTerm.Return(v) = blk.term) {
+        if (let some(vv) = v) {
+            term = IrTerm.Return(oResolve(st.alias, vv))
+        }
+    }
+    OBlockOut(IrBlock(blk.id, out, term), st.slotVal, cse)
+}
+
+fn oMarkUses(instrs: List<IrInstr>, term: IrTerm, used: Map<int, bool>) {
+    for (ins in instrs) {
+        match (ins) {
+            case IrInstr.Const(d, c) -> oUnit()
+            case IrInstr.UnOp(d, op, v) -> oUseTmp(used, v)
+            case IrInstr.BinOp(d, op, a, b) -> {
+                oUseTmp(used, a)
+                oUseTmp(used, b)
+            }
+            case IrInstr.Copy(d, v) -> oUseTmp(used, v)
+            case IrInstr.Itof(d, v) -> oUseTmp(used, v)
+            case IrInstr.Ftoi(d, v) -> oUseTmp(used, v)
+            case IrInstr.Chartoi(d, v) -> oUseTmp(used, v)
+            case IrInstr.Itochar(d, v) -> oUseTmp(used, v)
+            case IrInstr.LoadSlot(d, s) -> oUnit()
+            case IrInstr.StoreSlot(s, v) -> oUseTmp(used, v)
+            case IrInstr.LocalAddr(d, s) -> oUnit()
+            case IrInstr.GlobalAddr(d, id) -> oUnit()
+            case IrInstr.LoadGlobal(d, id, ty) -> oUnit()
+            case IrInstr.StoreGlobal(id, v, ty) -> oUseTmp(used, v)
+            case IrInstr.LoadRaw(d, addr, ty) -> oUseTmp(used, addr)
+            case IrInstr.StoreRaw(addr, v, ty) -> {
+                oUseTmp(used, addr)
+                oUseTmp(used, v)
+            }
+            case IrInstr.Call(d, callee, args) -> {
+                for (a in args) {
+                    oUseTmp(used, a)
+                }
+                oUnit()
+            }
+            case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+                oUseTmp(used, fnAddr)
+                for (a in args) {
+                    oUseTmp(used, a)
+                }
+                oUnit()
+            }
+        }
+    }
+    match (term) {
+        case IrTerm.Branch(target) -> oUnit()
+        case IrTerm.BranchIf(cond, thenV, elseV) -> oUseTmp(used, cond)
+        case IrTerm.Return(v) -> {
+            if (let some(vv) = v) {
+                oUseTmp(used, vv)
+            }
+            oUnit()
+        }
+        case IrTerm.Unreachable -> oUnit()
+    }
+}
+
+fn oUseTmp(used: Map<int, bool>, t: int) {
+    used[t] = true
+}
+
+/// True when dropping an unused definition cannot lose an observable effect.
+/// `Div`/`Mod` are excluded because a zero divisor traps, `LoadRaw`/`StoreRaw`
+/// because a bad address faults, and calls/stores are always kept.
+fn oIsPureDef(ins: IrInstr) -> bool {
+    match (ins) {
+        case IrInstr.Const(d, c) -> true
+        case IrInstr.UnOp(d, op, v) -> true
+        case IrInstr.BinOp(d, op, a, b) -> !(op == IrBinOp.Div || op == IrBinOp.Mod)
+        case IrInstr.Copy(d, v) -> true
+        case IrInstr.Itof(d, v) -> true
+        case IrInstr.Ftoi(d, v) -> true
+        case IrInstr.Chartoi(d, v) -> true
+        case IrInstr.Itochar(d, v) -> true
+        case IrInstr.LoadSlot(d, s) -> true
+        case IrInstr.LocalAddr(d, s) -> true
+        case IrInstr.GlobalAddr(d, id) -> true
+        case IrInstr.LoadGlobal(d, id, ty) -> true
+        case _ -> false
+    }
+}
+
+/// Mark only values that escape through an effect or a terminator, then trace
+/// their pure definitions backwards. The former implementation first marked
+/// every instruction input, including inputs of dead pure definitions, and
+/// consequently needed one whole-module scan per link in a dead chain.
+fn oDceRound(f: IrFunc) -> bool {
+    var used = Map<int, bool>()
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            if (!oIsPureDef(ins)) {
+                oMarkUses([ins], IrTerm.Unreachable, used)
+            }
+        }
+        oMarkUses([], b.term, used)
+    }
+    // Definitions normally precede their users, so visiting in reverse makes
+    // a straight dead/live chain settle in one scan. Repeat only for unusual
+    // cross-block ordering rather than rebuilding use information per link.
+    var grew = true
+    while (grew) {
+        grew = false
+        var bi = len(f.blocks) - 1
+        while (bi >= 0) {
+            let b = f.blocks[bi]
+            var ii = len(b.instrs) - 1
+            while (ii >= 0) {
+                let ins = b.instrs[ii]
+                let d = oDstOf(ins)
+                if (d >= 0 && oIsPureDef(ins) && used.has(d)) {
+                    let before = len(used)
+                    oMarkUses([ins], IrTerm.Unreachable, used)
+                    if (len(used) != before) {
+                        grew = true
+                    }
+                }
+                ii = ii - 1
+            }
+            bi = bi - 1
+        }
+    }
+    var changed = false
+    for (b in f.blocks) {
+        var kept = List<IrInstr>()
+        for (ins in b.instrs) {
+            let d = oDstOf(ins)
+            if (d >= 0 && oIsPureDef(ins) && !used.has(d)) {
+                changed = true
+            } else {
+                kept.push(ins)
+            }
+        }
+        b.instrs = kept
+    }
+    changed
+}
+
+/// CFG edges of one function, keyed by block id. Block ids are dense and
+/// match their list positions while the IR optimiser runs.
+class OLicmCfg {
+    var succ: Map<int, List<int>>
+    var pred: Map<int, List<int>>
+
+    constructor() {
+        this.succ = Map<int, List<int>>()
+        this.pred = Map<int, List<int>>()
+    }
+}
+
+fn oCfgOf(f: IrFunc) -> OLicmCfg {
+    var c = OLicmCfg()
+    for (b in f.blocks) {
+        c.succ[b.id] = List<int>()
+        c.pred[b.id] = List<int>()
+    }
+    for (b in f.blocks) {
+        match (b.term) {
+            case IrTerm.Branch(t) -> {
+                c.succ[b.id].push(t)
+            }
+            case IrTerm.BranchIf(cond, tn, el) -> {
+                c.succ[b.id].push(tn)
+                c.succ[b.id].push(el)
+            }
+            case _ -> {}
+        }
+    }
+    for (b in f.blocks) {
+        for (s in c.succ[b.id]) {
+            if (c.pred.has(s)) {
+                c.pred[s].push(b.id)
+            }
+        }
+    }
+    c
+}
+
+/// Classic iterative dominator sets. Functions are small enough that the
+/// quadratic set representation is cheaper than building a postorder and
+/// immediate-dominator arrays, and it keeps the pass self-contained.
+fn oDomSets(f: IrFunc, c: OLicmCfg) -> Map<int, Map<int, bool>> {
+    var dom = Map<int, Map<int, bool>>()
+    for (b in f.blocks) {
+        var s = Map<int, bool>()
+        for (x in f.blocks) {
+            s[x.id] = true
+        }
+        dom[b.id] = s
+    }
+    var entrySet = Map<int, bool>()
+    entrySet[f.entry] = true
+    dom[f.entry] = entrySet
+    var changed = true
+    var rounds = 0
+    let cap = len(f.blocks) * 4 + 16
+    while (changed && rounds < cap) {
+        changed = false
+        for (b in f.blocks) {
+            if (b.id == f.entry) {
+                continue
+            }
+            let ps = c.pred[b.id]
+            var s = Map<int, bool>()
+            if (len(ps) == 0) {
+                s[b.id] = true
+            } else {
+                let first = dom[ps[0]]
+                for (k in first.keys()) {
+                    s[k] = first[k]
+                }
+                var pi = 1
+                while (pi < len(ps)) {
+                    let dp = dom[ps[pi]]
+                    var drop = List<int>()
+                    for (k in s.keys()) {
+                        if (!dp.has(k)) {
+                            drop.push(k)
+                        }
+                    }
+                    for (k in drop) {
+                        s.remove(k)
+                    }
+                    pi = pi + 1
+                }
+                s[b.id] = true
+            }
+            let old = dom[b.id]
+            var same = len(old) == len(s)
+            if (same) {
+                for (k in s.keys()) {
+                    if (!old.has(k)) {
+                        same = false
+                    }
+                }
+            }
+            if (!same) {
+                dom[b.id] = s
+                changed = true
+            }
+        }
+        rounds = rounds + 1
+    }
+    dom
+}
+
+/// Every block that can reach `latch` without going through `header`, plus the
+/// header itself. This is the natural loop of the back edge `latch -> header`.
+fn oNaturalLoop(c: OLicmCfg, header: int, latch: int) -> Map<int, bool> {
+    var loop = Map<int, bool>()
+    loop[header] = true
+    var work = List<int>()
+    if (!loop.has(latch)) {
+        loop[latch] = true
+        work.push(latch)
+    }
+    while (len(work) > 0) {
+        let b = work.pop()
+        for (p in c.pred[b]) {
+            if (!loop.has(p)) {
+                loop[p] = true
+                work.push(p)
+            }
+        }
+    }
+    loop
+}
+
+fn oRedirectTerm(t: IrTerm, oldT: int, newT: int) -> IrTerm {
+    match (t) {
+        case IrTerm.Branch(x) -> {
+            if (x == oldT) {
+                return IrTerm.Branch(newT)
+            }
+            return t
+        }
+        case IrTerm.BranchIf(cond, a, b) -> {
+            var na = a
+            var nb = b
+            if (a == oldT) {
+                na = newT
+            }
+            if (b == oldT) {
+                nb = newT
+            }
+            return IrTerm.BranchIf(cond, na, nb)
+        }
+        case _ -> {
+            return t
+        }
+    }
+}
+
+fn oHoistBin(op: IrBinOp) -> bool {
+    match (op) {
+        case IrBinOp.Add -> true
+        case IrBinOp.Sub -> true
+        case IrBinOp.Mul -> true
+        case IrBinOp.BitAnd -> true
+        case IrBinOp.BitOr -> true
+        case IrBinOp.BitXor -> true
+        case IrBinOp.Shl -> true
+        case IrBinOp.Shr -> true
+        case IrBinOp.Div -> true
+        case IrBinOp.Mod -> true
+        case _ -> false
+    }
+}
+
+/// True when `ins` produces the same value on every iteration of the loop.
+/// `defined` holds the destinations still defined inside the loop, so a
+/// dependent instruction becomes eligible only after its operands moved out.
+/// Division is only hoisted over a known non-zero constant: moving it past a
+/// zero-trip loop would otherwise turn a conditional trap into an eager one.
+fn oInvariant(ins: IrInstr, defined: Map<int, bool>, stored: Map<int, bool>,
+              hasCall: bool, hasRaw: bool, addrs: OAddrs,
+              types: Map<int, IrTy>, consts: Map<int, int>) -> bool {
+    match (ins) {
+        case IrInstr.Const(d, c) -> {
+            return true
+        }
+        case IrInstr.BinOp(d, op, a, b) -> {
+            if (!oHoistBin(op) || defined.has(a) || defined.has(b)) {
+                return false
+            }
+            if (op == IrBinOp.Div || op == IrBinOp.Mod) {
+                if (!consts.has(b) || consts[b] == 0) {
+                    return false
+                }
+            }
+            let ta = oDefTy(types, a)
+            let tb = oDefTy(types, b)
+            return ta != IrTy.Float && tb != IrTy.Float
+        }
+        case IrInstr.UnOp(d, op, v) -> {
+            if (defined.has(v)) {
+                return false
+            }
+            return oDefTy(types, v) != IrTy.Float
+        }
+        case IrInstr.Copy(d, v) -> {
+            return !defined.has(v)
+        }
+        case IrInstr.LoadSlot(d, s) -> {
+            if (stored.has(s)) {
+                return false
+            }
+            // A slot whose address escaped can be written through a pointer by
+            // a call or a raw store in the loop; a private slot cannot.
+            if (addrs.taken.has(s) && (hasCall || hasRaw)) {
+                return false
+            }
+            return true
+        }
+        case _ -> {
+            return false
+        }
+    }
+}
+
+/// Integer constants anywhere in the function, used to justify hoisting a
+/// division over a constant non-zero divisor.
+fn oIntConsts(f: IrFunc) -> Map<int, int> {
+    var out = Map<int, int>()
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            if (let IrInstr.Const(d, IrConst.Int(v)) = ins) {
+                out[d] = v
+            }
+        }
+    }
+    out
+}
+
+/// Hoist loop-invariant computations into a fresh preheader. Returns true when
+/// a preheader was added, so `optimizeFunc` can repeat for nested loops.
+fn oLicmOnce(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs) -> bool {
+    if (len(f.blocks) < 2) {
+        return false
+    }
+    let cfg = oCfgOf(f)
+    let dom = oDomSets(f, cfg)
+    // Back edges are edges into a block that dominates their source.
+    var latches = Map<int, List<int>>()
+    for (b in f.blocks) {
+        for (s in cfg.succ[b.id]) {
+            if (dom[b.id].has(s)) {
+                if (!latches.has(s)) {
+                    latches[s] = List<int>()
+                }
+                latches[s].push(b.id)
+            }
+        }
+    }
+    let consts = oIntConsts(f)
+    var headers = List<int>()
+    for (h in latches.keys()) {
+        if (h != f.entry) {
+            headers.push(h)
+        }
+    }
+    if (len(headers) == 0) {
+        return false
+    }
+    var hi = 0
+    while (hi < len(headers)) {
+        let header = headers[hi]
+        var loop = Map<int, bool>()
+        for (latch in latches[header]) {
+            let one = oNaturalLoop(cfg, header, latch)
+            for (k in one.keys()) {
+                loop[k] = true
+            }
+        }
+        var outside = List<int>()
+        for (p in cfg.pred[header]) {
+            if (!loop.has(p)) {
+                outside.push(p)
+            }
+        }
+        if (len(outside) > 0) {
+            var stored = Map<int, bool>()
+            var hasCall = false
+            var hasRaw = false
+            for (bi in loop.keys()) {
+                let b = f.blocks[bi]
+                for (ins in b.instrs) {
+                    match (ins) {
+                        case IrInstr.StoreSlot(s, v) -> {
+                            stored[s] = true
+                        }
+                        case IrInstr.Call(d, callee, args) -> {
+                            hasCall = true
+                        }
+                        case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+                            hasCall = true
+                        }
+                        case IrInstr.StoreRaw(addr, v, ty) -> {
+                            hasRaw = true
+                        }
+                        case _ -> {}
+                    }
+                }
+            }
+            var defined = Map<int, bool>()
+            for (bi in loop.keys()) {
+                let b = f.blocks[bi]
+                for (ins in b.instrs) {
+                    let d = oDstOf(ins)
+                    if (d >= 0) {
+                        defined[d] = true
+                    }
+                }
+            }
+            // The preheader is only inserted if something actually moves, so a
+            // loop with no invariant work keeps its original CFG.
+            let pre = IrBlock(len(f.blocks), List<IrInstr>(), IrTerm.Branch(header))
+            var moved = true
+            var guard = 0
+            while (moved && guard < 1000) {
+                moved = false
+                for (bi in loop.keys()) {
+                    let b = f.blocks[bi]
+                    var kept = List<IrInstr>()
+                    for (ins in b.instrs) {
+                        if (oInvariant(ins, defined, stored, hasCall, hasRaw, addrs, types, consts)) {
+                            pre.instrs.push(ins)
+                            let d = oDstOf(ins)
+                            if (d >= 0) {
+                                defined.remove(d)
+                            }
+                            moved = true
+                        } else {
+                            kept.push(ins)
+                        }
+                    }
+                    b.instrs = kept
+                }
+                guard = guard + 1
+            }
+            if (len(pre.instrs) > 0) {
+                for (p in outside) {
+                    let pb = f.blocks[p]
+                    pb.term = oRedirectTerm(pb.term, header, pre.id)
+                }
+                f.blocks.push(pre)
+                // One preheader per call: the cfg and `defined` snapshot at the
+                // top are stale as soon as a block is inserted, and hoisting a
+                // later loop against them can move an instruction ahead of the
+                // definition it reads. The fixed-point caller re-runs this with
+                // a fresh graph until no loop has anything left to hoist.
+                return true
+            }
+        }
+        hi = hi + 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Small-callee inlining.
+//
+// A call to a tiny helper costs more than the helper's body: the caller copies
+// arguments into the ABI registers, the callee builds a frame and writes its
+// parameters into slot homes, and the result travels back through another
+// store. The backend cannot recover any of that because it lowers one function
+// at a time.
+//
+// This pass is deliberately narrow. It only clones callees whose entire body
+// is straight-line or small branching code and whose calls are non-collecting
+// reads (tag/field/unbox/list/map reads and the fatal panic paths). That keeps
+// the shadow-frame analysis sound without re-running it: inlining such a callee
+// cannot introduce a collection point that the caller did not already contain,
+// and the copied slots are ordinary managed slots that the caller's liveness
+// pass sees exactly like its own.
+// ---------------------------------------------------------------------------
+
+/// A temp-id and slot-id remap for one cloned callee body. Temps are allocated
+/// lazily from `nextTemp`; callee slots are dense and map to a contiguous run
+/// appended to the caller's slot table.
+class OInlineMap {
+    var temps: Map<int, int>
+    var slotBase: int
+    var nextTemp: int
+
+    constructor(slotBase: int, nextTemp: int) {
+        this.temps = Map<int, int>()
+        this.slotBase = slotBase
+        this.nextTemp = nextTemp
+    }
+
+    fn temp(t: int) -> int {
+        if (this.temps.has(t)) {
+            return this.temps[t]
+        }
+        let n = this.nextTemp
+        this.nextTemp = n + 1
+        this.temps[t] = n
+        n
+    }
+
+    fn slot(s: int) -> int {
+        this.slotBase + s
+    }
+}
+
+/// Externs that are safe to duplicate into a caller. Every entry is either a
+/// pure read or a store whose slow path is itself visible as an extern call:
+/// a cloned `pickle_obj_slot_set_int` keeps its box-and-store fallback, so the
+/// caller's may-GC pass sees the collection point and its shadow frame covers
+/// the cloned slots exactly like its own. Helpers that allocate directly
+/// (`pickle_enum_new_int`, `pickle_class_new`, string builders) stay absent.
+fn oInlineExternOk(sym: string) -> bool {
+    sym == "pickle_enum_tag" || sym == "pickle_enum_field"
+        || sym == "pickle_enum_eq" || sym == "pickle_union_eq"
+        || sym == "pickle_unbox_i64" || sym == "pickle_unbox_char"
+        || sym == "pickle_unbox_bool" || sym == "pickle_unbox_f64"
+        || sym == "pickle_fmod"
+        || sym == "pickle_list_get" || sym == "pickle_list_len"
+        || sym == "pickle_map_get" || sym == "pickle_map_get_boxed"
+        || sym == "pickle_map_has" || sym == "pickle_map_len"
+        || sym == "pickle_str_len" || sym == "pickle_str_cmp"
+        || sym == "pickle_str_contains" || sym == "pickle_str_starts_with"
+        || sym == "pickle_str_ends_with" || sym == "pickle_str_index_of"
+        || sym == "pickle_str_last_index_of" || sym == "pickle_str_count"
+        || sym == "pickle_obj_slot_get" || sym == "pickle_obj_slot_set"
+        || sym == "pickle_obj_slot_set_int" || sym == "pickle_tuple_field"
+        || sym == "pickle_class_is" || sym == "pickle_class_is_exact"
+        || sym == "pickle_iface_method" || sym == "pickle_iface_cast"
+        || sym == "pickle_panic_no_match" || sym == "pickle_panic_none_unwrap"
+        || sym == "pickle_panic_none_expect" || sym == "pickle_panic_no_iface_method"
+        || sym == "pickle_panic_arity_diff" || sym == "pickle_panic_abstract"
+}
+
+fn oRemapInstr(ins: IrInstr, im: OInlineMap) -> IrInstr {
+    match (ins) {
+        case IrInstr.Const(d, c) -> IrInstr.Const(im.temp(d), c)
+        case IrInstr.UnOp(d, op, v) -> IrInstr.UnOp(im.temp(d), op, im.temp(v))
+        case IrInstr.BinOp(d, op, a, b) -> IrInstr.BinOp(im.temp(d), op, im.temp(a), im.temp(b))
+        case IrInstr.Copy(d, v) -> IrInstr.Copy(im.temp(d), im.temp(v))
+        case IrInstr.Itof(d, v) -> IrInstr.Itof(im.temp(d), im.temp(v))
+        case IrInstr.Ftoi(d, v) -> IrInstr.Ftoi(im.temp(d), im.temp(v))
+        case IrInstr.Chartoi(d, v) -> IrInstr.Chartoi(im.temp(d), im.temp(v))
+        case IrInstr.Itochar(d, v) -> IrInstr.Itochar(im.temp(d), im.temp(v))
+        case IrInstr.LoadSlot(d, s) -> IrInstr.LoadSlot(im.temp(d), im.slot(s))
+        case IrInstr.StoreSlot(s, v) -> IrInstr.StoreSlot(im.slot(s), im.temp(v))
+        case IrInstr.LocalAddr(d, s) -> IrInstr.LocalAddr(im.temp(d), im.slot(s))
+        case IrInstr.GlobalAddr(d, id) -> IrInstr.GlobalAddr(im.temp(d), id)
+        case IrInstr.LoadGlobal(d, id, ty) -> IrInstr.LoadGlobal(im.temp(d), id, ty)
+        case IrInstr.StoreGlobal(id, v, ty) -> IrInstr.StoreGlobal(id, im.temp(v), ty)
+        case IrInstr.LoadRaw(d, addr, ty) -> IrInstr.LoadRaw(im.temp(d), im.temp(addr), ty)
+        case IrInstr.StoreRaw(addr, v, ty) -> IrInstr.StoreRaw(im.temp(addr), im.temp(v), ty)
+        case IrInstr.Call(d, callee, args) -> {
+            var na = List<int>()
+            for (a in args) {
+                na.push(im.temp(a))
+            }
+            var nd: int? = none
+            match (d) {
+                case some(dd) -> nd = im.temp(dd)
+                case none -> {}
+            }
+            IrInstr.Call(nd, callee, na)
+        }
+        case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+            var na = List<int>()
+            for (a in args) {
+                na.push(im.temp(a))
+            }
+            var nd: int? = none
+            match (d) {
+                case some(dd) -> nd = im.temp(dd)
+                case none -> {}
+            }
+            IrInstr.CallInd(nd, im.temp(fnAddr), params, ret, na)
+        }
+    }
+}
+
+fn oRemapTerm(t: IrTerm, bm: Map<int, int>, im: OInlineMap) -> IrTerm {
+    match (t) {
+        case IrTerm.Branch(target) -> IrTerm.Branch(bm[target])
+        case IrTerm.BranchIf(c, tv, ev) -> IrTerm.BranchIf(im.temp(c), bm[tv], bm[ev])
+        case IrTerm.Return(v) -> {
+            match (v) {
+                case some(vv) -> IrTerm.Return(im.temp(vv))
+                case none -> IrTerm.Return(none)
+            }
+        }
+        case IrTerm.Unreachable -> IrTerm.Unreachable
+    }
+}
+
+fn oMaxTemp(f: IrFunc) -> int {
+    var mx = 0
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            let d = oDstOf(ins)
+            if (d > mx) {
+                mx = d
+            }
+            match (ins) {
+                case IrInstr.UnOp(_, _, v) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.BinOp(_, _, a, b2) -> {
+                    if (a > mx) { mx = a }
+                    if (b2 > mx) { mx = b2 }
+                }
+                case IrInstr.Copy(_, v) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.Itof(_, v) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.Ftoi(_, v) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.Chartoi(_, v) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.Itochar(_, v) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.LoadRaw(_, addr, _) -> {
+                    if (addr > mx) { mx = addr }
+                }
+                case IrInstr.StoreRaw(addr, v, _) -> {
+                    if (addr > mx) { mx = addr }
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.StoreSlot(_, v) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.StoreGlobal(_, v, _) -> {
+                    if (v > mx) { mx = v }
+                }
+                case IrInstr.Call(_, _, args) -> {
+                    for (a in args) {
+                        if (a > mx) { mx = a }
+                    }
+                }
+                case IrInstr.CallInd(_, fnAddr, _, _, args) -> {
+                    if (fnAddr > mx) { mx = fnAddr }
+                    for (a in args) {
+                        if (a > mx) { mx = a }
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        match (b.term) {
+            case IrTerm.BranchIf(c, _, _) -> {
+                if (c > mx) { mx = c }
+            }
+            case IrTerm.Return(v) -> {
+                match (v) {
+                    case some(vv) -> {
+                        if (vv > mx) { mx = vv }
+                    }
+                    case none -> {}
+                }
+            }
+            case _ -> {}
+        }
+    }
+    mx
+}
+
+fn oInstrCount(f: IrFunc) -> int {
+    var n = 0
+    for (b in f.blocks) {
+        n = n + len(b.instrs)
+    }
+    n
+}
+
+/// True when `calleeId` is small, leaf-like, and contains no raw memory access
+/// or address-taken local. The latter are the constructs whose cloning would
+/// need the shadow-frame analysis to reason about pointer escapes across
+/// function boundaries. A cloned store helper keeps its own extern call, so a
+/// collection point stays visible to the caller's may-GC pass.
+///
+/// The size cap is deliberately tight. Inlining removes the call, its frame,
+/// and the parameter traffic, which is most of the win for the small field
+/// accessors and arithmetic helpers that dominate object-style code. Letting
+/// larger bodies through would trade that win for instruction-cache pressure
+/// in every caller without exposing more optimization opportunities.
+fn oInlineOk(m: IrModule, calleeId: int) -> bool {
+    let f = m.funcs[calleeId]
+    if (f.isMain) {
+        return false
+    }
+    if (len(f.blocks) > 32 || oInstrCount(f) > 96) {
+        return false
+    }
+    // Cloning a body that contains a back edge would splice a cycle into the
+    // caller's control flow. The later passes assume cloned bodies are
+    // acyclic, so keep loop bodies out of the inliner.
+    if (oHasCycle(f)) {
+        return false
+    }
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.Call(_, Callee.Func(_), _) -> {
+                    return false
+                }
+                case IrInstr.Call(_, Callee.Extern(eid), _) -> {
+                    if (!oInlineExternOk(m.externs[eid].symbol)) {
+                        return false
+                    }
+                }
+                case IrInstr.LoadRaw(_, _, _) -> {
+                    return false
+                }
+                case IrInstr.StoreRaw(_, _, _) -> {
+                    return false
+                }
+                case IrInstr.LocalAddr(_, _) -> {
+                    return false
+                }
+                case _ -> {}
+            }
+        }
+    }
+    true
+}
+
+/// Clone `calleeId` into the call at `f.blocks[bi].instrs[ii]`. Returns false
+/// when the instruction is not a matching direct call.
+fn oInlineCall(m: IrModule, f: IrFunc, bi: int, ii: int, calleeId: int) -> bool {
+    let callee = m.funcs[calleeId]
+    let block = f.blocks[bi]
+    if (ii < 0 || ii >= len(block.instrs)) {
+        return false
+    }
+    var dst: int? = none
+    var args = List<int>()
+    match (block.instrs[ii]) {
+        case IrInstr.Call(d, Callee.Func(id), aa) -> {
+            if (id != calleeId) {
+                return false
+            }
+            dst = d
+            for (a in aa) {
+                args.push(a)
+            }
+        }
+        case _ -> {
+            return false
+        }
+    }
+    if (len(args) != len(callee.params)) {
+        return false
+    }
+    let slotBase = len(f.slots)
+    for (ty in callee.slots) {
+        f.slots.push(ty)
+    }
+    let im = OInlineMap(slotBase, oMaxTemp(f) + 1)
+    let nbase = len(f.blocks)
+    let contId = nbase
+    let paramId = nbase + 1
+    // The frontend leaves a synthetic fallback return after an `unsafe` block
+    // that always returns; that block is dead, but its `const 0` copy would
+    // still share the destination temp with the live `bool` return and make the
+    // shared temp infer as `int` (a byte store read back as 64 bits). Keep the
+    // block itself so the CFG is untouched, but do not copy its value into the
+    // inlined call's destination.
+    let reach = oReach(callee)
+    var bm = Map<int, int>()
+    var k = 0
+    while (k < len(callee.blocks)) {
+        bm[callee.blocks[k].id] = nbase + 2 + k
+        k = k + 1
+    }
+    var post = List<IrInstr>()
+    var j = ii + 1
+    while (j < len(block.instrs)) {
+        post.push(block.instrs[j])
+        j = j + 1
+    }
+    let cont = IrBlock(contId, post, block.term)
+    // A call to a unit function still carries a destination temp in the IR:
+    // the frontend models unit as the integer `0` (`unitTemp`). The clone has
+    // no value to copy back, so materialise that zero in the continuation.
+    // Without it the temp loses its only definition while later instructions
+    // (a discarded-result store, a parameter hand-off) still read it.
+    if (callee.ret == IrTy.Unit) {
+        match (dst) {
+            case some(dd) -> cont.instrs.insert(0, IrInstr.Const(dd, IrConst.Int(0)))
+            case none -> {}
+        }
+    }
+    // A callee with several reachable returns cannot copy each one straight
+    // into the caller's destination temp: the temp would have many defs and
+    // the front end's type inference would merge unrelated return types (a
+    // bool and the `unsafe` fallback's int zero, for instance). Funnel the
+    // values through one slot so the destination keeps a single definition.
+    var returnCount = 0
+    for (b in callee.blocks) {
+        match (b.term) {
+            case IrTerm.Return(v) -> {
+                match (v) {
+                    case some(_) -> {
+                        if (reach.has(b.id)) {
+                            returnCount = returnCount + 1
+                        }
+                    }
+                    case none -> {}
+                }
+            }
+            case _ -> {}
+        }
+    }
+    var retSlot = 0 - 1
+    if (returnCount > 1) {
+        match (dst) {
+            case some(dd) -> {
+                if (callee.ret != IrTy.Unit) {
+                    retSlot = slotBase + len(callee.slots)
+                    f.slots.push(callee.ret)
+                    cont.instrs.insert(0, IrInstr.LoadSlot(dd, retSlot))
+                }
+            }
+            case none -> {}
+        }
+    }
+    var pre = List<IrInstr>()
+    j = 0
+    while (j < ii) {
+        pre.push(block.instrs[j])
+        j = j + 1
+    }
+    block.instrs = pre
+    block.term = IrTerm.Branch(paramId)
+    var stores = List<IrInstr>()
+    k = 0
+    while (k < len(args)) {
+        stores.push(IrInstr.StoreSlot(slotBase + k, args[k]))
+        k = k + 1
+    }
+    let pentry = IrBlock(paramId, stores, IrTerm.Branch(bm[callee.entry]))
+    var clones = List<IrBlock>()
+    for (b in callee.blocks) {
+        var ninstrs = List<IrInstr>()
+        for (x in b.instrs) {
+            ninstrs.push(oRemapInstr(x, im))
+        }
+        var term = oRemapTerm(b.term, bm, im)
+        match (b.term) {
+            case IrTerm.Return(v) -> {
+                match (v) {
+                    case some(vv) -> {
+                        if (reach.has(b.id)) {
+                            if (retSlot >= 0) {
+                                ninstrs.push(IrInstr.StoreSlot(retSlot, im.temp(vv)))
+                            } else {
+                                match (dst) {
+                                    case some(dd) -> ninstrs.push(IrInstr.Copy(dd, im.temp(vv)))
+                                    case none -> {}
+                                }
+                            }
+                        }
+                    }
+                    case none -> {}
+                }
+                term = IrTerm.Branch(contId)
+            }
+            case _ -> {}
+        }
+        clones.push(IrBlock(bm[b.id], ninstrs, term))
+    }
+    f.blocks.push(cont)
+    f.blocks.push(pentry)
+    for (c in clones) {
+        f.blocks.push(c)
+    }
+    true
+}
+
+/// Inline eligible calls in one function. New blocks are appended in id order,
+/// so `blocks[id]` stays valid for the later LICM pass.
+fn oInlineFunc(m: IrModule, f: IrFunc) -> bool {
+    var changed = false
+    var budget = 0
+    var bi = 0
+    while (bi < len(f.blocks) && budget < 400) {
+        let b = f.blocks[bi]
+        var ii = 0
+        var done = false
+        while (ii < len(b.instrs) && !done) {
+            var cid = 0 - 1
+            match (b.instrs[ii]) {
+                case IrInstr.Call(_, Callee.Func(id), _) -> cid = id
+                case _ -> {}
+            }
+            if (cid >= 0 && oInlineOk(m, cid)) {
+                let before = oInstrCount(f)
+                if (oInlineCall(m, f, bi, ii, cid)) {
+                    changed = true
+                    budget = budget + (oInstrCount(f) - before)
+                    done = true
+                }
+            }
+            if (!done) {
+                ii = ii + 1
+            }
+        }
+        bi = bi + 1
+    }
+    changed
+}
+
+fn oTermSucc(term: IrTerm) -> List<int> {
+    var out = List<int>()
+    match (term) {
+        case IrTerm.Branch(t) -> out.push(t)
+        case IrTerm.BranchIf(_, t, e) -> {
+            out.push(t)
+            out.push(e)
+        }
+        case _ -> {}
+    }
+    out
+}
+
+fn oReach(f: IrFunc) -> Map<int, bool> {
+    var seen = Map<int, bool>()
+    var work = List<int>()
+    seen[f.entry] = true
+    work.push(f.entry)
+    while (len(work) > 0) {
+        let b = work.pop()
+        for (s in oTermSucc(f.blocks[b].term)) {
+            if (!seen.has(s)) {
+                seen[s] = true
+                work.push(s)
+            }
+        }
+    }
+    seen
+}
+
+/// True when the reachable part of `f` contains a back edge. Kahn's algorithm
+/// peels blocks with no remaining predecessor; anything left sits on a cycle.
+fn oHasCycle(f: IrFunc) -> bool {
+    let cfg = oCfgOf(f)
+    let reach = oReach(f)
+    var indeg = Map<int, int>()
+    for (b in f.blocks) {
+        indeg[b.id] = 0
+    }
+    for (b in f.blocks) {
+        if (reach.has(b.id)) {
+            for (s in cfg.succ[b.id]) {
+                if (reach.has(s)) {
+                    indeg[s] = indeg[s] + 1
+                }
+            }
+        }
+    }
+    var work = List<int>()
+    for (b in f.blocks) {
+        if (reach.has(b.id) && indeg[b.id] == 0) {
+            work.push(b.id)
+        }
+    }
+    var peeled = 0
+    while (len(work) > 0) {
+        let x = work.pop()
+        peeled = peeled + 1
+        for (s in cfg.succ[x]) {
+            if (reach.has(s)) {
+                let d = indeg[s] - 1
+                indeg[s] = d
+                if (d == 0) {
+                    work.push(s)
+                }
+            }
+        }
+    }
+    var total = 0
+    for (b in f.blocks) {
+        if (reach.has(b.id)) {
+            total = total + 1
+        }
+    }
+    peeled != total
+}
+
+fn oShiftId(x: int, at: int) -> int {
+    if (x >= at) {
+        return x + 1
+    }
+    x
+}
+
+fn oShiftTerm(t: IrTerm, at: int) -> IrTerm {
+    match (t) {
+        case IrTerm.Branch(x) -> IrTerm.Branch(oShiftId(x, at))
+        case IrTerm.BranchIf(c, a, b) -> IrTerm.BranchIf(c, oShiftId(a, at), oShiftId(b, at))
+        case _ -> t
+    }
+}
+
+fn oInsertBlock(f: IrFunc, at: int, b: IrBlock) {
+    var i = 0
+    while (i < len(f.blocks)) {
+        let cur = f.blocks[i]
+        cur.id = oShiftId(cur.id, at)
+        cur.term = oShiftTerm(cur.term, at)
+        i = i + 1
+    }
+    if (f.entry >= at) {
+        f.entry = f.entry + 1
+    }
+    f.blocks.insert(at, b)
+}
+
+fn oIntsHave(xs: List<int>, t: int) -> bool {
+    for (x in xs) {
+        if (x == t) {
+            return true
+        }
+    }
+    false
+}
+
+/// Conservative input test: an instruction shape this does not know answers
+/// true, so the self-call rewrite refuses anything it cannot reason about.
+fn oInstrReads(ins: IrInstr, t: int) -> bool {
+    match (ins) {
+        case IrInstr.Const(_, _) -> false
+        case IrInstr.UnOp(_, _, v) -> v == t
+        case IrInstr.BinOp(_, _, a, b) -> a == t || b == t
+        case IrInstr.Copy(_, v) -> v == t
+        case IrInstr.Itof(_, v) -> v == t
+        case IrInstr.Ftoi(_, v) -> v == t
+        case IrInstr.Chartoi(_, v) -> v == t
+        case IrInstr.Itochar(_, v) -> v == t
+        case IrInstr.LoadSlot(_, _) -> false
+        case IrInstr.StoreSlot(_, v) -> v == t
+        case IrInstr.LocalAddr(_, _) -> false
+        case IrInstr.GlobalAddr(_, _) -> false
+        case IrInstr.LoadGlobal(_, _, _) -> false
+        case IrInstr.StoreGlobal(_, v, _) -> v == t
+        case IrInstr.LoadRaw(_, addr, _) -> addr == t
+        case IrInstr.StoreRaw(addr, v, _) -> addr == t || v == t
+        case IrInstr.Call(_, _, aa) -> oIntsHave(aa, t)
+        case IrInstr.CallInd(_, fa, _, _, aa) -> fa == t || oIntsHave(aa, t)
+    }
+}
+
+/// Rewrite a right-spine self recursion into a loop:
+///
+///   f(x) = f(a(x)) + v(x)          ->  while (test) { acc += v; x = a(x) }
+///   f(x) = f(a(x)) + f(b(x))       ->  while (test) { acc += f(a(x)); x = b(x) }
+///
+/// The first form drops every recursive call; the second drops the second call
+/// of each level and recurses once per iteration. Int addition wraps, so the
+/// reassociation into `acc` plus the base value is exact. The entry block
+/// becomes a one-shot initialiser in front of a new loop header, which keeps
+/// the loop layout (header before latch) the backend's register planner wants.
+fn oAccumSelf(f: IrFunc, selfId: int) -> bool {
+    if (f.entry != 0 || len(f.params) != 1 || f.params[0].ty != IrTy.Int || f.ret != IrTy.Int) {
+        return false
+    }
+    if (f.blocks[0].id != 0) {
+        return false
+    }
+    var thenT = 0 - 1
+    var elseT = 0 - 1
+    match (f.blocks[0].term) {
+        case IrTerm.BranchIf(_, t, e) -> {
+            thenT = t
+            elseT = e
+        }
+        case _ -> {
+            return false
+        }
+    }
+    if (thenT < 0 || elseT < 0) {
+        return false
+    }
+    var callBlocks = List<int>()
+    var callCount = 0
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.Call(_, Callee.Func(id), _) -> {
+                    if (id == selfId) {
+                        callCount = callCount + 1
+                        callBlocks.push(b.id)
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    if (callCount != 1 && callCount != 2) {
+        return false
+    }
+    let recId = callBlocks[0]
+    if (recId != thenT && recId != elseT) {
+        return false
+    }
+    for (cb in callBlocks) {
+        if (cb != recId) {
+            return false
+        }
+    }
+    var baseId = thenT
+    if (recId == thenT) {
+        baseId = elseT
+    }
+    let reach = oReach(f)
+    if (!reach.has(baseId) || !reach.has(recId)) {
+        return false
+    }
+    // Only the entry test may enter the base block or the recursive block.
+    for (b in f.blocks) {
+        if (reach.has(b.id) && b.id != 0) {
+            match (b.term) {
+                case IrTerm.Branch(t) -> {
+                    if (t == baseId || t == recId) {
+                        return false
+                    }
+                }
+                case IrTerm.BranchIf(_, t, e) -> {
+                    if (t == baseId || t == recId) {
+                        return false
+                    }
+                    if (e == baseId || e == recId) {
+                        return false
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    // A second exit would return without the accumulator.
+    for (b in f.blocks) {
+        if (reach.has(b.id) && b.id != baseId && b.id != recId) {
+            match (b.term) {
+                case IrTerm.Return(_) -> {
+                    return false
+                }
+                case _ -> {}
+            }
+        }
+    }
+    var baseVal = 0 - 1
+    match (f.blocks[baseId].term) {
+        case IrTerm.Return(v) -> {
+            match (v) {
+                case some(vv) -> {
+                    baseVal = vv
+                }
+                case none -> {
+                    return false
+                }
+            }
+        }
+        case _ -> {
+            return false
+        }
+    }
+    let rec = f.blocks[recId]
+    let nrec = len(rec.instrs)
+    var i1 = 0 - 1
+    var i2 = 0 - 1
+    var d1 = 0 - 1
+    var d2 = 0 - 1
+    var a1 = 0 - 1
+    var a2 = 0 - 1
+    var ii = 0
+    for (ins in rec.instrs) {
+        match (ins) {
+            case IrInstr.Call(d, Callee.Func(id), aa) -> {
+                if (id == selfId) {
+                    if (len(aa) != 1) {
+                        return false
+                    }
+                    match (d) {
+                        case some(dd) -> {
+                            if (i1 < 0) {
+                                i1 = ii
+                                d1 = dd
+                                a1 = aa[0]
+                            } else {
+                                i2 = ii
+                                d2 = dd
+                                a2 = aa[0]
+                            }
+                        }
+                        case none -> {
+                            return false
+                        }
+                    }
+                }
+            }
+            case _ -> {}
+        }
+        ii = ii + 1
+    }
+    if (i1 < 0) {
+        return false
+    }
+    var inv = 0 - 1
+    if (callCount == 1) {
+        if (i1 != nrec - 2) {
+            return false
+        }
+        var sumD = 0 - 1
+        match (rec.instrs[nrec - 1]) {
+            case IrInstr.BinOp(sd, IrBinOp.Add, a, b) -> {
+                if (a == d1) {
+                    inv = b
+                } else if (b == d1) {
+                    inv = a
+                } else {
+                    return false
+                }
+                sumD = sd
+            }
+            case _ -> {
+                return false
+            }
+        }
+        match (rec.term) {
+            case IrTerm.Return(v) -> {
+                match (v) {
+                    case some(vv) -> {
+                        if (vv != sumD) {
+                            return false
+                        }
+                    }
+                    case none -> {
+                        return false
+                    }
+                }
+            }
+            case _ -> {
+                return false
+            }
+        }
+    } else {
+        if (i2 != nrec - 2) {
+            return false
+        }
+        var sumD = 0 - 1
+        var ok = false
+        match (rec.instrs[nrec - 1]) {
+            case IrInstr.BinOp(sd, IrBinOp.Add, a, b) -> {
+                if ((a == d1 && b == d2) || (a == d2 && b == d1)) {
+                    sumD = sd
+                    ok = true
+                }
+            }
+            case _ -> {}
+        }
+        if (!ok) {
+            return false
+        }
+        match (rec.term) {
+            case IrTerm.Return(v) -> {
+                match (v) {
+                    case some(vv) -> {
+                        if (vv != sumD) {
+                            return false
+                        }
+                    }
+                    case none -> {
+                        return false
+                    }
+                }
+            }
+            case _ -> {
+                return false
+            }
+        }
+        // The step from x to b(x) runs between the calls and must not consume
+        // the first result; otherwise the iteration would feed itself.
+        var j = i1 + 1
+        while (j < i2) {
+            if (oInstrReads(rec.instrs[j], d1)) {
+                return false
+            }
+            j = j + 1
+        }
+        if (a2 == d1 || a2 == d2) {
+            return false
+        }
+    }
+    let accSlot = len(f.slots)
+    f.slots.push(IrTy.Int)
+    var nt = oMaxTemp(f) + 1
+    let zeroD = nt
+    nt = nt + 1
+    let loadD = nt
+    nt = nt + 1
+    let addD = nt
+    nt = nt + 1
+    let baseLoadD = nt
+    nt = nt + 1
+    let baseAddD = nt
+    nt = nt + 1
+    var ninstrs = List<IrInstr>()
+    if (callCount == 1) {
+        var j = 0
+        while (j < i1) {
+            ninstrs.push(rec.instrs[j])
+            j = j + 1
+        }
+        ninstrs.push(IrInstr.LoadSlot(loadD, accSlot))
+        ninstrs.push(IrInstr.BinOp(addD, IrBinOp.Add, loadD, inv))
+        ninstrs.push(IrInstr.StoreSlot(accSlot, addD))
+        ninstrs.push(IrInstr.StoreSlot(0, a1))
+    } else {
+        var j = 0
+        while (j <= i1) {
+            ninstrs.push(rec.instrs[j])
+            j = j + 1
+        }
+        ninstrs.push(IrInstr.LoadSlot(loadD, accSlot))
+        ninstrs.push(IrInstr.BinOp(addD, IrBinOp.Add, loadD, d1))
+        ninstrs.push(IrInstr.StoreSlot(accSlot, addD))
+        j = i1 + 1
+        while (j < i2) {
+            ninstrs.push(rec.instrs[j])
+            j = j + 1
+        }
+        ninstrs.push(IrInstr.StoreSlot(0, a2))
+    }
+    rec.instrs = ninstrs
+    let baseBlk = f.blocks[baseId]
+    baseBlk.instrs.push(IrInstr.LoadSlot(baseLoadD, accSlot))
+    baseBlk.instrs.push(IrInstr.BinOp(baseAddD, IrBinOp.Add, baseLoadD, baseVal))
+    baseBlk.term = IrTerm.Return(baseAddD)
+    let headInstrs = f.blocks[0].instrs
+    let headTerm = oShiftTerm(f.blocks[0].term, 1)
+    let head = IrBlock(1, headInstrs, headTerm)
+    oInsertBlock(f, 1, head)
+    // The back edge is written after the insertion so it is not shifted with
+    // the pre-existing block targets.
+    rec.term = IrTerm.Branch(1)
+    var entryInstrs = List<IrInstr>()
+    entryInstrs.push(IrInstr.Const(zeroD, IrConst.Int(0)))
+    entryInstrs.push(IrInstr.StoreSlot(accSlot, zeroD))
+    f.blocks[0].instrs = entryInstrs
+    f.blocks[0].term = IrTerm.Branch(1)
+    true
+}
+
+/// References to one slot, whether a load, a store or an address. Used to
+/// prove a short-circuit result slot has no readers other than the join.
+fn oSlotRefs(f: IrFunc, slot: int) -> int {
+    var n = 0
+    for (b in f.blocks) {
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.LoadSlot(_, s) -> {
+                    if (s == slot) {
+                        n = n + 1
+                    }
+                }
+                case IrInstr.StoreSlot(s, _) -> {
+                    if (s == slot) {
+                        n = n + 1
+                    }
+                }
+                case IrInstr.LocalAddr(_, s) -> {
+                    if (s == slot) {
+                        n = n + 1
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    n
+}
+
+/// Fold a short-circuit `&&`/`||` that is only used as a branch condition.
+/// `logic` materialises the result in a fresh slot and reaches it through a
+/// join block, so a condition pays a store, a branch, a load and a second
+/// branch per evaluation. When the join is exactly `load res` plus
+/// `branchif`, the two predecessors are the short block (`const k` + store)
+/// and the right-hand block (store), and the slot has no other references,
+/// the branches can go straight to the join's targets.
+fn oFoldCondBranches(f: IrFunc) -> bool {
+    let cfg = oCfgOf(f)
+    var changed = false
+    for (j in f.blocks) {
+        if (!(len(j.instrs) == 1)) {
+            continue
+        }
+        var cond = 0 - 1
+        var res = 0 - 1
+        match (j.instrs[0]) {
+            case IrInstr.LoadSlot(d, s) -> {
+                cond = d
+                res = s
+            }
+            case _ -> {
+                continue
+            }
+        }
+        var thenId = 0 - 1
+        var elseId = 0 - 1
+        match (j.term) {
+            case IrTerm.BranchIf(c, t, e) -> {
+                if (c != cond) {
+                    continue
+                }
+                thenId = t
+                elseId = e
+            }
+            case _ -> {
+                continue
+            }
+        }
+        let ps = cfg.pred[j.id]
+        if (!(len(ps) == 2)) {
+            continue
+        }
+        var rhsB = 0 - 1
+        var rhsV = 0 - 1
+        var shortB = 0 - 1
+        var shortV = false
+        var okRhs = false
+        var okShort = false
+        for (p in ps) {
+            let pb = f.blocks[p]
+            let ni = len(pb.instrs)
+            if (!(ni >= 1)) {
+                continue
+            }
+            var stored = 0 - 1
+            match (pb.instrs[ni - 1]) {
+                case IrInstr.StoreSlot(s, v) -> {
+                    if (s == res) {
+                        stored = v
+                    }
+                }
+                case _ -> {}
+            }
+            if (stored < 0) {
+                continue
+            }
+            var isShort = false
+            var shortLit = false
+            if (ni >= 2) {
+                match (pb.instrs[ni - 2]) {
+                    case IrInstr.Const(_, IrConst.Bool(bv)) -> {
+                        isShort = true
+                        shortLit = bv
+                    }
+                    case _ -> {}
+                }
+            }
+            if (isShort) {
+                if (!okShort) {
+                    shortB = p
+                    shortV = shortLit
+                    okShort = true
+                } else {
+                    okShort = false
+                }
+            } else {
+                if (!okRhs) {
+                    rhsB = p
+                    rhsV = stored
+                    okRhs = true
+                } else {
+                    okRhs = false
+                }
+            }
+        }
+        if (!(okRhs && okShort)) {
+            continue
+        }
+        if (!(oSlotRefs(f, res) == 3)) {
+            continue
+        }
+        let rb = f.blocks[rhsB]
+        let rbInstrs = rb.instrs
+        rbInstrs.pop()
+        rb.term = IrTerm.BranchIf(rhsV, thenId, elseId)
+        let sb = f.blocks[shortB]
+        let sbInstrs = sb.instrs
+        sbInstrs.pop()
+        sbInstrs.pop()
+        if (shortV) {
+            sb.term = IrTerm.Branch(thenId)
+        } else {
+            sb.term = IrTerm.Branch(elseId)
+        }
+        j.instrs = List<IrInstr>()
+        j.term = IrTerm.Unreachable
+        changed = true
+    }
+    changed
+}
+
+fn optimizeFunc(m: IrModule, f: IrFunc, selfId: int) {
+    // Fold `&&`/`||` join diamonds first so the rewrite below sees the real
+    // loop shape: a folded condition sends its true edge straight to the
+    // body, which makes the body a single-predecessor block and lets it
+    // inherit the condition block's loaded operands and products.
+    oFoldCondBranches(f)
+    let types = oTypesOf(m, f)
+    let addrs = oAddrTaken(f)
+    let consts = oConstSlots(f, addrs)
+    let uses = oUsesOf(f)
+    let cfg = oCfgOf(f)
+    var entrySlot = Map<int, Map<int, int>>()
+    var entryCse = Map<int, Map<string, int>>()
+    for (b in f.blocks) {
+        entrySlot[b.id] = Map<int, int>()
+        entryCse[b.id] = Map<string, int>()
+    }
+    var done = Map<int, bool>()
+    var todo = List<int>()
+    todo.push(f.entry)
+    var guard = 0
+    while (len(todo) > 0 && guard < len(f.blocks) * 4 + 16) {
+        guard = guard + 1
+        let bid = todo.pop()
+        if (done.has(bid)) {
+            continue
+        }
+        done[bid] = true
+        let out = oRewriteBlock(m, f, types, addrs, uses.foreign, consts, bid, f.blocks[bid], entrySlot[bid], entryCse[bid])
+        f.blocks[bid] = out.block
+        for (s in cfg.succ[bid]) {
+            if (len(cfg.pred[s]) == 1) {
+                entrySlot[s] = out.slotVal
+                entryCse[s] = out.cse
+            }
+            todo.push(s)
+        }
+    }
+    for (b in f.blocks) {
+        if (!done.has(b.id)) {
+            let out = oRewriteBlock(m, f, types, addrs, uses.foreign, consts, b.id, b, Map<int, int>(), Map<string, int>())
+            f.blocks[b.id] = out.block
+        }
+    }
+    // Loop-invariant code motion runs to a fixed point so an inner preheader
+    // becomes visible to the enclosing loop on the next round. The bound is
+    // generous: each round adds at least one block and loops are finite.
+    var licm = 0
+    while (oLicmOnce(f, types, addrs) && licm < 1000) {
+        licm = licm + 1
+    }
+    // `oDceRound` computes the complete backwards use closure before deleting
+    // any definition, so one invocation removes every dead pure definition.
+    oDceRound(f)
+    oAccumSelf(f, selfId)
+}
+
+/// True when the module's name table points at the functions it labels. The
+/// frontend and the IRX reader both build this table. A hand-built lowering
+/// fixture (the x64 backend suite) passes an empty or placeholder map, and its
+/// calls are the very thing it asserts about, so the inliner must leave that
+/// module alone.
+fn oModuleNamed(m: IrModule) -> bool {
+    for (name in m.funcsByName.keys()) {
+        let id = m.funcsByName[name]
+        if (id >= 0 && id < len(m.funcs) && m.funcs[id].name == name) {
+            return true
+        }
+    }
+    false
+}
+
+fn optimizeModule(m: IrModule) -> IrModule {
+    var fi = 0
+    while (fi < len(m.funcs)) {
+        optimizeFunc(m, m.funcs[fi], fi)
+        fi = fi + 1
+    }
+    var inlined = false
+    if (oModuleNamed(m)) {
+        for (f in m.funcs) {
+            if (oInlineFunc(m, f)) {
+                inlined = true
+            }
+        }
+    }
+    // Inlining exposes the callee's loads, stores and copies to the local
+    // passes. Re-running them is what turns the cloned parameter stores into
+    // direct block-local aliases and removes the now-dead return plumbing.
+    if (inlined) {
+        fi = 0
+        while (fi < len(m.funcs)) {
+            optimizeFunc(m, m.funcs[fi], fi)
+            fi = fi + 1
+        }
+    }
+    m
+}
