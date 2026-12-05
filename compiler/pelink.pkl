@@ -204,6 +204,42 @@ fn isCrtImp(nm: string) -> bool {
     false
 }
 
+/// The two memory primitives the emitter calls from ordinary code (`memcpy`
+/// for list/string payloads, `memset` for fresh tables). KERNEL32 re-exports
+/// NTDLL's optimized versions under the `Rtl*` names, so these two need no
+/// Universal CRT import and therefore no ucrtbase load at startup.
+fn isKernelMemImp(nm: string) -> bool {
+    if (nm == "memcpy") {
+        return true
+    }
+    if (nm == "memset") {
+        return true
+    }
+    false
+}
+
+/// The name KERNEL32 exports for a memory primitive. `RtlFillMemory` takes
+/// `(dst, len, value)` while `memset` takes `(dst, value, len)`, so its
+/// trampoline swaps the last two argument registers.
+fn kernelMemName(nm: string) -> string {
+    if (nm == "memcpy") {
+        return "RtlMoveMemory"
+    }
+    if (nm == "memset") {
+        return "RtlFillMemory"
+    }
+    nm
+}
+
+/// Bytes of argument fixup a KERNEL32 memory trampoline runs before its
+/// `jmp *IAT(%rip)` (6 bytes). `xchg %rdx,%r8` is three bytes.
+fn impThunkPrefix(nm: string) -> int {
+    if (nm == "memset") {
+        return 3
+    }
+    0
+}
+
 fn isShellImp(nm: string) -> bool {
     if (nm == "CommandLineToArgvW") {
         return true
@@ -330,12 +366,14 @@ fn impLibraryName(nm: string) -> string {
 }
 
 fn dllForImp(nm: string) -> string {
+    if (isKernelMemImp(nm)) {
+        return "KERNEL32.dll"
+    }
     if (isCrtImp(nm)) {
-        // The four memory primitives live in the Universal CRT, which ships
-        // with Windows 10 and later. Importing them from VCRUNTIME140.dll
-        // would add a Visual C++ redistributable dependency for no gain: the
-        // UCRT exports the same optimized implementations under the same
-        // names and calling convention.
+        // The remaining UCRT memory primitives (memmove/memcmp) are not on the
+        // KERNEL32 export list. The compiler itself only emits memcpy/memset,
+        // so a program using these still gets the UCRT, but a normal build
+        // imports nothing beyond KERNEL32.
         return "ucrtbase.dll"
     }
     if (isShellImp(nm)) {
@@ -700,6 +738,14 @@ fn buildPe(ob: CoffObj, mainName: string, exports: List<IrExport>, dllName: stri
                         let imp0 = impBaseName(sliceRange(sy0.name, 6, len(sy0.name)))
                         if (isCrtImp(imp0) && !thunkOff.has(sy0.name)) {
                             thunkOff.set(sy0.name, len(ob.secs[0].raw))
+                            if (impThunkPrefix(imp0) > 0) {
+                                // xchg %rdx,%r8: RtlFillMemory(dst, len, fill)
+                                // takes the memset arguments in the opposite
+                                // order for the two trailing registers.
+                                ob.secs[0].raw.push(0x49)
+                                ob.secs[0].raw.push(0x87)
+                                ob.secs[0].raw.push(0xD0)
+                            }
                             ob.secs[0].raw.push(255)
                             ob.secs[0].raw.push(37)
                             ob.secs[0].raw.push(0)
@@ -805,7 +851,11 @@ fn buildPe(ob: CoffObj, mainName: string, exports: List<IrExport>, dllName: stri
                             if (!importIndexMap.has(key)) {
                                 importIndexMap.set(key, len(importKeys))
                                 importKeys.push(key)
-                                importNameByKey.set(key, imp)
+                                var impName = imp
+                                if (lib == "" && isKernelMemImp(imp)) {
+                                    impName = kernelMemName(imp)
+                                }
+                                importNameByKey.set(key, impName)
                                 importLibByKey.set(key, lib)
                             }
                         } else {
@@ -1191,18 +1241,20 @@ fn buildPe(ob: CoffObj, mainName: string, exports: List<IrExport>, dllName: stri
                             if (isCrtImp(imp)) {
                                 if (let some(to2) = thunkOff.get(sy.name)) {
                                     if (let some(sl) = iatSlot.get(key)) {
+                                        let pre2 = impThunkPrefix(imp)
+                                        let thunkLen = 6 + pre2
                                         let textLen2 = len(ob.secs[0].raw)
-                                        if (to2 > textLen2 || 6 > (textLen2 - to2)) {
+                                        if (to2 > textLen2 || thunkLen > (textLen2 - to2)) {
                                             fb.text = "import thunk runs past .text"
                                             return none
                                         }
                                         let thunkSite = secOff[0] + preText + to2
-                                        if (thunkSite > len(body) || 6 > (len(body) - thunkSite)) {
+                                        if (thunkSite > len(body) || thunkLen > (len(body) - thunkSite)) {
                                             fb.text = "import thunk runs past the image"
                                             return none
                                         }
                                         let ta = imageBase + secRva[0] + preText + to2
-                                        write32(body, thunkSite + 2, (imageBase + importsRva + sl) - (ta + 6))
+                                        write32(body, thunkSite + pre2 + 2, (imageBase + importsRva + sl) - (ta + pre2 + 6))
                                         tgt = ta
                                         ok = true
                                     }

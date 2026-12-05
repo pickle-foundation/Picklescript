@@ -7,6 +7,137 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
+  itself in each element slot instead of a tagged word or a box. Typed reads,
+  writes, appends, fills, sorting, hashing, equality, and the collection
+  helpers all use the compact spelling; generic access and serialization still
+  present the boxed form, and range and byte-buffer builders keep the boxed
+  spelling so programs compiled by an earlier compiler keep working.
+
+- Map lookups for scalar and immediate-enum keys take an inline hash and
+  probe path instead of entering the generic boxed-key body. String,
+  composite, and mixed-representation keys keep the existing slow path, so
+  results and tombstone behavior are unchanged.
+
+- Interface calls test the receiver's exact class before falling back to the
+  interface method table. A call on a final class, or on the class that
+  declared the method, no longer walks the interface registry.
+
+- Integer list sorting uses a radix pass over tagged words. Lists that hold
+  boxed values keep the comparison-sort fallback, and negative or duplicated
+  values order exactly as before.
+
+- The optimizer now performs common-subexpression elimination and
+  loop-invariant code motion for pure integer arithmetic, and folds constants
+  through slots and across blocks. Division by a positive constant uses a
+  multiply-and-shift sequence, and the x64 backend keeps the non-negative
+  dividend case on that path without an `idiv`.
+
+- Single-payload enum equality is compared inline, and scalar map subscripts
+  unbox, look up, and re-box without a generic helper call. Byte and `int`
+  values that fit the immediate window stay tagged through these paths.
+
+- Float expressions keep several intermediate values in XMM registers across
+  calls. On Win64 the nonvolatile registers are saved and restored in the
+  prologue and epilogue; multi-use results are stored once with a clean spare
+  copy, and a float returned by a call is forwarded directly from its result
+  register.
+
+- The x64 backend forwards a value that is already in `rax` straight to the
+  next operand register instead of reloading its home. The forwarding entry is
+  scoped to code emitted since the value was established, so inline helper
+  sequences that use `rax` as scratch cannot leak that scratch data into an
+  operand.
+
+- Short substrings and short ASCII case-mapped results are interned instead of
+  allocated, so repeated split fields and one-byte prefixes share one object
+  with its hash already cached. Mutation still copies a shared value, so the
+  language's value semantics are unchanged. Splitting on a one-byte separator
+  and searching for a one-byte needle compare payload bytes directly, and the
+  search tests a whole payload word at a time.
+
+- The optimizer rewrites right-recursive `int` functions into loops. The
+  single-call form loses the recursive call and its stack frame entirely; the
+  two-call form keeps one call per iteration. Results are unchanged because
+  wrapping `int` addition is associative.
+
+- Small leaf functions are inlined at direct call sites. Field accessors,
+  scalar setters, and short arithmetic helpers fold into the caller's block
+  before the local value passes run, so the call frame, parameter traffic, and
+  return copy disappear. A cloned store helper keeps its allocating fallback
+  visible to the collector, and a call to a unit function still materializes
+  the unit value when the front end gave the discarded result a temp.
+
+- Inlining also covers short callees with branches, including multiple
+  returns. Cloned bodies are limited to acyclic control flow, and each return
+  writes its value into one shared result slot so the caller destination keeps
+  a single definition. Calls in the middle of a hot loop that used to keep a
+  frame now fold into the loop body.
+
+- The x64 backend keeps a function's hottest locals in callee-saved registers
+  and now uses the seventh Win64 register as well. Managed locals qualify only
+  in functions that cannot trigger a collection, where pinning runs before
+  shadow cells are assigned and a pinned value needs no cell of its own.
+
+- ARM64 functions keep the local frame base in `x28`, so a slot or temp load
+  is one access instruction with a folded offset instead of an address
+  computation followed by a zero-offset access. Frames too large for the
+  scaled immediate keep the old two-instruction form.
+
+- Integer-keyed maps have dedicated lookup and store entry points. A lookup
+  keeps its probe result so an immediately following store reuses the slot,
+  and a store that only replaces a value no longer invalidates that cached
+  probe.
+
+- The shared small-integer box table covers `0` through `8191`, and the
+  compiler's inline boxing path reads the same bound. Repeated boxing of one
+  value in a block reuses the first box instead of allocating another.
+
+- Dead list spans, map tables, and object headers return their blocks to the
+  managed arena for reuse instead of growing the process. Small blocks use
+  exact-size bins and larger ones power-of-two bins up to 256 KiB; only
+  main-chunk blocks enter the shared bins, per-thread chunks stay private,
+  strings are never recycled, and maps keep their separate allocation size
+  until that sizing gets its own soak.
+
+- Windows artifacts import `RtlMoveMemory` and `RtlFillMemory` from KERNEL32
+  for the memory primitives instead of the Universal CRT. A generated
+  trampoline swaps the value and length arguments for `memset`, so a produced
+  executable now imports only KERNEL32 and starts without loading `ucrtbase`.
+
+### Fixed
+
+- The runtime's small-integer box cache and bool singletons are no longer
+  registered with the collector. Their tables are raw storage the tracer
+  cannot follow, so a registered entry could be swept while the cache still
+  handed it out. The inline boxing path now publishes a small-value box into
+  the cache table without registering it, and only boxes allocated outside
+  the cache are registered.
+
+- The x64 backend no longer records a float value as living in `rax` after a
+  float slot store or a pinned float-slot load. Those forms move data through
+  XMM registers, so a following copy could read stale `rax` and replace a
+  stored float with the value left by an earlier instruction.
+
+- The x64 encoder built the `movq r64, xmm` form with its ModRM fields and REX
+  bits reversed. A float copied out of any XMM register other than `xmm0`
+  wrote the wrong GPR, and the following store used whatever the compiler
+  still believed was in `rax`.
+
+- String slot reads are no longer forwarded into the temps that follow them.
+  Forwarding hid the read from the append-owned analysis, which can otherwise
+  grow a buffer in place after a copy of it was stored elsewhere; the test
+  runner's group prefixes were the visible victim. Scalar and floating slot
+  forwarding are unchanged.
+
+- Windows environment lookup treated variable names as case-sensitive even
+  though the platform is case-insensitive. Both the environment block and the
+  requested key are now folded, so `PKL_NO_AUTO_GC`, `PATH`, and other
+  uppercase names match. Programs that disable automatic collection now
+  actually run with collection disabled on Windows.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
@@ -18,8 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into the artifact, so 0.3.0 libraries are self-contained.
 
 - `#[export]` and `#[export("name")]` on top-level, non-generic, non-async
-  functions with scalar signatures. Export names must be C identifiers, and
-  `pickle_init` is reserved for the library entry point.
+  functions whose signatures use the ABI boundary. Export names must be C
+  identifiers, and `pickle_init` and `pickle_free` are reserved.
 
 - A host-callable `pickle_init` export. It runs the runtime seed and the module
   setup exactly once, is idempotent, and returns 0 on success. A throw that
@@ -27,13 +158,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `uncaught exception: <message>` to stderr and exits 1. A host must not
   continue after such a call.
 
-- C ABI version 1. `int` crosses as `int64_t`, `float` as `double`, `bool` and
-  `byte` as `uint8_t`, `char` as `uint32_t`, and a `void` return as `void`.
-  Exported functions use the platform C calling convention. This is the
-  interoperability contract for DLL and shared-object hosts, not a C toolchain
-  dependency: building or using a library never invokes a C compiler. A `byte`
-  parameter is masked on entry, so a caller may leave the upper bits of the
-  argument register unspecified.
+- C ABI version 2. The version 1 scalar mapping is unchanged: `int` crosses as
+  `int64_t`, `float` as `double`, `bool` and `byte` as `uint8_t`, `char` as
+  `uint32_t`, and a `void` return as `void`. Version 2 adds `string` and raw
+  pointers. A string parameter is a borrowed NUL-terminated UTF-8 `const char*`,
+  and NULL reads as the empty string. A string return is a library-allocated
+  `char*` that the host releases with `pickle_free`; `pickle_free(NULL)` is a
+  no-op and the export appears only when an export returns a string. A raw
+  pointer crosses as `void*`. Exported functions use the platform C calling
+  convention. This is the interoperability contract for DLL and shared-object
+  hosts, not a C toolchain dependency: building or using a library never
+  invokes a C compiler. A `byte` parameter is masked on entry, so a caller may
+  leave the upper bits of the argument register unspecified.
 
 - Generated `<artifact>.pki` and `<artifact>.h` beside every library. The
   `.pki` manifest is the language-neutral interface. It has its own schema
@@ -47,8 +183,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The optional second string overrides the symbol name and the optional third
   string names a narrow integer return ABI. Imports use the PE import table on
   Windows and a PLT/GOT with `DT_NEEDED` on Linux; the runtime stays linked
-  into the artifact. The boundary matches C ABI version 1 and adds raw
-  pointers. `int` remains 64-bit, so a C function returning a 32-bit or
+  into the artifact. The boundary matches C ABI version 2, including strings
+  and raw pointers. A string parameter is passed as a borrowed `const char*`.
+  A string return is copied from the returned `char*` into a managed Pickle
+  string, NULL becomes the empty string, and the foreign buffer stays owned by
+  the callee. `int` remains 64-bit, so a C function returning a 32-bit or
   narrower integer names that width explicitly.
 
 - Position-independent code generation for x86-64 and AArch64. Shared objects
@@ -61,7 +200,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loader lock. ELF shared objects are `ET_DYN` with no entry point, separate
   RX/R/RW segments, and a non-executable `PT_GNU_STACK`.
 
+### Changed
+
+- Improved runtime performance on both backends. `int` and `byte` list
+  elements, class fields, and enum payloads now use tagged immediate storage
+  when the value fits, instead of allocating a box per value; values outside
+  the immediate window still fall back to boxed storage. A single-payload enum
+  variant travels as one immediate word, so construction, tag reads, equality,
+  and map keys skip the heap. Map growth tracks occupancy, class allocation
+  uses the managed arena, and class predicates no longer allocate a closure
+  per call. The x64 and AArch64 emitters inline constant-slot field reads and
+  writes, class and enum checks, scalar list access, and tagged stores, so the
+  common paths stay in the function body. Functions whose only potentially
+  collecting call is a fatal panic no longer push a shadow frame on entry.
+
+- The x64 and AArch64 emitters now lay out only reachable blocks and let a
+  branch fall through when its target is the next block, inverting the
+  condition when only the other arm is adjacent. Dead joins and redundant
+  jumps no longer take space in every function.
+
 ### Fixed
+
+- String values handed to C are now NUL-terminated even when their byte
+  length is a multiple of eight. Every managed allocation and static
+  descriptor reserves a terminator word, every append path clears it, and the
+  x64 inline append-two fast path includes it in its capacity check.
+
+- A single-threaded program no longer gets a safepoint poll in every loop. The
+  runtime prelude defines `pickle_thread_spawn` in every image, so the emitter
+  now emits a poll only when the image actually calls (or takes the address of)
+  that entry point. The test is module-wide on purpose: once one Pickle thread
+  exists, a worker can run any function while the collector waits, so every
+  loop still needs its safepoint. Images that never spawn, including the
+  self-host build driver, keep the original loop shape, which removes the
+  build regression the unconditional polls introduced.
 
 - The AArch64 `pickle_init` thunk now saves and restores `x30` around its
   calls. Without it the first `bl` overwrote the link register and the thunk
@@ -72,9 +244,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Notes
 
-- 0.3.0 exports scalars only. `Str`, `Ptr`, `Unit` parameters, generic
-  functions, and async exports are rejected before any interface text is
-  written. `void` is valid only as a return type.
+- 0.3.0 exports scalars, strings, and raw pointers. Lists, maps, classes, and
+  other managed values still have no boundary ownership rule and are rejected.
+  `Unit` parameters, generic functions, and async exports are rejected before
+  any interface text is written. `void` is valid only as a return type.
 
 - Shared-runtime artifacts (`--shared-runtime`) and a source-free `pklc` are
   deferred to 0.3.1 and 0.4. The artifact kind and the runtime linkage stay

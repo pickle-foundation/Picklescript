@@ -87,7 +87,7 @@ import { PICKLE_CLASS_BOX_INT, PICKLE_CLASS_BOX_FLOAT, PICKLE_CLASS_BOX_BOOL, PI
 // (`abi_raw`).
 import { abiRawAlloc, abiManagedAlloc, abiRegisterObject, parallelMode } from runtime.abi_raw
 // Per-thread caches: in parallel mode the small-box table lives on the calling
-// thread's shadow node, so the hot `0 .. 4095` slots are no longer a shared
+// thread's shadow node, so the hot `0 .. 8191` slots are no longer a shared
 // cache line. Single-threaded images keep the process-wide table byte for byte.
 import { abiShadowSelfIfRegistered, SHADOW_W_BOX_TAB } from runtime.abi_shadow
 // The boxers below call the engine's register directly instead of going through
@@ -130,22 +130,62 @@ fn boxBits(obj: *int) -> int {
     }
 }
 
+/// Tagged scalar immediates.
+///
+/// Managed pointers are eight-byte aligned, so bit 0 of every real pointer is
+/// zero. A scalar stored in a container slot can therefore use bit 0 as an
+/// "this word is a value, not a reference" marker:
+///
+///     word = (value << 1) | 1     value = word >> 1
+///
+/// The shift keeps the full low bit and the arithmetic shift restores the
+/// sign, so the range that fits is the signed 63-bit window below. Values
+/// outside it still go through the ordinary box, exactly as before. A tagged
+/// word is self-describing: the collector skips it, unbox decodes it, and the
+/// structural comparators treat it as the same integer a `BOX_INT` carries.
+///
+/// Only `List<int>` and `List<byte>` stores emit tagged words today. Every
+/// other container and every `any`/union path keeps the boxed representation,
+/// so no object layout changes and no host-facing ABI changes.
+const TAG_MAX: int = 4611686018427387903
+const TAG_MIN: int = 0 - 4611686018427387904
+
+/// Whether a slot word is a tagged scalar instead of a managed pointer.
+fn boxIsTagged(raw: int) -> bool {
+    return (raw & 1) != 0
+}
+
+/// The scalar a tagged word carries.
+fn boxTagValue(raw: int) -> int {
+    return raw >> 1
+}
+
+/// Whether `v` fits the tagged immediate window.
+fn boxFitsTag(v: int) -> bool {
+    return v >= TAG_MIN && v <= TAG_MAX
+}
+
+/// The tagged spelling of `v`; the caller must have checked `boxFitsTag`.
+fn boxTagBits(v: int) -> int {
+    return (v << 1) | 1
+}
+
 /// Box an `int` as a managed object. Mirrors `boxscalar.rs::pickle_box_i64`.
 ///
 /// SHARED SMALL VALUES. Map-heavy code boxes every stored/incremented `int`
 /// (`counts[w] = counts.get(w).unwrapOr(0) + 1`), and the box payload is
 /// immutable: nothing in the runtime or emitted code writes `p[3]` after the
-/// header is stamped. A direct-indexed table of boxes for `0 .. 4095` therefore
+/// header is stamped. A direct-indexed table of boxes for `0 .. 8191` therefore
 /// turns the benchmark's ~120k allocations into ~2k allocations and table
 /// probes. Precedent: `str(int)` already returns shared interned values.
 ///
-/// GC interaction is safe by construction: a cached box that becomes
-/// unreachable may be dropped from the sweepability registry, but managed
-/// blocks come from the port's bump arena, which is never reused (only
-/// oversized blocks go to the CRT and only those are actually freed), so the
-/// pointer stays readable forever. A hit on a swept box returns the same intact
-/// header and payload.
-const SMALL_BOX_CAP: int = 4096
+/// GC interaction: cached entries and the bool singletons are deliberately
+/// never registered, so the sweep cannot free them and the block behind a
+/// cached pointer stays valid for the life of the process. That is the price of
+/// the cache: those boxes are permanent. Registering them would make the sweep
+/// see an object no traced root can reach and recycle its block while the cache
+/// still hands the address out.
+const SMALL_BOX_CAP: int = 8192
 var smallBoxTab: int = 0
 
 /// The calling thread's box table, allocating it on first use. `0` when the
@@ -198,7 +238,11 @@ fn abiBoxI64(v: int) -> *int {
             (fresh as *int)[1] = PICKLE_CLASS_BOX_INT
             (fresh as *int)[2] = BOX_WORDS * 8
             (fresh as *int)[3] = v
-            abiEngineRegister(fresh)
+            // Deliberately NOT registered. The table is raw storage the
+            // collector cannot trace, so a registered entry would look dead on
+            // the next sweep and its block could be reused while the cache
+            // still hands it out. Unregistered means unfreed, which is exactly
+            // the cache's contract.
             (tab as *int)[v] = fresh
             return fresh as *int
         }
@@ -224,9 +268,10 @@ var trueBox: int = 0
 /// Box a `bool` as a managed object (`0`/`1` payload).
 /// Mirrors `boxscalar.rs::pickle_box_bool`, which stores `v as i64`.
 ///
-/// The box is shared per value. A swept singleton stays readable forever
-/// because managed blocks come from the bump arena, which is never reused
-/// (same argument as the small-int table above).
+/// The box is shared per value. Like the small-int table, the singletons are
+/// deliberately unregistered: the globals are raw words the collector cannot
+/// trace, so a registered singleton would look dead and its block could be
+/// reused under the cache. Unregistered means unfreed, which is the contract.
 #[symbol("pickle_box_bool")]
 fn abiBoxBool(v: bool) -> *int {
     unsafe {
@@ -239,7 +284,6 @@ fn abiBoxBool(v: bool) -> *int {
             (t as *int)[1] = PICKLE_CLASS_BOX_BOOL
             (t as *int)[2] = BOX_WORDS * 8
             (t as *int)[3] = 1
-            abiEngineRegister(t)
             trueBox = t
             return t as *int
         }
@@ -251,7 +295,6 @@ fn abiBoxBool(v: bool) -> *int {
         (f as *int)[1] = PICKLE_CLASS_BOX_BOOL
         (f as *int)[2] = BOX_WORDS * 8
         (f as *int)[3] = 0
-        abiEngineRegister(f)
         falseBox = f
         return f as *int
     }
@@ -273,25 +316,45 @@ fn abiBoxChar(v: int) -> *int {
     }
 }
 
-/// Unbox a managed `int` object back to a raw `i64`.
-/// Mirrors `boxscalar.rs::pickle_unbox_i64`.
+/// Unbox a managed `int` object back to a raw `i64`. A tagged immediate is
+/// decoded in place; a real box reads its payload word.
+/// Mirrors `boxscalar.rs::pickle_unbox_i64` for the boxed form.
 #[symbol("pickle_unbox_i64")]
 fn abiUnboxI64(obj: *int) -> int {
-    return boxBits(obj)
+    unsafe {
+        var raw = obj as int
+        if ((raw & 1) != 0) {
+            return raw >> 1
+        }
+        return obj[PAYLOAD_WORD]
+    }
 }
 
 /// Unbox a managed `bool` object. Mirrors `boxscalar.rs::pickle_unbox_bool`,
 /// which is `unbox_bits(obj, "bool") != 0` - any non-zero payload is `true`.
+/// A tagged immediate is decoded the same way.
 #[symbol("pickle_unbox_bool")]
 fn abiUnboxBool(obj: *int) -> bool {
-    return boxBits(obj) != 0
+    unsafe {
+        var raw = obj as int
+        if ((raw & 1) != 0) {
+            return (raw >> 1) != 0
+        }
+        return obj[PAYLOAD_WORD] != 0
+    }
 }
 
 /// Unbox a managed `char` object back to an i32 scalar.
 /// Mirrors `boxscalar.rs::pickle_unbox_char`, which truncates with `as i32`.
 #[symbol("pickle_unbox_char")]
 fn abiUnboxChar(obj: *int) -> int {
-    return boxBits(obj)
+    unsafe {
+        var raw = obj as int
+        if ((raw & 1) != 0) {
+            return raw >> 1
+        }
+        return obj[PAYLOAD_WORD]
+    }
 }
 
 /// `2^n` for `n` in `-1074..1023`, built by repeated halving or doubling.

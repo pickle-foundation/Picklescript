@@ -76,7 +76,7 @@ PickleScript can also produce native libraries:
 
 Use `#[export]` to expose functions through the native ABI and `#[extern]` to import functions from system libraries.
 
-Generated libraries include `.pki` interface manifests and C-compatible `.h` headers. The 0.3.0 ABI supports scalar types.
+Generated libraries include `.pki` interface manifests and C-compatible `.h` headers. The C ABI is version 2: the version 1 scalar mapping is unchanged, `string` parameters cross as borrowed NUL-terminated `const char*`, `string` results are library-owned `char*` buffers released with `pickle_free`, and raw pointers cross as `void*`.
 
 See the [documentation](https://picklescript.dpdns.org/docs) for details.
 

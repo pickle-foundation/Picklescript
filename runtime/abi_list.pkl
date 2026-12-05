@@ -21,10 +21,11 @@ module runtime.abi_list
 /// The null pointer is word 0, so `0 as *int` is the null return the native `list_get` /
 /// `list_pop` produce on an out-of-range or empty list.
 ///
-/// KNOWN LIMITATION - growth leaks the old span. The native `require_capacity` calls
-/// `raw_free` on the previous `data`; `alloc` memory is not GC-tracked and Pickle has no
-/// free primitive, so the old span is abandoned. Values stay correct, addresses stay valid
-/// (every access re-reads word 5), only reclaimed bytes are lost.
+/// KNOWN LIMITATION - growth used to leak the old span. The native
+/// `require_capacity` calls `raw_free` on the previous `data`; this port now
+/// hands the old span to `abiManagedRelease`, which returns it to the arena's
+/// size buckets so a long-growing list reuses its own history. Addresses stay
+/// valid (every access re-reads word 5).
 ///
 /// GAP - five panic paths are not reachable from compiler output and are therefore not
 /// expressed, rather than being faked into a different behavior:
@@ -45,19 +46,48 @@ module runtime.abi_list
 /// retired `abi_box.pkl`'s float GAP; the earlier note here was stale.
 
 import { PICKLE_CLASS_LIST } from runtime.object
-import { abiBoxI64 } from runtime.abi_box
+import { abiBoxI64, TAG_MAX, TAG_MIN } from runtime.abi_box
 import { abiStrCmp } from runtime.abi_string
 // Both the list object and its element buffer come from `alloc(int, n)`, so
 // the raw-allocation slots must travel with them. See `abi_raw.pkl`.
 // `abiRegisterObject` is here for the list *object*; the element span is raw
 // backing, never registered.
-import { abiRawAlloc, abiRawFree, abiManagedAlloc, abiRegisterObject } from runtime.abi_raw
+import { abiRawAlloc, abiRawFree, abiManagedAlloc, abiManagedRelease, abiRegisterObject } from runtime.abi_raw
 
 const LEN_WORD: int = 3
 const CAP_WORD: int = 4
 const DATA_WORD: int = 5
 const LIST_WORDS: int = 6
 const LIST_BYTES: int = 48
+/// Hand a grown-over span back to the arena once the new span owns the
+/// elements. The backing is raw memory and is never registered with the
+/// collector, so recycling it cannot drop a managed reference.
+const LIST_REUSE_OLD: bool = true
+
+/// Set in the capacity word when every element slot holds a raw scalar word
+/// (an `int`, `byte`, `bool` or `char` value) instead of a tagged immediate or
+/// a boxed pointer. Raw lists are GC leaves: their slots never reference a
+/// managed object, so the tracer skips them. Typed access (`..._int`) reads
+/// and writes the raw word directly; generic access (`pickle_list_get`,
+/// `pickle_list_push`, ...) re-boxes on read and decodes on write, so a list
+/// that generic code built keeps working either way.
+///
+/// Bits 60-61 carry the scalar kind, which only matters when a raw slot has to
+/// be presented back as a managed object: `int`/`byte` box as `BOX_INT`,
+/// `bool` as `BOX_BOOL`, `char` as `BOX_CHAR`. Keeping the kind lets a raw
+/// list hash and compare exactly like the boxed spelling of the same list.
+///
+/// The flag is the sign bit so codegen can test it with a sign test instead
+/// of materialising a 64-bit mask, and so a non-raw capacity is always
+/// positive while a raw one is negative.
+const RAW_FLAG: int = 0 - 9223372036854775807 - 1
+const RAW_KIND_SHIFT: int = 60
+const RAW_KIND_MASK: int = 0x3000000000000000
+const KIND_INT: int = 0
+const KIND_BOOL: int = 1
+const KIND_CHAR: int = 2
+const META_MASK: int = 0 - 1152921504606846976
+const CAP_MASK: int = 0x0FFFFFFFFFFFFFFF
 
 /// Native `INITIAL_CAP`: the floor for both a fresh list and any growth step.
 const INITIAL_CAP: int = 8
@@ -68,6 +98,36 @@ const SORT_INT: int = 0
 const SORT_FLOAT: int = 1
 /// Sort kind for string payloads: compare inline bytes.
 const SORT_STR: int = 2
+
+/// The top bit of a 64-bit word as a signed `int`. XOR-ing it into a tagged
+/// slot maps signed order onto unsigned order, which is what the radix pass
+/// needs for negative values.
+const SIGN_BIT: int = 0 - 9223372036854775807 - 1
+
+/// Decode a scalar element slot. A tagged word carries `(v << 1) | 1`;
+/// anything else is a pointer to the boxed value, whose payload is word 3.
+/// The same decode serves every scalar family that shares the i64 payload:
+/// int, byte, and char. Float boxes keep their own bit-reinterpret path.
+fn listElemInt(v: *int) -> int {
+    unsafe {
+        var raw = v as int
+        if ((raw & 1) != 0) {
+            return raw >> 1
+        }
+        return (v as *int)[3]
+    }
+}
+
+/// The word a scalar list slot stores for `v`: a tagged immediate when the
+/// value fits the 63-bit window, otherwise an ordinary box. Out-of-window
+/// values are the only ones that still allocate on the store path.
+fn listElemWord(v: int) -> int {
+    if (v >= TAG_MIN && v <= TAG_MAX) {
+        return (v << 1) | 1
+    }
+    let p = abiBoxI64(v)
+    return p as int
+}
 
 /// Allocate an empty list holding at least `cap` elements.
 /// Mirrors `list.rs::list_new`: one object allocation, a zeroed length, the capacity
@@ -91,6 +151,149 @@ fn listNew(cap: int) -> *int {
     }
 }
 
+/// Allocate an empty list whose slots hold raw scalar words. Used by runtime
+/// builders (`range`) that fill the span themselves.
+fn listNewRaw(cap: int) -> *int {
+    listNewRawKind(cap, KIND_INT)
+}
+
+/// Allocate an empty list whose slots hold raw scalar words of `kind`.
+fn listNewRawKind(cap: int, kind: int) -> *int {
+    unsafe {
+        var obj = listNew(cap)
+        obj[CAP_WORD] = obj[CAP_WORD] | RAW_FLAG | (kind << RAW_KIND_SHIFT)
+        return obj
+    }
+}
+
+/// Allocate an empty list with the same element spelling (raw flag and scalar
+/// kind) as `src`. Used by derived-list helpers so a raw source produces a raw
+/// result without decoding and re-encoding every slot.
+fn listNewLike(src: *int, cap: int) -> *int {
+    unsafe {
+        var out = listNew(cap)
+        out[CAP_WORD] = out[CAP_WORD] | (src[CAP_WORD] & META_MASK)
+        return out
+    }
+}
+
+/// Append one already-encoded element slot. The caller guarantees that `word`
+/// uses the same spelling as `list`.
+fn listAppendStored(list: *int, word: int) {
+    unsafe {
+        var n = list[LEN_WORD]
+        requireCapacity(list, n + 1)
+        var data = list[DATA_WORD] as *int
+        data[n] = word
+        list[LEN_WORD] = n + 1
+    }
+}
+
+/// Whether `list` stores raw scalar words.
+fn listIsRaw(list: *int) -> bool {
+    unsafe {
+        return (list[CAP_WORD] & RAW_FLAG) != 0
+    }
+}
+
+/// The scalar kind of a raw list; `KIND_INT` for a non-raw list.
+fn listRawKind(list: *int) -> int {
+    unsafe {
+        return (list[CAP_WORD] & RAW_KIND_MASK) >> RAW_KIND_SHIFT
+    }
+}
+
+/// Decode one stored element slot to a raw `int`. Handles both spellings: a
+/// raw word is already the value, a tagged immediate shifts down, and a box
+/// carries the payload in word 3.
+fn listSlotToInt(list: *int, w: int) -> int {
+    unsafe {
+        if ((list[CAP_WORD] & RAW_FLAG) != 0) {
+            return w
+        }
+        if ((w & 1) != 0) {
+            return w >> 1
+        }
+        return (w as *int)[3]
+    }
+}
+
+/// Encode a raw `int` the way `list` stores elements.
+fn listIntToSlot(list: *int, v: int) -> int {
+    unsafe {
+        if ((list[CAP_WORD] & RAW_FLAG) != 0) {
+            return v
+        }
+        return listElemWord(v)
+    }
+}
+
+/// Present one stored element slot as the managed word the generic ABI
+/// returns. A raw list re-boxes according to its scalar kind; non-raw lists
+/// already hold the tagged/boxed word.
+fn listSlotAsObject(list: *int, w: int) -> *int {
+    unsafe {
+        var capWord = list[CAP_WORD]
+        if ((capWord & RAW_FLAG) == 0) {
+            return w as *int
+        }
+        var kind = (capWord & RAW_KIND_MASK) >> RAW_KIND_SHIFT
+        if (kind == KIND_BOOL) {
+            return abiBoxBool(w != 0)
+        }
+        if (kind == KIND_CHAR) {
+            return abiBoxChar(w)
+        }
+        if (w >= TAG_MIN && w <= TAG_MAX) {
+            return ((w << 1) | 1) as *int
+        }
+        return abiBoxI64(w)
+    }
+}
+
+/// The raw word for an object written into a raw list slot.
+fn listObjectAsInt(v: *int) -> int {
+    unsafe {
+        var w = v as int
+        if ((w & 1) != 0) {
+            return w >> 1
+        }
+        if (w == 0) {
+            return 0
+        }
+        return (v)[3]
+    }
+}
+
+/// Encode `v` for a list of scalar `kind` that is not raw: the tagged int
+/// spelling for int/byte, the shared bool box, or a char box. Used by the
+/// generic entry points when they meet a list built before it became raw.
+fn listScalarToSlot(kind: int, v: int) -> int {
+    if (kind == KIND_BOOL) {
+        return abiBoxBool(v != 0) as int
+    }
+    if (kind == KIND_CHAR) {
+        return abiBoxChar(v) as int
+    }
+    return listElemWord(v)
+}
+
+/// Set one element of a list that stores scalar `kind`. A raw list writes the
+/// word directly; a non-raw list keeps the tagged/boxed spelling that generic
+/// code and older emitted accessors expect. Shared by push/set/fill for every
+/// scalar family so the spelling rules live in one place.
+fn listStoreScalar(list: *int, index: int, kind: int, v: int) {
+    unsafe {
+        var capWord = list[CAP_WORD]
+        var data = list[DATA_WORD] as *int
+        if ((capWord & RAW_FLAG) != 0) {
+            data[index] = v
+            return
+        }
+        data[index] = listScalarToSlot(kind, v)
+    }
+}
+
 /// Grow the element span so it can hold `need` elements. Mirrors
 /// `list.rs::require_capacity`: double from the larger of the current capacity and
 /// `INITIAL_CAP`, copy the surviving prefix into the fresh span, then republish the new
@@ -104,7 +307,8 @@ fn listNew(cap: int) -> *int {
 /// first, which is what keeps this safe. Do not add an unchecked read of a list slot.
 fn requireCapacity(list: *int, need: int) {
     unsafe {
-        var cap = list[CAP_WORD]
+        var capWord = list[CAP_WORD]
+        var cap = capWord & CAP_MASK
         if (cap >= need) {
             return
         }
@@ -127,8 +331,14 @@ fn requireCapacity(list: *int, need: int) {
                 fresh[i] = oldData[i]
                 i = i + 1
             }
+            // The list owns its span exclusively, so the previous one is dead
+            // as soon as its prefix has been copied. Recycling it is what keeps
+            // a doubling list from doubling the process too.
+            if (LIST_REUSE_OLD) {
+                abiManagedRelease(oldData as int, cap * 8)
+            }
         }
-        list[CAP_WORD] = newCap
+        list[CAP_WORD] = newCap | (capWord & META_MASK)
         list[DATA_WORD] = fresh as int
     }
 }
@@ -138,6 +348,12 @@ fn requireCapacity(list: *int, need: int) {
 #[symbol("pickle_list_new")]
 fn abiListNew(cap: int) -> *int {
     return listNew(cap)
+}
+
+/// Create an empty list whose element slots hold raw scalar words.
+#[symbol("pickle_list_new_raw")]
+fn abiListNewRaw(cap: int, kind: int) -> *int {
+    return listNewRawKind(cap, kind)
 }
 
 /// Number of elements. Mirrors `pickle_list_len`.
@@ -158,7 +374,46 @@ fn abiListGet(list: *int, index: int) -> *int {
             return 0 as *int
         }
         var data = list[DATA_WORD] as *int
-        return data[index] as *int
+        return listSlotAsObject(list, data[index])
+    }
+}
+
+/// Bound-checked scalar read. Raw lists return the stored word directly; a
+/// list built by generic code falls back to the tagged/boxed decode, so the
+/// symbol is safe for any `List<int>`-shaped value.
+#[symbol("pickle_list_get_int")]
+fn abiListGetInt(list: *int, index: int) -> int {
+    unsafe {
+        if (index < 0 || index >= list[LEN_WORD]) {
+            return 0
+        }
+        var data = list[DATA_WORD] as *int
+        return listSlotToInt(list, data[index])
+    }
+}
+
+/// Bound-checked `bool` read. Same rules as `pickle_list_get_int`; the truth
+/// value is the low bit of the decoded word.
+#[symbol("pickle_list_get_bool")]
+fn abiListGetBool(list: *int, index: int) -> bool {
+    unsafe {
+        if (index < 0 || index >= list[LEN_WORD]) {
+            return false
+        }
+        var data = list[DATA_WORD] as *int
+        return listSlotToInt(list, data[index]) != 0
+    }
+}
+
+/// Bound-checked `char` read. Same rules as `pickle_list_get_int`.
+#[symbol("pickle_list_get_char")]
+fn abiListGetChar(list: *int, index: int) -> int {
+    unsafe {
+        if (index < 0 || index >= list[LEN_WORD]) {
+            return 0
+        }
+        var data = list[DATA_WORD] as *int
+        return listSlotToInt(list, data[index])
     }
 }
 
@@ -171,7 +426,7 @@ fn abiListLast(list: *int) -> *int {
             return 0 as *int
         }
         var data = list[DATA_WORD] as *int
-        return data[n - 1] as *int
+        return listSlotAsObject(list, data[n - 1])
     }
 }
 
@@ -185,7 +440,11 @@ fn abiListSet(list: *int, index: int, value: *int) {
             return
         }
         var data = list[DATA_WORD] as *int
-        data[index] = value as int
+        if ((list[CAP_WORD] & RAW_FLAG) != 0) {
+            data[index] = listObjectAsInt(value)
+        } else {
+            data[index] = value as int
+        }
     }
 }
 
@@ -196,9 +455,150 @@ fn abiListPush(list: *int, value: *int) {
         var n = list[LEN_WORD]
         requireCapacity(list, n + 1)
         var data = list[DATA_WORD] as *int
-        data[n] = value as int
+        if ((list[CAP_WORD] & RAW_FLAG) != 0) {
+            data[n] = listObjectAsInt(value)
+        } else {
+            data[n] = value as int
+        }
         list[LEN_WORD] = n + 1
     }
+}
+
+/// Append a raw scalar. Storage spelling is chosen when the list is created:
+/// a raw receiver stores the value word as-is, and a list built by generic
+/// code keeps the tagged/boxed spelling and stores that. Newly compiled
+/// programs create the raw spelling explicitly from the element type.
+fn pushScalarKind(list: *int, value: int, kind: int) {
+    unsafe {
+        var n = list[LEN_WORD]
+        requireCapacity(list, n + 1)
+        listStoreScalar(list, n, kind, value)
+        list[LEN_WORD] = n + 1
+    }
+}
+
+#[symbol("pickle_list_push_int")]
+fn abiListPushInt(list: *int, value: int) {
+    pushScalarKind(list, value, KIND_INT)
+}
+
+/// The raw slot word for a `bool`.
+fn boolWord(v: bool) -> int {
+    if (v) {
+        return 1
+    }
+    0
+}
+
+/// Scalar append for a `bool` element.
+#[symbol("pickle_list_push_bool")]
+fn abiListPushBool(list: *int, value: bool) {
+    pushScalarKind(list, boolWord(value), KIND_BOOL)
+}
+
+/// Scalar append for a `char` element.
+#[symbol("pickle_list_push_char")]
+fn abiListPushChar(list: *int, value: int) {
+    pushScalarKind(list, value, KIND_CHAR)
+}
+
+/// Append `count` copies of one element. Emitted for the constant-push loop
+/// `while (i < n) { xs.push(c); i = i + 1 }`, where the receiver, the value and
+/// the final index are all known before the first push. The slot span grows
+/// once, so the loop shrinks to a single store per element.
+#[symbol("pickle_list_fill")]
+fn abiListFill(list: *int, value: *int, count: int) {
+    unsafe {
+        if (count <= 0) {
+            return
+        }
+        var n = list[LEN_WORD]
+        requireCapacity(list, n + count)
+        var data = list[DATA_WORD] as *int
+        if ((list[CAP_WORD] & RAW_FLAG) != 0) {
+            var raw = listObjectAsInt(value)
+            var i = 0
+            while (i < count) {
+                data[n + i] = raw
+                i = i + 1
+            }
+        } else {
+            var i = 0
+            while (i < count) {
+                data[n + i] = value as int
+                i = i + 1
+            }
+        }
+        list[LEN_WORD] = n + count
+    }
+}
+
+/// `pickle_list_fill` for a scalar receiver: the element word is built once,
+/// so a window value is tagged a single time instead of per element.
+fn fillScalarKind(list: *int, value: int, count: int, kind: int) {
+    unsafe {
+        if (count <= 0) {
+            return
+        }
+        var n = list[LEN_WORD]
+        requireCapacity(list, n + count)
+        var capWord = list[CAP_WORD]
+        var data = list[DATA_WORD] as *int
+        var word = value
+        if ((capWord & RAW_FLAG) == 0) {
+            word = listScalarToSlot(kind, value)
+        }
+        var i = 0
+        while (i < count) {
+            data[n + i] = word
+            i = i + 1
+        }
+        list[LEN_WORD] = n + count
+    }
+}
+
+#[symbol("pickle_list_fill_int")]
+fn abiListFillInt(list: *int, value: int, count: int) {
+    fillScalarKind(list, value, count, KIND_INT)
+}
+
+/// Fill for a `bool` element.
+#[symbol("pickle_list_fill_bool")]
+fn abiListFillBool(list: *int, value: bool, count: int) {
+    fillScalarKind(list, boolWord(value), count, KIND_BOOL)
+}
+
+/// Fill for a `char` element.
+#[symbol("pickle_list_fill_char")]
+fn abiListFillChar(list: *int, value: int, count: int) {
+    fillScalarKind(list, value, count, KIND_CHAR)
+}
+
+/// Element write for a raw scalar. The bounds rule matches `pickle_list_set`.
+fn setScalarKind(list: *int, index: int, value: int, kind: int) {
+    unsafe {
+        if (index < 0 || index >= list[LEN_WORD]) {
+            return
+        }
+        listStoreScalar(list, index, kind, value)
+    }
+}
+
+#[symbol("pickle_list_set_int")]
+fn abiListSetInt(list: *int, index: int, value: int) {
+    setScalarKind(list, index, value, KIND_INT)
+}
+
+/// Element write for a `bool` element.
+#[symbol("pickle_list_set_bool")]
+fn abiListSetBool(list: *int, index: int, value: bool) {
+    setScalarKind(list, index, boolWord(value), KIND_BOOL)
+}
+
+/// Element write for a `char` element.
+#[symbol("pickle_list_set_char")]
+fn abiListSetChar(list: *int, index: int, value: int) {
+    setScalarKind(list, index, value, KIND_CHAR)
 }
 
 /// Remove and return the last element (null when empty).
@@ -211,7 +611,7 @@ fn abiListPop(list: *int) -> *int {
             return 0 as *int
         }
         var data = list[DATA_WORD] as *int
-        var v = data[n - 1] as *int
+        var v = listSlotAsObject(list, data[n - 1])
         list[LEN_WORD] = n - 1
         return v
     }
@@ -247,12 +647,17 @@ fn abiListSlice(list: *int, start: int, end: int) -> *int {
             b = a
         }
         var out = listNew(b - a)
+        // Preserve the source's element spelling: raw slots are copied word for
+        // word, so a raw slice stays raw without touching the values.
+        out[CAP_WORD] = out[CAP_WORD] | (list[CAP_WORD] & META_MASK)
         var data = list[DATA_WORD] as *int
+        var od = out[DATA_WORD] as *int
         var i = a
         while (i < b) {
-            abiListPush(out, data[i] as *int)
+            od[i - a] = data[i]
             i = i + 1
         }
+        out[LEN_WORD] = b - a
         return out
     }
 }
@@ -267,7 +672,7 @@ fn abiListRemove(list: *int, index: int) -> *int {
             return 0 as *int
         }
         var data = list[DATA_WORD] as *int
-        var v = data[index] as *int
+        var v = listSlotAsObject(list, data[index])
         var i = index
         while (i < n - 1) {
             data[i] = data[i + 1]
@@ -294,7 +699,32 @@ fn abiListInsert(list: *int, index: int, value: *int) {
             data[i] = data[i - 1]
             i = i - 1
         }
-        data[index] = value as int
+        if ((list[CAP_WORD] & RAW_FLAG) != 0) {
+            data[index] = listObjectAsInt(value)
+        } else {
+            data[index] = value as int
+        }
+        list[LEN_WORD] = n + 1
+    }
+}
+
+/// Insert a raw scalar at `index`. Same shift and bounds rules as
+/// `pickle_list_insert`; only the stored spelling differs.
+#[symbol("pickle_list_insert_int")]
+fn abiListInsertInt(list: *int, index: int, value: int) {
+    unsafe {
+        var n = list[LEN_WORD]
+        if (index > n) {
+            return
+        }
+        requireCapacity(list, n + 1)
+        var data = list[DATA_WORD] as *int
+        var i = n
+        while (i > index) {
+            data[i] = data[i - 1]
+            i = i - 1
+        }
+        listStoreScalar(list, index, KIND_INT, value)
         list[LEN_WORD] = n + 1
     }
 }
@@ -304,7 +734,7 @@ fn abiListInsert(list: *int, index: int, value: *int) {
 fn elemLt(kind: int, a: *int, b: *int) -> bool {
     unsafe {
         if (kind == SORT_INT) {
-            return a[3] < b[3]
+            return listElemInt(a) < listElemInt(b)
         }
         if (kind == SORT_FLOAT) {
             return f64FromBits(a[3]) < f64FromBits(b[3])
@@ -318,18 +748,33 @@ fn elemLt(kind: int, a: *int, b: *int) -> bool {
 
 /// Merge two adjacent ascending int runs. Payload comparison is inlined: the
 /// generic `elemLt` seam costs a full function call per comparison, which
-/// dominated every int sort.
+/// dominated every int sort. The tagged/boxed decode is inlined too, for the
+/// same reason: a merge calls it twice per element.
 fn mergeRunInt(data: *int, scratch: *int, lo: int, mid: int, hi: int) {
     unsafe {
         var i = lo
         var j = mid
         var k = lo
         while (i < mid && j < hi) {
-            if ((data[j] as *int)[3] < (data[i] as *int)[3]) {
-                scratch[k] = data[j]
+            let wj = data[j]
+            var vj = wj
+            if ((wj & 1) != 0) {
+                vj = wj >> 1
+            } else {
+                vj = (wj as *int)[3]
+            }
+            let wi = data[i]
+            var vi = wi
+            if ((wi & 1) != 0) {
+                vi = wi >> 1
+            } else {
+                vi = (wi as *int)[3]
+            }
+            if (vj < vi) {
+                scratch[k] = wj
                 j = j + 1
             } else {
-                scratch[k] = data[i]
+                scratch[k] = wi
                 i = i + 1
             }
             k = k + 1
@@ -344,6 +789,78 @@ fn mergeRunInt(data: *int, scratch: *int, lo: int, mid: int, hi: int) {
             j = j + 1
             k = k + 1
         }
+    }
+}
+
+/// LSD radix sort over tagged int slots. Each pass is stable, so equal keys
+/// keep their input order; for scalar ints equal keys are indistinguishable,
+/// which is why the result matches the stable merge sort. `flip` XORs the
+/// sign bit so negative values order before non-negative ones; `passes` is
+/// one 8-bit digit per pass, sized from the largest key when every key is
+/// non-negative. The raw scratch buffer is a complete alternate array because
+/// tagged slots hold no references.
+fn radixSortTagged(data: *int, scratch: *int, n: int, passes: int, flip: bool) {
+    unsafe {
+        let counts = abiRawAlloc(256 * 8) as *int
+        var src = data
+        var dst = scratch
+        var pass = 0
+        while (pass < passes) {
+            let shift = pass * 8
+            var c = 0
+            while (c < 256) {
+                counts[c] = 0
+                c = c + 1
+            }
+            var i = 0
+            if (flip) {
+                while (i < n) {
+                    let d = ((src[i] ^ SIGN_BIT) >> shift) & 255
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            } else {
+                while (i < n) {
+                    let d = (src[i] >> shift) & 255
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            }
+            var sum = 0
+            c = 0
+            while (c < 256) {
+                let t = counts[c]
+                counts[c] = sum
+                sum = sum + t
+                c = c + 1
+            }
+            i = 0
+            if (flip) {
+                while (i < n) {
+                    let w = src[i]
+                    let d = ((w ^ SIGN_BIT) >> shift) & 255
+                    dst[counts[d]] = w
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            } else {
+                while (i < n) {
+                    let w = src[i]
+                    let d = (w >> shift) & 255
+                    dst[counts[d]] = w
+                    counts[d] = counts[d] + 1
+                    i = i + 1
+                }
+            }
+            let t = src
+            src = dst
+            dst = t
+            pass = pass + 1
+        }
+        if ((src as int) != (data as int)) {
+            memcpy(data, src, n * 8)
+        }
+        abiRawFree(counts as int)
     }
 }
 
@@ -395,6 +912,79 @@ fn abiListSort(list: *int, kind: int) {
         }
         var data = list[DATA_WORD] as *int
         var scratch = abiRawAlloc(n * 8) as *int
+        if (kind == SORT_INT && (list[CAP_WORD] & RAW_FLAG) != 0) {
+            // Raw slots are plain 64-bit keys, so the radix pass works with no
+            // tagging assumptions at all: ordering the stored word orders the
+            // value. Scan for the key range and whether a sign flip is needed.
+            var minWord = data[0]
+            var maxWord = data[0]
+            var s = 0
+            while (s < n) {
+                let w = data[s]
+                if (w < minWord) {
+                    minWord = w
+                }
+                if (w > maxWord) {
+                    maxWord = w
+                }
+                s = s + 1
+            }
+            var passes = 1
+            if (minWord < 0) {
+                passes = 8
+            } else {
+                var limit = 256
+                while (passes < 8 && maxWord >= limit) {
+                    passes = passes + 1
+                    limit = limit * 256
+                }
+            }
+            radixSortTagged(data, scratch, n, passes, minWord < 0)
+            abiRawFree(scratch as int)
+            return
+        }
+        if (kind == SORT_INT) {
+            // Tagged slots hold no references, so the raw scratch can serve as
+            // a complete alternate buffer for an LSD radix sort. One scan
+            // finds the key range and rejects a boxed value (an out-of-window
+            // int), whose pointer must stay visible to the collector.
+            var allTagged = true
+            var minWord = data[0]
+            var maxWord = data[0]
+            var s = 0
+            while (s < n) {
+                let w = data[s]
+                if ((w & 1) == 0) {
+                    allTagged = false
+                    break
+                }
+                if (w < minWord) {
+                    minWord = w
+                }
+                if (w > maxWord) {
+                    maxWord = w
+                }
+                s = s + 1
+            }
+            if (allTagged) {
+                // A negative tagged word flips the top bit, so the pass that
+                // orders negatives before non-negatives is the last one: an
+                // array holding any negative needs all eight bytes covered.
+                var passes = 1
+                if (minWord < 0) {
+                    passes = 8
+                } else {
+                    var limit = 256
+                    while (passes < 8 && maxWord >= limit) {
+                        passes = passes + 1
+                        limit = limit * 256
+                    }
+                }
+                radixSortTagged(data, scratch, n, passes, minWord < 0)
+                abiRawFree(scratch as int)
+                return
+            }
+        }
         var width = 1
         while (width < n) {
             var i = 0
@@ -465,7 +1055,9 @@ fn abiListReverse(list: *int) {
 
 /// Build a `List<int>` from `[start, end)` stepping by `step`.
 /// Mirrors `pickle_range`: a zero step yields an empty list, a positive step walks while
-/// `v < end`, a negative step while `v > end`, and every element is a boxed `int`.
+/// `v < end`, a negative step while `v > end`, and every element keeps the
+/// ordinary tagged spelling. This list must stay non-raw: code compiled by an
+/// earlier compiler accesses it through the old unpinned inline get.
 #[symbol("pickle_range")]
 fn abiRange(start: int, end: int, step: int) -> *int {
     var list = listNew(0)
@@ -475,12 +1067,12 @@ fn abiRange(start: int, end: int, step: int) -> *int {
     var v = start
     if (step > 0) {
         while (v < end) {
-            abiListPush(list, abiBoxI64(v))
+            abiListPushInt(list, v)
             v = v + step
         }
     } else {
         while (v > end) {
-            abiListPush(list, abiBoxI64(v))
+            abiListPushInt(list, v)
             v = v + step
         }
     }

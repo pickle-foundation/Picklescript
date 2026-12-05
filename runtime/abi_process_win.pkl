@@ -10,9 +10,10 @@ module runtime.abi_process
 /// trampoline — runtime init, `pickle_main`, flush, exit — and teaching it to
 /// scrape `GetCommandLineW`, pack pointers, and call into a store before the
 /// first line of user code would mean hand-assembling that sequence as bytes.
-/// Capturing here costs one import (`CommandLineToArgvW` already has its
-/// SHELL32 route in `pelink::isShellImp`) and needs no startup hook at all:
-/// the store is question-shaped, and the question can be answered on demand.
+/// Capturing here needs no startup hook at all: the store is question-shaped,
+/// and the question can be answered on demand. The split runs in process over
+/// `GetCommandLineW` rather than through `CommandLineToArgvW`, whose SHELL32
+/// import every executable would otherwise pay for at load time.
 /// `pickle_args_set` stays where it is on the Rust side; a linked program
 /// simply never calls it, and nothing reads what it would have stored.
 ///
@@ -112,7 +113,7 @@ module runtime.abi_process
 import { unitAt, putUnit, unitRun, wideToStr, wideUnits, wideBuf, dword, putRawByte, wideCp, wideStep, pushCp, abiFileExists, GENERIC_READ, FILE_SHARE_ALL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, INVALID_FILE_ATTRIBUTES } from runtime.abi_fs
 import { rawByteAt } from runtime.abi_string
 import { PICKLE_CLASS_STREAM, PICKLE_CLASS_BOX_INT } from runtime.object
-import { newBox, boxBits } from runtime.abi_box
+import { newBox, boxBits, abiUnboxI64 } from runtime.abi_box
 import { abiListNew, abiListPush, abiListLen, abiListGet } from runtime.abi_list
 import { STREAM_OBJECT_SIZE } from runtime.layout
 // Proc stream objects are managed objects built with `alloc(int, 4)`; record
@@ -973,10 +974,23 @@ fn drainFinal(h: int, sink: List<byte>, chunk: *int, cap: int, pN: *int) {
     }
 }
 
+/// Blank characters `CommandLineToArgvW` uses as separators: space and tab.
+fn isBlank(c: int) -> bool {
+    c == 32 || c == 9
+}
+
 /// A fresh `List<string>` of the command-line arguments, excluding the
 /// program name. Mirrors `os.rs::pickle_args`; the UTF-16 to UTF-8 walk reuses
 /// `abi_fs`'s lossy converter, which is the same conversion
 /// `String::from_utf16_lossy` performs on the reference side.
+///
+/// The split is hand-written rather than delegated to `CommandLineToArgvW`:
+/// that one call pulls SHELL32 into the import table of every executable, and
+/// the loader resolves it before the first instruction runs. On the benchmark
+/// machine that costs about two milliseconds of startup, more than the whole
+/// empty-program baseline of a statically linked C binary. The rules below are
+/// the documented `CommandLineToArgvW` ones, including the `""` pair that
+/// yields a literal quote inside a quoted run.
 #[symbol("pickle_args")]
 fn abiArgs() -> List<string> {
     unsafe {
@@ -984,36 +998,94 @@ fn abiArgs() -> List<string> {
         if (line == 0) {
             return noArgs()
         }
-        // The split returns an address, addresses are `int` until something
-        // is read through them (the `trace.pkl` NULL_ADDR convention).
-        // The split's second argument is an out slot for the count it does
-        // not need to return; the API insists on a writable one, so an
-        // 8-byte cell is handed over (the `abiReadFile` pattern) and never
-        // read back.
-        let argvRaw = win_command_line_to_argv_w(line, alloc(int, 1))
-        if (argvRaw == 0) {
-            return noArgs()
+        let lp = line as *int
+        var len = 0
+        while (unitAt(lp, len) != 0) {
+            len = len + 1
         }
-        let argv = argvRaw as *int
-        var count = 0
-        while (argv[count] != 0) {
-            count = count + 1
-        }
+        // One argument at a time: four UTF-16 units share a word, plus slack.
+        let buf = alloc(int, len / 4 + 2) as *int
         var out = noArgs()
-        var i = 1
-        while (i < count) {
-            let p = argv[i] as *int
-            var n = 0
-            while (unitAt(p, n) != 0) {
-                n = n + 1
+        // argv[0] is special: a leading quote makes the program name run to
+        // the closing quote with backslashes literal; otherwise it ends at the
+        // first blank. The quoting rules below apply only to later arguments.
+        var i = 0
+        if (len > 0 && unitAt(lp, 0) == 34) {
+            i = 1
+            while (i < len && unitAt(lp, i) != 34) {
+                i = i + 1
             }
-            out.push(wideToStr(p, n))
-            i = i + 1
+            if (i < len) {
+                i = i + 1
+            }
+        } else {
+            while (i < len && !isBlank(unitAt(lp, i))) {
+                i = i + 1
+            }
         }
-        // The split block is `LocalAlloc`ed, so `LocalFree` is its pair —
-        // never the process-heap free the allocator builtins use.
-        win_local_free(argvRaw)
-        out
+        while (true) {
+            while (i < len && isBlank(unitAt(lp, i))) {
+                i = i + 1
+            }
+            if (i >= len) {
+                return out
+            }
+            var n = 0
+            var quoted = false
+            while (i < len) {
+                let c = unitAt(lp, i)
+                if (c == 34) {
+                    // A doubled quote inside a quoted run is one literal
+                    // quote; a lone quote opens or closes the run.
+                    if (quoted && i + 1 < len && unitAt(lp, i + 1) == 34) {
+                        putUnit(buf, n, 34)
+                        n = n + 1
+                        i = i + 2
+                    } else {
+                        quoted = !quoted
+                        i = i + 1
+                    }
+                } else if (c == 92) {
+                    var bs = 0
+                    while (i < len && unitAt(lp, i) == 92) {
+                        bs = bs + 1
+                        i = i + 1
+                    }
+                    if (i < len && unitAt(lp, i) == 34) {
+                        // 2n backslashes plus a quote: n backslashes and a
+                        // delimiter. 2n+1: n backslashes and a literal quote.
+                        var k = 0
+                        while (k < bs / 2) {
+                            putUnit(buf, n, 92)
+                            n = n + 1
+                            k = k + 1
+                        }
+                        if ((bs & 1) == 1) {
+                            putUnit(buf, n, 34)
+                            n = n + 1
+                            i = i + 1
+                        } else {
+                            quoted = !quoted
+                            i = i + 1
+                        }
+                    } else {
+                        var k = 0
+                        while (k < bs) {
+                            putUnit(buf, n, 92)
+                            n = n + 1
+                            k = k + 1
+                        }
+                    }
+                } else if (!quoted && isBlank(c)) {
+                    break
+                } else {
+                    putUnit(buf, n, c)
+                    n = n + 1
+                    i = i + 1
+                }
+            }
+            out.push(wideToStr(buf, n))
+        }
     }
 }
 
@@ -2006,7 +2078,7 @@ fn abiProcInWrite(h: *int, bytes: *int) -> int {
                 done = true
             }
             if (!done) {
-                putRawByte(one, 0, boxBits(e) & 255)
+                putRawByte(one, 0, abiUnboxI64(e) & 255)
                 pW[0] = 0
                 var ok = dword(win_write_file(inner[PROC_HIN], one, 1, pW, 0)) != 0
                 var wroteOne = ok && dword(pW[0]) > 0

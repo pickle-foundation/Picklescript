@@ -615,6 +615,10 @@ fn fieldAssign(em: Emitter, span: Span, op: AssignOp, obj: int, fieldTy: Ty, slo
         if (let some(p) = packed) {
             packedId = p
         }
+        if (listIntElem(fieldTy)) {
+            fieldStoreInt(em, obj, slot, packedId)
+            return v
+        }
         var boxed = boxForStore(em, rep, packedId, elemIr(fieldTy))
         var storeId = 0
         if (let some(b) = boxed) {
@@ -656,6 +660,10 @@ fn fieldAssign(em: Emitter, span: Span, op: AssignOp, obj: int, fieldTy: Ty, slo
     var cur = externCallT1(em, rep.unboxSym, [IrTy.Ptr], rep.ir, [raw])
     var dst = temp(em)
     instr(em, IrInstr.BinOp(dst, assignOpcode(op), cur, v))
+    if (listIntElem(fieldTy)) {
+        fieldStoreInt(em, obj, slot, dst)
+        return dst
+    }
     var boxed = boxForStore(em, rep, dst, elemIr(fieldTy))
     var storeId = 0
     if (let some(b) = boxed) {
@@ -671,6 +679,14 @@ fn fieldStore(em: Emitter, obj: int, slot: int, fieldTy: Ty, boxed: int) {
     var idx = intConst(em, slot)
     externCallVoid(em, "pickle_obj_slot_set", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, idx, boxed])
     let _ = fieldTy
+}
+
+/// Store a scalar field through the tagged setter, which keeps `int`/`byte`
+/// values as immediates instead of allocating a box per write. The runtime
+/// falls back to a box outside the immediate window.
+fn fieldStoreInt(em: Emitter, obj: int, slot: int, v: int) {
+    var idx = intConst(em, slot)
+    externCallVoid(em, "pickle_obj_slot_set_int", [IrTy.Ptr, IrTy.Int, IrTy.Int], [obj, idx, v])
 }
 
 fn combineCompound(em: Emitter, span: Span, op: AssignOp, ty: Ty, cur: int, v: int, what: string) -> int? {
@@ -784,7 +800,146 @@ fn staticAssign(em: Emitter, span: Span, op: AssignOp, cid: int, slot: int, fiel
     dst
 }
 
+/// Whether a scalar payload uses the tagged immediate spelling of the class
+/// field and enum slots: `int` and `byte` only. This is the object-layout
+/// predicate, kept separate from list storage.
+fn listIntElem(elem: Ty) -> bool {
+    match (elem) {
+        case Ty.Int -> true
+        case Ty.Byte -> true
+        case _ -> false
+    }
+}
+
+/// Whether a list element type can live in a raw scalar slot: `int`, `byte`,
+/// `bool` and `char` all share the i64 payload, and the runtime now gives each
+/// of them a raw slot spelling.
+fn listRawElem(elem: Ty) -> bool {
+    match (elem) {
+        case Ty.Int -> true
+        case Ty.Byte -> true
+        case Ty.Bool -> true
+        case Ty.Char -> true
+        case _ -> false
+    }
+}
+
+/// The raw-slot store symbol for a scalar element type.
+fn listElemSetSym(elem: Ty) -> string {
+    match (elem) {
+        case Ty.Bool -> "pickle_list_set_bool"
+        case Ty.Char -> "pickle_list_set_char"
+        case _ -> "pickle_list_set_int"
+    }
+}
+
+/// The raw-slot append symbol for a scalar element type.
+fn listElemPushSym(elem: Ty) -> string {
+    match (elem) {
+        case Ty.Bool -> "pickle_list_push_bool"
+        case Ty.Char -> "pickle_list_push_char"
+        case _ -> "pickle_list_push_int"
+    }
+}
+
+/// The scalar fill symbol for a scalar element type.
+fn listElemFillSym(elem: Ty) -> string {
+    match (elem) {
+        case Ty.Bool -> "pickle_list_fill_bool"
+        case Ty.Char -> "pickle_list_fill_char"
+        case _ -> "pickle_list_fill_int"
+    }
+}
+
+/// The IR type the scalar store/append symbol takes.
+fn listElemValueIr(elem: Ty) -> IrTy {
+    match (elem) {
+        case Ty.Bool -> IrTy.Bool
+        case Ty.Char -> IrTy.Char
+        case _ -> IrTy.Int
+    }
+}
+
+/// The raw-slot read symbol for an element type whose storage is scalar.
+/// Returns `none` for pointer elements.
+fn listElemGetSym(elem: Ty) -> string? {
+    match (elem) {
+        case Ty.Int -> "pickle_list_get_int"
+        case Ty.Byte -> "pickle_list_get_int"
+        case Ty.Bool -> "pickle_list_get_bool"
+        case Ty.Char -> "pickle_list_get_char"
+        case _ -> none
+    }
+}
+
+/// The IR type `listElemGetSym` returns.
+fn listElemGetIr(elem: Ty) -> IrTy {
+    match (elem) {
+        case Ty.Bool -> IrTy.Bool
+        case Ty.Char -> IrTy.Char
+        case _ -> IrTy.Int
+    }
+}
+
+/// The scalar-kind tag stored in a raw list's capacity word: 0 int/byte,
+/// 1 bool, 2 char. Mirrors `runtime.abi_list`'s `KIND_*`.
+fn listElemKind(elem: Ty) -> int {
+    match (elem) {
+        case Ty.Bool -> 1
+        case Ty.Char -> 2
+        case _ -> 0
+    }
+}
+
+/// Create a list with the storage the element type wants: raw scalar slots for
+/// int/byte/bool/char, the ordinary pointer/tagged list otherwise.
+fn listNewForElem(em: Emitter, cap: int, elem: Ty) -> int {
+    if (listRawElem(elem)) {
+        let kind = intConst(em, listElemKind(elem))
+        return externCallT1(em, "pickle_list_new_raw", [IrTy.Int, IrTy.Int], IrTy.Ptr, [cap, kind])
+    }
+    externCallT1(em, "pickle_list_new", [IrTy.Int], IrTy.Ptr, [cap])
+}
+
+/// Read element `idx` of a list with static element type `elem`. Scalar
+/// elements use the raw read symbol; every other family keeps the generic get
+/// plus its unbox, exactly as before.
+fn listElemGetTemp(em: Emitter, obj: int, idx: int, elem: Ty, span: Span) -> int? {
+    if (let some(sym) = listElemGetSym(elem)) {
+        return externCallT1(em, sym, [IrTy.Ptr, IrTy.Int], listElemGetIr(elem), [obj, idx])
+    }
+    var rp = elemRep(em, elem, span)
+    if (let some(rep) = rp) {
+        var raw = externCallT1(em, "pickle_list_get", [IrTy.Ptr, IrTy.Int], IrTy.Ptr, [obj, idx])
+        if (rep.isPtr) {
+            return raw
+        }
+        return externCallT1(em, rep.unboxSym, [IrTy.Ptr], rep.ir, [raw])
+    }
+    none
+}
+
+/// Convert one raw list slot of element representation `src` into the boxed
+/// pointer form a pointer-representation destination expects. A scalar source
+/// is unboxed and re-boxed so the result carries its class id; a pointer
+/// source passes through unchanged. Tagged scalar slots are compact and
+/// deliberately not class-bearing, so they cannot be stored where a union or
+/// other pointer-typed slot will later inspect the class.
+fn listSlotAsPtr(em: Emitter, src: ElemRep, raw: int) -> int {
+    if (src.isPtr) {
+        return raw
+    }
+    var v = externCallT1(em, src.unboxSym, [IrTy.Ptr], src.ir, [raw])
+    externCallT1(em, src.boxSym, [src.ir], IrTy.Ptr, [v])
+}
+
 fn listStore(em: Emitter, obj: int, idx: int, rep: ElemRep, elem: Ty, v: int, span: Span) -> int? {
+    if (listRawElem(elem)) {
+        var sym = listElemSetSym(elem)
+        var vty = listElemValueIr(elem)
+        externCallVoid(em, sym, [IrTy.Ptr, IrTy.Int, vty], [obj, idx, v])
+        return 0
+    }
     var boxO = elemStoreValue(em, span, v, elem, rep)
     if (let none = boxO) {
         return none
@@ -2368,9 +2523,8 @@ fn closureObj(em: Emitter, e: Expr, fid: int, captures: List<Capture>) -> int? {
     var obj = externCallT1(em, "pickle_class_new", [IrTy.Int, IrTy.Int], IrTy.Ptr, [cidT, nT])
     var addr = temp(em)
     instr(em, IrInstr.Const(addr, IrConst.FuncAddr(fid)))
-    var boxed = externCallT1(em, "pickle_box_i64", [IrTy.Int], IrTy.Ptr, [addr])
     var zero = intConst(em, 0)
-    externCallVoid(em, "pickle_obj_slot_set", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, zero, boxed])
+    externCallVoid(em, "pickle_obj_slot_set_int", [IrTy.Ptr, IrTy.Int, IrTy.Int], [obj, zero, addr])
     var i = 0
     while (i < len(captures)) {
         var cap = captures[i]
@@ -2399,15 +2553,19 @@ fn closureObj(em: Emitter, e: Expr, fid: int, captures: List<Capture>) -> int? {
         } else {
             return none
         }
-        var boxed2 = 0
-        var bf = boxForStore(em, rep, packed, elemIr(cap.ty))
-        if (let some(b) = bf) {
-            boxed2 = b
-        } else {
-            return none
-        }
         var idx = intConst(em, 1 + i)
-        externCallVoid(em, "pickle_obj_slot_set", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, idx, boxed2])
+        if (listIntElem(cap.ty)) {
+            externCallVoid(em, "pickle_obj_slot_set_int", [IrTy.Ptr, IrTy.Int, IrTy.Int], [obj, idx, packed])
+        } else {
+            var boxed2 = 0
+            var bf = boxForStore(em, rep, packed, elemIr(cap.ty))
+            if (let some(b) = bf) {
+                boxed2 = b
+            } else {
+                return none
+            }
+            externCallVoid(em, "pickle_obj_slot_set", [IrTy.Ptr, IrTy.Int, IrTy.Ptr], [obj, idx, boxed2])
+        }
         i = i + 1
     }
     obj

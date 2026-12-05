@@ -1,7 +1,7 @@
 module compiler.x64_safepoint_test
 
 import { IrTy, IrConst, IrInstr, IrTerm, IrExtern, IrBlock, IrFunc, IrModule, Callee } from compiler.ir
-import { X64Func, X64Out, x64LowerModule } from compiler.x64
+import { X64Func, X64Out, x64LowerModule, moduleCallsSpawn } from compiler.x64
 import { DiagnosticSink } from compiler.diag
 
 fn mkExtern(sym: string) -> IrExtern {
@@ -11,6 +11,11 @@ fn mkExtern(sym: string) -> IrExtern {
 fn mkFunc(name: string, symbol: string, slots: List<IrTy>, body: List<IrInstr>) -> IrFunc {
     let blocks = [IrBlock(0, body, IrTerm.Return(none))]
     IrFunc(name, symbol, List<IrParam>(), IrTy.Unit, slots, 0, blocks, false, false, List<string>())
+}
+
+fn mkFuncRet(name: string, symbol: string, ret: IrTy, slots: List<IrTy>, body: List<IrInstr>, retTemp: int) -> IrFunc {
+    let blocks = [IrBlock(0, body, IrTerm.Return(retTemp))]
+    IrFunc(name, symbol, List<IrParam>(), ret, slots, 0, blocks, false, false, List<string>())
 }
 
 fn mkModule(f: IrFunc, sym: string) -> IrModule {
@@ -79,12 +84,114 @@ fn packedOf(f: X64Func) -> int {
     (90 << 56) | (f.totalK << 32) | f.ncells
 }
 
+fn mkModuleOf(funcs: List<IrFunc>, externs: List<IrExtern>) -> IrModule {
+    var bn = {"s": 0}
+    bn.remove("s")
+    var ss = [[0]]
+    ss.pop()
+    IrModule(funcs, externs, bn, ss, List<IrGlobal>())
+}
+
+/// Three functions in one image: `main` calls `helper`, `helper` calls the
+/// spawn extern, and `idle` loops on its own without ever calling spawn.
+fn mkSpawnModule() -> IrModule {
+    var fs = List<IrFunc>()
+    fs.push(IrFunc("main", "main_fn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, [IrInstr.Call(none, Callee.Func(1), List<int>()), IrInstr.Call(none, Callee.Func(2), List<int>())], IrTerm.Branch(0))], false, false, List<string>()))
+    fs.push(IrFunc("helper", "helper_fn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, [IrInstr.Call(none, Callee.Extern(0), List<int>())], IrTerm.Branch(0))], false, false, List<string>()))
+    fs.push(IrFunc("idle", "idle_fn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, List<IrInstr>(), IrTerm.Branch(0))], false, false, List<string>()))
+    mkModuleOf(fs, [mkExtern("pickle_thread_spawn")])
+}
+
+/// The same three-function image with no spawn call anywhere.
+fn mkQuietModule() -> IrModule {
+    var fs = List<IrFunc>()
+    fs.push(IrFunc("main", "main_fn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, [IrInstr.Call(none, Callee.Func(1), List<int>()), IrInstr.Call(none, Callee.Func(2), List<int>())], IrTerm.Branch(0))], false, false, List<string>()))
+    fs.push(IrFunc("helper", "helper_fn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, List<IrInstr>(), IrTerm.Branch(0))], false, false, List<string>()))
+    fs.push(IrFunc("idle", "idle_fn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, List<IrInstr>(), IrTerm.Branch(0))], false, false, List<string>()))
+    mkModuleOf(fs, List<IrExtern>())
+}
+
+/// The prelude shape: the image defines `pickle_thread_spawn` but never calls
+/// it. A definition is not a use, so this image stays single-threaded.
+fn mkDefinitionOnlyModule() -> IrModule {
+    var fs = List<IrFunc>()
+    fs.push(IrFunc("main", "main_fn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, List<IrInstr>(), IrTerm.Branch(0))], false, false, List<string>()))
+    fs.push(IrFunc("spawn", "pickle_thread_spawn", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0,
+        [IrBlock(0, List<IrInstr>(), IrTerm.Return(none))], false, false, List<string>()))
+    mkModuleOf(fs, List<IrExtern>())
+}
+
+fn loweredFunc(out: X64Out, sym: string) -> X64Func {
+    for (f in out.funcs) {
+        if (f.symbol == sym) {
+            return f
+        }
+    }
+    X64Func("missing", List<int>(), List<Reloc>(), 0, 0)
+}
+
+describe("safepoint spawn gate", {
+    test("only an actual spawn call makes an image spawn-capable", {
+        expect(moduleCallsSpawn(mkSpawnModule())).toBe(true)
+        expect(moduleCallsSpawn(mkQuietModule())).toBe(false)
+        expect(moduleCallsSpawn(mkDefinitionOnlyModule())).toBe(false)
+    })
+
+    test("a spawn call polls every loop in the image", {
+        // The gate is deliberately module-wide. `idle_fn` never calls spawn,
+        // but a worker created by `helper_fn` can run it while the collector
+        // waits, so it must park at its own loop header too.
+        match (x64LowerModule(mkSpawnModule(), DiagnosticSink(), false)) {
+            case none -> {
+                expect(false).toBe(true)
+            }
+            case some(o) -> {
+                expect(countSym(loweredFunc(o, "main_fn"), "pickle_gc_poll")).toBe(1)
+                expect(countSym(loweredFunc(o, "helper_fn"), "pickle_gc_poll")).toBe(1)
+                expect(countSym(loweredFunc(o, "idle_fn"), "pickle_gc_poll")).toBe(1)
+            }
+        }
+    })
+
+    test("a quiet image keeps the original loop shape", {
+        match (x64LowerModule(mkQuietModule(), DiagnosticSink(), false)) {
+            case none -> {
+                expect(false).toBe(true)
+            }
+            case some(o) -> {
+                expect(countSym(loweredFunc(o, "main_fn"), "pickle_gc_poll")).toBe(0)
+                expect(countSym(loweredFunc(o, "helper_fn"), "pickle_gc_poll")).toBe(0)
+                expect(countSym(loweredFunc(o, "idle_fn"), "pickle_gc_poll")).toBe(0)
+                let quiet = loweredFunc(o, "idle_fn")
+                match (x64LowerModule(mkSpawnModule(), DiagnosticSink(), false)) {
+                    case none -> {
+                        expect(false).toBe(true)
+                    }
+                    case some(p) -> {
+                        expect(len(quiet.bytes) < len(loweredFunc(p, "idle_fn").bytes)).toBe(true)
+                    }
+                }
+            }
+        }
+    })
+})
+
 describe("safepoint ABI shape", {
     test("gc site roots its cells and stamps the frame", {
         let slots = [IrTy.Str]
-        let body = [IrInstr.Call(none, Callee.Extern(0), List<int>())]
-        let f = lowerOne(mkFunc("f", "call_ext", slots, body), "pickle_support_tick")
-        expect(f.ncells).toBe(1)
+        // The slot is read after the collecting call and the loaded value is
+        // returned, so the slot home is live across the call and the frame
+        // must root it.
+        let body = [IrInstr.Call(none, Callee.Extern(0), List<int>()), IrInstr.LoadSlot(1, 0)]
+        let f = lowerOne(mkFuncRet("f", "call_ext", IrTy.Str, slots, body, 1), "pickle_support_tick")
+        expect(f.ncells).toBe(2)
         expect(countSym(f, "pickle_shadow_push")).toBe(1)
         expect(countSym(f, "pickle_shadow_pop")).toBe(1)
         expect(f.relocs[0].sym).toBe("pickle_shadow_push")

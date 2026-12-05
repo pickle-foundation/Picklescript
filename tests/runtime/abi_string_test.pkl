@@ -1,6 +1,7 @@
 module runtime.abi_string_test
 
-import { wordsFor, abiStrLen, abiStrConcat, abiStrCmp, abiStrGet, abiStrSet, abiStrFromBool, abiStrFromByte, abiStrFromChar, abiStrToBytes, abiStrFromList, abiStrStartsWith, abiStrEndsWith, abiStrStripPrefix, abiStrStripSuffix, abiStrIndexOf, abiStrLastIndexOf, abiStrCount, abiStrTrim, abiStrTrimStart, abiStrTrimEnd, abiStrSplitLines, abiStrSplitWhitespace, abiStrToUpper, abiStrToLower, abiStrSubstring, abiStrSplit, abiStrReplace, abiStrReplaceFirst, abiStrChars, abiStrRepeat, abiStrPadStart, abiStrPadEnd, abiStrFormat, abiListJoin, isScalar, utf8Len, leadByte, abiStrFromI64, newStr, newStrCap, maskStrTail, byteInto, abiStrAppendOwned, abiStrAppendTwo, strSubFast, shortInternWord } from runtime.abi_string
+import { wordsFor, abiStrLen, abiStrConcat, abiStrCmp, abiStrGet, abiStrSet, abiStrFromBool, abiStrFromByte, abiStrFromChar, abiStrToBytes, abiStrFromList, abiStrStartsWith, abiStrEndsWith, abiStrStripPrefix, abiStrStripSuffix, abiStrIndexOf, abiStrLastIndexOf, abiStrCount, abiStrTrim, abiStrTrimStart, abiStrTrimEnd, abiStrSplitLines, abiStrSplitWhitespace, abiStrToUpper, abiStrToLower, abiStrSubstring, abiStrSplit, abiStrReplace, abiStrReplaceFirst, abiStrChars, abiStrRepeat, abiStrPadStart, abiStrPadEnd, abiStrFormat, abiListJoin, isScalar, utf8Len, leadByte, abiStrFromI64, newStr, newStrRaw, newStrCap, maskStrTail, byteInto, abiStrAppendOwned, abiStrAppendTwo, strSubFast, shortInternWord, abiStrData, abiStrFromCstr, abiStrToCstr, rawByteAt } from runtime.abi_string
+import { abiRawFree } from runtime.abi_raw
 import { abiListNew, abiListLen, abiListGet, abiListPush } from runtime.abi_list
 import { abiBoxI64, abiUnboxI64 } from runtime.abi_box
 import { keyHash } from runtime.abi_map
@@ -33,17 +34,60 @@ fn bytes4(a: int, b: int, c: int, d: int) -> *int {
 }
 
 test fn wordsFor_rounds_up_to_whole_words() {
-    expect(wordsFor(0)).toBe(4)
+    expect(wordsFor(0)).toBe(5)
     expect(wordsFor(1)).toBe(5)
-    expect(wordsFor(8)).toBe(5)
+    expect(wordsFor(8)).toBe(6)
     expect(wordsFor(9)).toBe(6)
 }
 
-test fn wordsFor_always_reserves_header_and_len() {
-    // 3 header words plus the length word, so even a 0-byte string has a
-    // payload slot to zero.
-    expect(wordsFor(0)).toBe(4)
-    expect(wordsFor(32)).toBe(8)
+test fn wordsFor_always_reserves_header_len_and_terminator() {
+    // 3 header words, the length word, and at least one payload word. Exact
+    // multiples of 8 get one more word so `payload[len]` is a readable zero.
+    expect(wordsFor(0)).toBe(5)
+    expect(wordsFor(16)).toBe(7)
+    expect(wordsFor(32)).toBe(9)
+}
+
+fn expectTerminated(s: *int, n: int) {
+    expect(abiStrLen(s)).toBe(n)
+    unsafe {
+        // A multiple of 8 needs a whole extra payload word; any other length
+        // needs at least the one byte at `n`. This also proves the read below
+        // stays inside the block instead of relying on the next allocation
+        // happening to start with a zero.
+        let cap = s[2] & (0 - 8)
+        if ((n & 7) == 0) {
+            expect(cap >= 32 + n + 8).toBe(true)
+        } else {
+            expect(cap >= 32 + n + 1).toBe(true)
+        }
+    }
+    expect(rawByteAt(abiStrData(s), n)).toBe(0)
+}
+
+test fn every_constructor_terminates_a_multiple_of_eight() {
+    expectTerminated(newStr(0), 0)
+    expectTerminated(newStr(8), 8)
+    expectTerminated(newStr(16), 16)
+    expectTerminated(newStrRaw(0), 0)
+    expectTerminated(newStrRaw(8), 8)
+    expectTerminated(newStrRaw(16), 16)
+    let capped = newStrCap(8, 12)
+    maskStrTail(capped, 8)
+    expectTerminated(capped, 8)
+    expectTerminated(shortInternWord(0x3132333435363738, 8), 8)
+    expectTerminated(abiStrConcat(bytes4(97, 98, 99, 100), bytes4(101, 102, 103, 104)), 8)
+    let grown = abiStrConcat(bytes4(97, 98, 99, 100), abiStrRepeat(bytes1(32), 0))
+    expectTerminated(abiStrAppendOwned(grown, bytes4(101, 102, 103, 104)), 8)
+    let two = abiStrConcat(bytes2(97, 98), abiStrRepeat(bytes1(32), 0))
+    expectTerminated(abiStrAppendTwo(two, bytes3(99, 100, 101), bytes3(102, 103, 104)), 8)
+    expectTerminated(abiStrRepeat(bytes1(97), 8), 8)
+    expectTerminated(abiStrFromI64(12345678), 8)
+    let eight = abiStrConcat(bytes4(97, 98, 99, 100), bytes4(101, 102, 103, 104))
+    expectTerminated(abiStrSubstring(eight, 0, 8), 8)
+    expectTerminated(abiStrReplace(eight, bytes1(97), bytes2(65, 65)), 9)
+    expectTerminated(abiStrToUpper(eight), 8)
+    expectTerminated(abiStrToLower(eight), 8)
 }
 
 test fn str_get_reads_bytes_by_index() {
@@ -1282,8 +1326,11 @@ test fn append_owned_handles_self_append_and_masks_the_tail() {
 /// A tight buffer must grow geometrically, and the grown buffer must then be
 /// reusable in place.
 test fn append_owned_grows_and_then_reuses_the_new_capacity() {
+    // An eight-byte result still owns a terminator word, so a nominal capacity
+    // of eight has sixteen payload bytes. Nine appended bytes exceed that and
+    // force a fresh block; the grown block then absorbs the next byte in place.
     let a = makeCapString(8, 1, 8)
-    let b = makeCapString(2, 80, 2)
+    let b = makeCapString(9, 80, 9)
     let want = abiStrConcat(makeCapString(8, 1, 8), b)
     let r = abiStrAppendOwned(a, b)
     expect((r as int) == (a as int)).toBe(false)
@@ -1294,8 +1341,8 @@ test fn append_owned_grows_and_then_reuses_the_new_capacity() {
     }
     let r2 = abiStrAppendOwned(r, bytes1(33))
     expect((r2 as int) == (r as int)).toBe(true)
-    expect(abiStrLen(r2)).toBe(11)
-    expect(abiStrGet(r2, 10)).toBe(33)
+    expect(abiStrLen(r2)).toBe(18)
+    expect(abiStrGet(r2, 17)).toBe(33)
 }
 
 /// Shared (interned) and non-heap (static descriptor style) strings must be
@@ -1433,8 +1480,10 @@ test fn append_two_copies_a_shared_first() {
 /// After the copy path the new buffer must be reusable in place, and the second
 /// fused append must not need another allocation.
 test fn append_two_grows_then_reuses_the_new_capacity() {
+    // The terminator word gives the eight-byte buffer sixteen payload bytes,
+    // so appending b's nine bytes plus c's one must force a fresh block.
     let a = makeCapString(8, 1, 8)
-    let b = makeCapString(2, 80, 2)
+    let b = makeCapString(9, 80, 9)
     let c = bytes1(33)
     let want = abiStrAppendOwned(abiStrAppendOwned(makeCapString(8, 1, 8), b), c)
     let r = abiStrAppendTwo(a, b, c)
@@ -1442,9 +1491,33 @@ test fn append_two_grows_then_reuses_the_new_capacity() {
     expectSameBytes(r, want)
     let r2 = abiStrAppendTwo(r, bytes1(63), bytes1(33))
     expect((r2 as int) == (r as int)).toBe(true)
-    expect(abiStrLen(r2)).toBe(13)
-    expect(abiStrGet(r2, 11)).toBe(63)
-    expect(abiStrGet(r2, 12)).toBe(33)
+    expect(abiStrLen(r2)).toBe(20)
+    expect(abiStrGet(r2, 18)).toBe(63)
+    expect(abiStrGet(r2, 19)).toBe(33)
+}
+
+test fn append_two_grows_at_the_terminator_boundary() {
+    // len(a) + len(b) + len(c) == 16 exactly fills the capacity payload, but
+    // the terminator needs byte 16, so this must copy instead of appending.
+    let a = makeCapString(8, 1, 8)
+    let b = makeCapString(4, 80, 4)
+    let c = makeCapString(4, 90, 4)
+    let r = abiStrAppendTwo(a, b, c)
+    expect((r as int) == (a as int)).toBe(false)
+    expectTerminated(r, 16)
+}
+
+test fn append_two_zeroes_the_terminator_word_in_place() {
+    // len 4 with a 48-byte block leaves the terminator word in the spare
+    // payload. Poison it first so the check cannot pass on an allocator that
+    // happens to hand back zeroed memory.
+    let a = makeCapString(4, 1, 8)
+    unsafe {
+        a[5] = 0x0102030405060708
+    }
+    let r = abiStrAppendTwo(a, bytes3(33, 34, 35), bytes1(36))
+    expect((r as int) == (a as int)).toBe(true)
+    expectTerminated(r, 8)
 }
 
 /// The splitter is differential-tested against an independent per-byte
@@ -1679,4 +1752,57 @@ test fn intern_word_stays_consistent_across_table_growth() {
             i = i + 1
         }
     }
+}
+
+/// The export entry conversion: a borrowed NUL-terminated C string becomes a
+/// fresh managed string, and NULL reads as empty.
+test fn str_from_cstr_copies_bytes_and_maps_null_to_empty() {
+    let s = newStr(5)
+    byteInto(s, 0, 104)
+    byteInto(s, 1, 101)
+    byteInto(s, 2, 108)
+    byteInto(s, 3, 108)
+    byteInto(s, 4, 111)
+    let copied = abiStrFromCstr(abiStrData(s))
+    expect(abiStrLen(copied)).toBe(5)
+    expect(abiStrCmp(copied, s)).toBe(0)
+    // The copy is independent of the source payload.
+    expect((copied as int) != (s as int)).toBe(true)
+    let empty = abiStrFromCstr(0 as *int)
+    expect(abiStrLen(empty)).toBe(0)
+    let zero = abiStrFromCstr(abiStrData(newStr(0)))
+    expect(abiStrLen(zero)).toBe(0)
+}
+
+/// The export return conversion: a managed string becomes a NUL-terminated
+/// buffer on the raw heap that the host releases with `pickle_free`. A length
+/// that is not a whole number of words still terminates inside the block.
+test fn str_to_cstr_writes_nul_terminated_bytes() {
+    let s = newStr(13)
+    var i = 0
+    while (i < 13) {
+        byteInto(s, i, 97 + (i & 7))
+        i = i + 1
+    }
+    let p = abiStrToCstr(s)
+    i = 0
+    while (i < 13) {
+        expect(rawByteAt(p, i)).toBe(97 + (i & 7))
+        i = i + 1
+    }
+    // The terminator and the rest of the allocated block stay zero.
+    expect(rawByteAt(p, 13)).toBe(0)
+    expect(rawByteAt(p, 15)).toBe(0)
+    let round = abiStrFromCstr(p)
+    expect(abiStrCmp(round, s)).toBe(0)
+    abiRawFree(p as int)
+    let nullRaw = abiStrToCstr(0 as *int)
+    expect(nullRaw as int).toBe(0)
+}
+
+test fn str_to_cstr_of_empty_is_one_zeroed_word() {
+    let p = abiStrToCstr(newStr(0))
+    expect(rawByteAt(p, 0)).toBe(0)
+    expect(rawByteAt(p, 7)).toBe(0)
+    abiRawFree(p as int)
 }

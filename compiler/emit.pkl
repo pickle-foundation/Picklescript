@@ -21,6 +21,7 @@ import * from compiler.emitutil
 import * from compiler.emittypes
 import * from compiler.emitcore
 import * from compiler.emitbody
+import { externId } from compiler.emitprim
 
 class EmitOut {
     var ir: IrModule
@@ -71,6 +72,12 @@ fn exportBodyIndex(m: IrModule, symbol: string) -> int {
 /// handler could run. The wrapper is the only entry point that turns a pending
 /// throw into the fatal report; internal calls still go to the body and
 /// propagate the flag normally.
+///
+/// A `string` parameter crosses as a borrowed `const char*` and is copied into
+/// a managed string before the body runs. A `string` return is copied into a
+/// raw heap buffer and returned as `char*`; the host releases it with
+/// `pickle_free`. When at least one export returns a string, this pass adds
+/// that free as a synthetic export in the same artifact.
 fn addExportWrappers(em: Emitter) {
     if (len(em.exports) == 0) {
         return
@@ -79,42 +86,103 @@ fn addExportWrappers(em: Emitter) {
     for (f in em.irModule.funcs) {
         taken[irFuncSymbol(f)] = true
     }
-    for (e in em.exports) {
-        let bodyId = exportBodyIndex(em.irModule, e.symbol)
-        if (bodyId < 0) {
-            continue
-        }
-        let body = em.irModule.funcs[bodyId]
-        var sym = "pkl_export_" + e.name
-        var n = 2
-        while (taken.has(sym)) {
-            sym = "pkl_export_" + e.name + "_" + str(n)
-            n = n + 1
-        }
-        taken[sym] = true
-        var params = List<IrParam>()
-        var slots = List<IrTy>()
-        var args = List<int>()
-        var instrs = List<IrInstr>()
-        var i = 0
-        while (i < len(body.params)) {
-            params.push(IrParam(body.params[i].name, body.params[i].ty))
-            slots.push(body.params[i].ty)
-            instrs.push(IrInstr.LoadSlot(i, i))
-            args.push(i)
-            i = i + 1
-        }
-        var blocks = List<IrBlock>()
-        if (body.ret == IrTy.Unit) {
-            instrs.push(IrInstr.Call(none, Callee.Func(bodyId), args))
-            blocks.push(IrBlock(0, instrs, IrTerm.Return(none)))
-        } else {
-            instrs.push(IrInstr.Call(len(params), Callee.Func(bodyId), args))
-            blocks.push(IrBlock(0, instrs, IrTerm.Return(len(params))))
-        }
-        em.irModule.funcs.push(IrFunc(e.name + "__export", sym, params, body.ret, slots, 0, blocks, false, false, List<string>()))
-        e.symbol = sym
+    var i = 0
+    while (i < len(em.exports)) {
+        addExportWrapper(em, em.exports[i], taken)
+        i = i + 1
     }
+    var needsFree = false
+    for (e in em.exports) {
+        if (e.ret == IrTy.Str) {
+            needsFree = true
+        }
+    }
+    if (needsFree) {
+        let freeExport = IrExport("pickle_free", "pickle_free", [IrTy.Ptr], IrTy.Unit)
+        addExportWrapper(em, freeExport, taken)
+        em.exports.push(freeExport)
+    }
+}
+
+/// The host-visible type of one exported body parameter. A string crosses as
+/// a raw pointer because its C representation has no Pickle header; every
+/// other type crosses at its IR type (a `byte` stays a widened int and the
+/// backend masks it on entry).
+fn exportHostTy(abi: IrTy, inner: IrTy) -> IrTy {
+    match (abi) {
+        case IrTy.Str -> IrTy.Ptr
+        case _ -> inner
+    }
+}
+
+/// Wrap one export. `e.symbol` names the ordinary body; after this call it
+/// names the wrapper, which is what the export table and the generated
+/// interface both describe.
+fn addExportWrapper(em: Emitter, e: IrExport, taken: Map<string, bool>) {
+    let bodyId = exportBodyIndex(em.irModule, e.symbol)
+    if (bodyId < 0) {
+        return
+    }
+    let body = em.irModule.funcs[bodyId]
+    var sym = "pkl_export_" + e.name
+    var n = 2
+    while (taken.has(sym)) {
+        sym = "pkl_export_" + e.name + "_" + str(n)
+        n = n + 1
+    }
+    taken[sym] = true
+    var params = List<IrParam>()
+    var slots = List<IrTy>()
+    var args = List<int>()
+    var instrs = List<IrInstr>()
+    var next = 0
+    var i = 0
+    while (i < len(body.params)) {
+        var hostTy = body.params[i].ty
+        var isStr = false
+        if (i < len(e.params) && e.params[i] == IrTy.Str) {
+            hostTy = exportHostTy(e.params[i], body.params[i].ty)
+            isStr = true
+        }
+        params.push(IrParam(body.params[i].name, hostTy))
+        slots.push(hostTy)
+        instrs.push(IrInstr.LoadSlot(next, i))
+        var arg = next
+        next = next + 1
+        if (isStr) {
+            let converted = next
+            next = next + 1
+            let fromCstr = externId(em, "pickle_str_from_cstr", [IrTy.Ptr], IrTy.Str)
+            instrs.push(IrInstr.Call(converted, Callee.Extern(fromCstr), [arg]))
+            arg = converted
+        }
+        args.push(arg)
+        i = i + 1
+    }
+    var blocks = List<IrBlock>()
+    if (body.ret == IrTy.Unit) {
+        instrs.push(IrInstr.Call(none, Callee.Func(bodyId), args))
+        blocks.push(IrBlock(0, instrs, IrTerm.Return(none)))
+        em.irModule.funcs.push(IrFunc(e.name + "__export", sym, params, IrTy.Unit, slots, 0, blocks, false, false, List<string>()))
+        e.symbol = sym
+        return
+    }
+    let result = next
+    next = next + 1
+    instrs.push(IrInstr.Call(result, Callee.Func(bodyId), args))
+    if (e.ret == IrTy.Str) {
+        let raw = next
+        next = next + 1
+        let toCstr = externId(em, "pickle_str_to_cstr", [IrTy.Str], IrTy.Ptr)
+        instrs.push(IrInstr.Call(raw, Callee.Extern(toCstr), [result]))
+        blocks.push(IrBlock(0, instrs, IrTerm.Return(raw)))
+        em.irModule.funcs.push(IrFunc(e.name + "__export", sym, params, IrTy.Ptr, slots, 0, blocks, false, false, List<string>()))
+        e.symbol = sym
+        return
+    }
+    blocks.push(IrBlock(0, instrs, IrTerm.Return(result)))
+    em.irModule.funcs.push(IrFunc(e.name + "__export", sym, params, body.ret, slots, 0, blocks, false, false, List<string>()))
+    e.symbol = sym
 }
 
 /// Lower `prog` to pickle IR with the Â§17.1 split-link options, or `None`

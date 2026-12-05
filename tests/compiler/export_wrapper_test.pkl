@@ -3,6 +3,8 @@ module compiler.export_wrapper_test
 import { DiagnosticSink } from compiler.diag
 import { frontend } from compiler.front
 import { EmitOut, emitIrEx } from compiler.emit
+import { Callee, IrInstr, IrTerm, IrTy } from compiler.ir
+import { irTyTag } from compiler.emitutil
 import { X64Func, x64LowerModuleEx } from compiler.x64
 import { arm64LowerModuleEx } from compiler.arm64
 
@@ -38,14 +40,35 @@ fn hasUncaughtReloc(f: X64Func) -> bool {
     false
 }
 
+fn externSymbolOf(out: EmitOut, ins: IrInstr) -> string {
+    match (ins) {
+        case IrInstr.Call(_, Callee.Extern(id), _) -> out.ir.externs[id].symbol
+        case _ -> ""
+    }
+}
+
+fn funcSymbolOf(out: EmitOut, ins: IrInstr) -> string {
+    match (ins) {
+        case IrInstr.Call(_, Callee.Func(id), _) -> out.ir.funcs[id].symbol
+        case _ -> ""
+    }
+}
+
 fn checkWrapper(out: EmitOut, arch: string) {
     var exportSymbol = ""
+    var freeExport = false
     for (e in out.exports) {
         if (e.name == "add") {
             exportSymbol = e.symbol
         }
+        if (e.name == "pickle_free") {
+            freeExport = true
+        }
     }
     expect(exportSymbol).toBe("pkl_export_add")
+    // A scalar-only library has no string return, so it must not grow a free
+    // export that was never in its interface before ABI v2.
+    expect(freeExport).toBe(false)
     let diags = DiagnosticSink()
     var lowered = false
     if (arch == "x64") {
@@ -108,5 +131,173 @@ test fn arm64_export_wrapper_is_the_only_fatal_entry() {
     match (emitAdd()) {
         case some(out) -> checkWrapper(out, "arm64")
         case none -> assert(false, "export wrapper emit failed")
+    }
+}
+
+/// Emit a library that carries a string in, a string out, a raw pointer, and
+/// enough exports to require the synthetic `pickle_free`.
+fn emitStringExports() -> EmitOut? {
+    let ob = obrace()
+    let cb = cbrace()
+    let source = "module bridge\n\n#[export] fn greet(name: string) -> string " + ob + " name " + cb + "\n\n#[export] fn name_len(s: string) -> int " + ob + " len(s) " + cb + "\n\n#[export] fn echo_ptr(p: *int) -> *int " + ob + " p " + cb
+    let diags = DiagnosticSink()
+    if (let some(loaded) = frontend("tests/compiler/export_wrapper_test.pkl", source, diags)) {
+        return emitIrEx(loaded.program, loaded.resolved, diags, 0, "pkl_library_setup", List<string>())
+    }
+    none
+}
+
+fn checkStringWrappers(out: EmitOut) {
+    var greetExport = false
+    var freeExport = false
+    var echoExport = false
+    for (e in out.exports) {
+        if (e.name == "greet") {
+            expect(e.symbol).toBe("pkl_export_greet")
+            expect(irTyTag(e.ret)).toBe(irTyTag(IrTy.Str))
+            greetExport = true
+        }
+        if (e.name == "pickle_free") {
+            expect(e.symbol).toBe("pkl_export_pickle_free")
+            expect(len(e.params)).toBe(1)
+            expect(irTyTag(e.params[0])).toBe(irTyTag(IrTy.Ptr))
+            expect(irTyTag(e.ret)).toBe(irTyTag(IrTy.Unit))
+            freeExport = true
+        }
+        if (e.name == "echo_ptr") {
+            expect(irTyTag(e.ret)).toBe(irTyTag(IrTy.Ptr))
+            echoExport = true
+        }
+    }
+    expect(greetExport && freeExport && echoExport).toBe(true)
+
+    var greetId = -1
+    var freeId = -1
+    var i = 0
+    while (i < len(out.ir.funcs)) {
+        if (out.ir.funcs[i].symbol == "pkl_export_greet") {
+            greetId = i
+        }
+        if (out.ir.funcs[i].symbol == "pkl_export_pickle_free") {
+            freeId = i
+        }
+        i = i + 1
+    }
+    expect(greetId >= 0).toBe(true)
+    expect(freeId >= 0).toBe(true)
+
+    let g = out.ir.funcs[greetId]
+    // The host sees a pointer for the borrowed input and the owned output.
+    expect(irTyTag(g.ret)).toBe(irTyTag(IrTy.Ptr))
+    expect(len(g.params)).toBe(1)
+    expect(irTyTag(g.params[0].ty)).toBe(irTyTag(IrTy.Ptr))
+    expect(irTyTag(g.slots[0])).toBe(irTyTag(IrTy.Ptr))
+    // Load the host pointer, copy it into a managed string, call the body,
+    // then copy the result out to a raw buffer. Order matters: the copy must
+    // happen before the body reads it, and the raw copy after the body returns.
+    let instrs = g.blocks[0].instrs
+    expect(len(instrs)).toBe(4)
+    match (instrs[0]) {
+        case IrInstr.LoadSlot(d, s) -> {
+            expect(d).toBe(0)
+            expect(s).toBe(0)
+        }
+        case _ -> assert(false, "string wrapper must start by loading the host pointer")
+    }
+    expect(externSymbolOf(out, instrs[1])).toBe("pickle_str_from_cstr")
+    expect(funcSymbolOf(out, instrs[2])).toBe("pkl_greet")
+    expect(externSymbolOf(out, instrs[3])).toBe("pickle_str_to_cstr")
+    match (g.blocks[0].term) {
+        case IrTerm.Return(some(v)) -> expect(v).toBe(3)
+        case _ -> assert(false, "string wrapper must return the raw copy")
+    }
+
+    // The synthetic free wrapper forwards the host pointer to the runtime
+    // body and returns unit.
+    let f = out.ir.funcs[freeId]
+    expect(irTyTag(f.ret)).toBe(irTyTag(IrTy.Unit))
+    expect(len(f.params)).toBe(1)
+    expect(irTyTag(f.params[0].ty)).toBe(irTyTag(IrTy.Ptr))
+
+    let d1 = DiagnosticSink()
+    match (x64LowerModuleEx(out.ir, d1, false, out.exports)) {
+        case some(xout) -> {
+            var found = false
+            for (xf in xout.funcs) {
+                if (xf.symbol == "pkl_export_greet") {
+                    found = true
+                    expect(hasUncaughtReloc(xf)).toBe(true)
+                }
+            }
+            expect(found).toBe(true)
+        }
+        case none -> assert(false, "x64 string wrapper lowering failed")
+    }
+    let d2 = DiagnosticSink()
+    match (arm64LowerModuleEx(out.ir, d2, out.exports)) {
+        case some(aout) -> {
+            var found = false
+            for (xf in aout.funcs) {
+                if (xf.symbol == "pkl_export_greet") {
+                    found = true
+                    expect(hasUncaughtReloc(xf)).toBe(true)
+                }
+            }
+            expect(found).toBe(true)
+        }
+        case none -> assert(false, "arm64 string wrapper lowering failed")
+    }
+}
+
+test fn string_and_pointer_exports_get_conversion_wrappers() {
+    match (emitStringExports()) {
+        case some(out) -> checkStringWrappers(out)
+        case none -> assert(false, "string export wrapper emit failed")
+    }
+}
+
+/// A library that only borrows a string must copy it in but must not gain a
+/// `pickle_free` export, because nothing it returns needs releasing.
+fn emitBorrowOnly() -> EmitOut? {
+    let ob = obrace()
+    let cb = cbrace()
+    let source = "module bridge\n\n#[export] fn name_len(s: string) -> int " + ob + " len(s) " + cb
+    let diags = DiagnosticSink()
+    if (let some(loaded) = frontend("tests/compiler/export_wrapper_test.pkl", source, diags)) {
+        return emitIrEx(loaded.program, loaded.resolved, diags, 0, "pkl_library_setup", List<string>())
+    }
+    none
+}
+
+test fn a_borrowed_string_export_does_not_add_pickle_free() {
+    match (emitBorrowOnly()) {
+        case some(out) -> {
+            var freeExport = false
+            var wrapperId = -1
+            for (e in out.exports) {
+                if (e.name == "pickle_free") {
+                    freeExport = true
+                }
+                if (e.name == "name_len") {
+                    expect(e.symbol).toBe("pkl_export_name_len")
+                    expect(irTyTag(e.ret)).toBe(irTyTag(IrTy.Int))
+                }
+            }
+            expect(freeExport).toBe(false)
+            var i = 0
+            while (i < len(out.ir.funcs)) {
+                if (out.ir.funcs[i].symbol == "pkl_export_name_len") {
+                    wrapperId = i
+                }
+                i = i + 1
+            }
+            expect(wrapperId >= 0).toBe(true)
+            let f = out.ir.funcs[wrapperId]
+            expect(irTyTag(f.ret)).toBe(irTyTag(IrTy.Int))
+            expect(len(f.blocks[0].instrs)).toBe(3)
+            expect(externSymbolOf(out, f.blocks[0].instrs[1])).toBe("pickle_str_from_cstr")
+            expect(funcSymbolOf(out, f.blocks[0].instrs[2])).toBe("pkl_name_len")
+        }
+        case none -> assert(false, "borrow-only export wrapper emit failed")
     }
 }

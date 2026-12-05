@@ -299,13 +299,26 @@ fn abiRawFree(ptr: int) {
     sysHeapFree(ptr)
 }
 
+/// Host-facing free for a buffer a library returned as an export's `char*`.
+///
+/// It is deliberately the same body as `pickle_raw_free`: the buffer came from
+/// `abiRawAlloc`, so the host must release it through the runtime that owns the
+/// raw registry. `NULL` is a no-op, matching the export rule that `pickle_free`
+/// may be called on an empty result without a check.
+#[symbol("pickle_free")]
+fn abiPickleFree(ptr: *int) {
+    abiRawFree(ptr as int)
+}
+
 // ------------------------------------------------------- managed bump arena
-// Managed objects (strings, boxes, lists, maps) are never released by the
-// program: the collector unregisters them and leaves the block alone, and no
-// ABI body calls `free` on one. Their constructors therefore do not need a
-// general-purpose allocator - a bump pointer over large chunks is enough, and
-// it removes the Win32 `HeapAlloc` call (measured 33 ns of the 36 ns an
-// `alloc(int, 4)` costs) from every object creation.
+// Managed objects (strings, boxes, lists, maps) are not freed by the program:
+// the collector unregisters them and hands the block back to this arena. The
+// arena is a bump pointer over large chunks, which removes the Win32
+// `HeapAlloc` call (measured 33 ns of the 36 ns an `alloc(int, 4)` costs) from
+// every object creation, plus a size-class free list so a block the collector
+// released can be handed out again. Without that reuse the process footprint
+// was the total bytes ever allocated, not the live set: a self-host build of
+// the compiler reached 20 GB.
 //
 // The public `alloc`/`free` pair is deliberately untouched: raw allocations a
 // program makes can still be freed, because they still come from `HeapAlloc`.
@@ -318,8 +331,18 @@ fn abiRawFree(ptr: int) {
 const MANAGED_CHUNK: int = 1048576
 const MANAGED_MAX_BUMP: int = 262144
 /// Chunk header in front of the bump area: `[previous chunk, chunk size]`.
-/// `abiManagedRelease` walks this list to recognise arena blocks.
+/// `abiManagedRelease` walks this list to recognise arena blocks. Bit 0 of the
+/// size word marks a process-wide chunk. Per-thread chunks stay unflagged: a
+/// block from one must never enter the shared free buckets, because the owning
+/// thread's bump pointer would hand the same bytes out again.
 const MANAGED_CHUNK_HEADER: int = 16
+const MANAGED_MAIN_FLAG: int = 1
+/// Free-list buckets. Sizes up to 8 KiB get an exact 8-byte bucket, which is
+/// precise for every constructor size and needs no search on reuse; larger
+/// spans share five power-of-two buckets and are matched on their stored size.
+const MANAGED_BIN_LIMIT: int = 8192
+const MANAGED_SMALL_BINS: int = 1024
+const MANAGED_BIN_COUNT: int = 1029
 
 var managedArenaBase: int = 0
 var managedArenaUsed: int = 0
@@ -333,6 +356,10 @@ var managedArenaChunk: int = 0
 /// always a valid chunk base, and the chunk header never changes. Chunks are
 /// never freed, so a hit cannot go stale.
 var managedLastChunk: int = 0
+
+/// Base of the free-list head array, lazily raw-allocated on first use. Heads
+/// are block bases, with the next link in the block's second preamble word.
+var managedFreeHeads: int = 0
 
 /// Zero until a second thread exists. The emitter's inline allocation and
 /// registration fast paths check this word first: zero keeps the original
@@ -409,7 +436,128 @@ fn abiManagedAllocParallel(n: int) -> int {
     }
 }
 
-/// Allocate `size` bytes for a managed object, 8-byte aligned.
+/// Bucket for a byte size. Constructor sizes are multiples of 8, so small
+/// blocks get an exact bucket and large spans share a power-of-two bucket.
+fn managedBinOf(size: int) -> int {
+    if (size <= MANAGED_BIN_LIMIT) {
+        return size / 8 - 1
+    }
+    if (size <= 16384) {
+        return MANAGED_SMALL_BINS
+    }
+    if (size <= 32768) {
+        return MANAGED_SMALL_BINS + 1
+    }
+    if (size <= 65536) {
+        return MANAGED_SMALL_BINS + 2
+    }
+    if (size <= 131072) {
+        return MANAGED_SMALL_BINS + 3
+    }
+    return MANAGED_SMALL_BINS + 4
+}
+
+/// Allocate the head array on first use. This runs inside the allocator, so it
+/// must not recurse: `abiRawAlloc` is the unmanaged heap and never calls back.
+fn managedFreeInit() {
+    if (managedFreeHeads != 0) {
+        return
+    }
+    let raw = abiRawAlloc(MANAGED_BIN_COUNT * 8)
+    var i = 0
+    while (i < MANAGED_BIN_COUNT) {
+        unsafe {
+            (raw as *int)[i] = 0
+        }
+        i = i + 1
+    }
+    managedFreeHeads = raw
+}
+
+fn managedBinHead(bin: int) -> int {
+    unsafe {
+        return (managedFreeHeads as *int)[bin]
+    }
+    return 0
+}
+
+fn managedBinSetHead(bin: int, value: int) {
+    unsafe {
+        (managedFreeHeads as *int)[bin] = value
+    }
+}
+
+/// Push a dead span back onto its size bucket. The caller knows the byte size
+/// from the container's capacity or the object header, so the block needs no
+/// allocation header: its first two words hold the bucket link and the size
+/// while it is free.
+fn managedGive(block: int, size: int) {
+    if (block == 0) {
+        return
+    }
+    var bytes = size
+    if (bytes < 8) {
+        bytes = 8
+    }
+    managedFreeInit()
+    let bin = managedBinOf(bytes)
+    unsafe {
+        (block as *int)[0] = managedBinHead(bin)
+        (block as *int)[1] = bytes
+    }
+    managedBinSetHead(bin, block)
+}
+
+/// Pop a block that can hold `size` bytes, or 0. Exact buckets match on the
+/// first block; the power-of-two buckets can mix sizes, so those walk until a
+/// block is large enough (the common case is the head).
+fn managedTake(size: int) -> int {
+    managedFreeInit()
+    let bin = managedBinOf(size)
+    var head = managedBinHead(bin)
+    if (head == 0) {
+        return 0
+    }
+    var headSize = 0
+    unsafe {
+        headSize = (head as *int)[1]
+    }
+    if (headSize >= size) {
+        var next = 0
+        unsafe {
+            next = (head as *int)[0]
+        }
+        managedBinSetHead(bin, next)
+        return head
+    }
+    var prev = head
+    var cur = 0
+    unsafe {
+        cur = (head as *int)[0]
+    }
+    while (cur != 0) {
+        var curSize = 0
+        unsafe {
+            curSize = (cur as *int)[1]
+        }
+        if (curSize >= size) {
+            var next = 0
+            unsafe {
+                next = (cur as *int)[0]
+                (prev as *int)[0] = next
+            }
+            return cur
+        }
+        prev = cur
+        unsafe {
+            cur = (cur as *int)[0]
+        }
+    }
+    return 0
+}
+
+/// Allocate `size` bytes for a managed object, 8-byte aligned. Reuses a span
+/// the collector or a growing container released before extending the arena.
 fn abiManagedAlloc(size: int) -> int {
     var n = size
     if (n < 8) {
@@ -422,11 +570,32 @@ fn abiManagedAlloc(size: int) -> int {
     if (parallelMode != 0) {
         return abiManagedAllocParallel(n)
     }
+    // Reuse before bumping. The exact buckets below 8 KiB need no size check:
+    // a block in bucket `n/8-1` was freed at exactly that size. Larger spans
+    // share a bucket, so `managedTake` walks for one that fits.
+    if (n <= MANAGED_BIN_LIMIT) {
+        managedFreeInit()
+        let bin = n / 8 - 1
+        let head = managedBinHead(bin)
+        if (head != 0) {
+            var next = 0
+            unsafe {
+                next = (head as *int)[0]
+            }
+            managedBinSetHead(bin, next)
+            return head
+        }
+    } else {
+        let reused = managedTake(n)
+        if (reused != 0) {
+            return reused
+        }
+    }
     if (managedArenaUsed + n > managedArenaCap) {
         var raw = abiRawAlloc(MANAGED_CHUNK)
         unsafe {
             (raw as *int)[0] = managedArenaChunk
-            (raw as *int)[1] = MANAGED_CHUNK
+            (raw as *int)[1] = MANAGED_CHUNK | MANAGED_MAIN_FLAG
         }
         managedArenaChunk = raw
         managedArenaBase = raw + MANAGED_CHUNK_HEADER
@@ -438,11 +607,12 @@ fn abiManagedAlloc(size: int) -> int {
     return addr
 }
 
-/// Release a managed block the collector has proven dead. Arena-backed blocks
-/// stay in their chunk - that memory is not a Heap block, so handing it to
-/// `abiRawFree` would corrupt the process heap. Oversized blocks that went
-/// straight to `abiRawAlloc` are still real allocations and must be freed.
-fn abiManagedRelease(addr: int) {
+/// Release a dead span of `size` bytes back to the arena. The size comes from
+/// the container that owned the span, so no allocation header is needed; that
+/// keeps the block layout identical to the plain bump allocator, including the
+/// seed compiler's inlined allocations during a bootstrap. Blocks too large
+/// for the arena went straight to `abiRawAlloc` and are freed for real.
+fn abiManagedRelease(addr: int, size: int) {
     if (addr == 0) {
         return
     }
@@ -455,7 +625,11 @@ fn abiManagedRelease(addr: int) {
         unsafe {
             csize = (cached as *int)[1]
         }
-        if (addr >= cached && addr < cached + csize) {
+        let span = csize & (0 - 2)
+        if (addr >= cached && addr < cached + span) {
+            if ((csize & MANAGED_MAIN_FLAG) != 0) {
+                managedGive(addr, size)
+            }
             return
         }
     }
@@ -469,14 +643,18 @@ fn abiManagedRelease(addr: int) {
     var chunk = managedArenaChunk
     while (chunk != 0) {
         var next = 0
-        var size = 0
+        var csize = 0
         unsafe {
             next = (chunk as *int)[0]
-            size = (chunk as *int)[1]
+            csize = (chunk as *int)[1]
         }
-        if (addr >= chunk && addr < chunk + size) {
+        let span = csize & (0 - 2)
+        if (addr >= chunk && addr < chunk + span) {
             managedLastChunk = chunk
             rawLockRelease(lockAddr)
+            if ((csize & MANAGED_MAIN_FLAG) != 0) {
+                managedGive(addr, size)
+            }
             return
         }
         chunk = next

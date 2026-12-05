@@ -1,7 +1,7 @@
 module runtime.abi_string
 
 import { abiBoxI64, abiUnboxI64 } from runtime.abi_box
-import { abiListNew, abiListLen, abiListGet, abiListPush } from runtime.abi_list
+import { abiListNew, abiListLen, abiListGet, abiListPush, abiListPushInt } from runtime.abi_list
 import { abiManagedAlloc, MANAGED_MAX_BUMP, managedArenaBase, managedArenaUsed, managedArenaCap, parallelMode } from runtime.abi_raw
 // Per-thread caches: in parallel mode the short-intern and small-`str(int)`
 // tables live on the calling thread's shadow node. The single-threaded path
@@ -35,6 +35,9 @@ import { abiShadowSelfIfRegistered, SHADOW_W_SHORT_TAB, SHADOW_W_SHORT_CAP, SHAD
 /// Layout is the authority in `runtime.layout` and mirrors `runtime/src/layout.rs`:
 /// 24-byte header (`next`, `class_id`/`flags`, `size`), then `len` at word 3
 /// (`STR_LEN_OFF / 8`), then UTF-8 bytes from word 4 (`STR_BYTES_OFF / 8`).
+/// Every allocation and static descriptor reserves one payload word past the
+/// bytes, and `payload[len]` is always zero, so the payload is also a valid C
+/// string when it is handed across the ABI.
 ///
 /// TRAP 1 - `alloc(T, n)` does NOT zero memory, and payload bytes are written
 /// with `|=` for byte-granularity. Every payload word must be zeroed first or
@@ -124,7 +127,11 @@ fn smallIntTabThread(self: int) -> int {
 }
 
 fn wordsFor(n: int) -> int {
-    return HEADER_WORDS + 1 + (n + 7) / 8
+    // One payload word plus the terminator word. The extra word guarantees
+    // that `payload[len]` is a readable zero for every string, including
+    // lengths that are exact multiples of 8, so a `char*` handed to C is
+    // always NUL-terminated. It also gives the empty string a payload word.
+    return HEADER_WORDS + 2 + (n / 8)
 }
 
 /// Allocate a `string` object of `n` bytes. Header words are set; payload words
@@ -167,6 +174,9 @@ fn newStrRaw(n: int) -> *int {
         // Inline the managed-arena bump. Every concat/substring allocation pays
         // this path, and `abiManagedAlloc`'s clamp/round checks are dead work
         // here: `words * 8` is already an 8-byte multiple of at least 32 bytes.
+        // Inline the managed-arena bump. Every concat/substring allocation pays
+        // this path, and `abiManagedAlloc`'s clamp/round checks are dead work
+        // here: `words * 8` is already an 8-byte multiple of at least 32 bytes.
         // The cold paths (new chunk, oversized request) stay in `abi_raw`.
         var bytes = words * 8
         var addr = 0
@@ -181,6 +191,9 @@ fn newStrRaw(n: int) -> *int {
         p[1] = 0
         p[2] = bytes | FLAG_HEAP
         p[3] = n
+        if ((n & 7) == 0) {
+            p[BYTES_WORD + (n >> 3)] = 0
+        }
         return p
     }
 }
@@ -214,9 +227,11 @@ fn newStrCap(n: int, cap: int) -> *int {
 fn maskStrTail(p: *int, n: int) {
     unsafe {
         var rem = n & 7
+        var w = BYTES_WORD + (n >> 3)
         if (rem != 0) {
-            var w = BYTES_WORD + (n >> 3)
             p[w] = p[w] & ((1 << (rem * 8)) - 1)
+        } else {
+            p[w] = 0
         }
     }
 }
@@ -256,11 +271,15 @@ fn shortInternTable(cap: int) -> *int {
 }
 
 /// Build an interned object: 40 bytes (five words), cached FNV hash, shared
-/// flag, and the masked payload word. The padding bytes are zero by
-/// construction, the same invariant `newStr` maintains.
+/// flag, and the masked payload word. An eight-byte value fills that word, so
+/// it takes 48 bytes to keep the terminator word. The padding bytes are zero
+/// by construction, the same invariant `newStr` maintains.
 fn shortInternNew(v: int, ln: int, h: int) -> *int {
     unsafe {
         var bytes = 40
+        if (ln == 8) {
+            bytes = 48
+        }
         var addr = 0
         if (bytes <= MANAGED_MAX_BUMP && managedArenaUsed + bytes <= managedArenaCap) {
             addr = managedArenaBase + managedArenaUsed
@@ -274,6 +293,9 @@ fn shortInternNew(v: int, ln: int, h: int) -> *int {
         p[2] = bytes | FLAG_HEAP | FLAG_HASH | FLAG_SHARED
         p[3] = ln
         p[4] = v
+        if (ln == 8) {
+            p[5] = 0
+        }
         return p
     }
 }
@@ -669,36 +691,34 @@ fn copyPayloadFrom(dst: *int, src: *int, soff: int, n: int, sn: int) -> int {
 fn strSubFast(s: *int, start: int, end: int) -> *int {
     unsafe {
         var ln = end - start
-        var out = newStrRaw(ln)
-        if (ln > 0) {
-            if (ln <= 8) {
-                // One destination word covers the whole span. The second source
-                // word is only read when the span crosses a word boundary, and
-                // then it is inside the source payload (start + ln <= len).
-                var r = start & 7
-                var si = BYTES_WORD + (start >> 3)
-                var v = 0
-                if (r == 0) {
-                    v = s[si]
-                } else {
-                    // `>>` is arithmetic, so the shifted-out bytes would fill
-                    // the top of `v` with the source word's sign bit. Mask them
-                    // before OR-ing the next word in; otherwise a UTF-8 lead
-                    // byte at the top of a payload word (bit 7 set) turns every
-                    // following zero bit into 1.
-                    v = (s[si] >> (r * 8)) & ((1 << ((8 - r) * 8)) - 1)
-                    if (r + ln > 8) {
-                        v = v | (s[si + 1] << ((8 - r) * 8))
-                    }
-                }
-                if (ln == 8) {
-                    out[BYTES_WORD] = v
-                } else {
-                    out[BYTES_WORD] = v & ((1 << (ln * 8)) - 1)
-                }
+        if (ln > 0 && ln <= 8) {
+            // One source word covers the whole span. The second word is only
+            // read when the span crosses a word boundary, and then it is inside
+            // the source payload (start + ln <= len). Short spans are interned
+            // rather than allocated: split fields and one-byte prefixes repeat
+            // heavily, and a shared result also lets `abiStrConcat` take its
+            // 1 + shared-short path.
+            var r = start & 7
+            var si = BYTES_WORD + (start >> 3)
+            var v = 0
+            if (r == 0) {
+                v = s[si]
             } else {
-                copyPayloadFrom(out, s, start, ln, s[LEN_WORD])
+                // `>>` is arithmetic, so the shifted-out bytes would fill
+                // the top of `v` with the source word's sign bit. Mask them
+                // before OR-ing the next word in; otherwise a UTF-8 lead
+                // byte at the top of a payload word (bit 7 set) turns every
+                // following zero bit into 1.
+                v = (s[si] >> (r * 8)) & ((1 << ((8 - r) * 8)) - 1)
+                if (r + ln > 8) {
+                    v = v | (s[si + 1] << ((8 - r) * 8))
+                }
             }
+            return shortInternWord(v, ln)
+        }
+        var out = newStrRaw(ln)
+        if (ln > 8) {
+            copyPayloadFrom(out, s, start, ln, s[LEN_WORD])
         } else {
             out[BYTES_WORD] = 0
         }
@@ -715,6 +735,17 @@ fn abiStrLen(s: *int) -> int {
     }
 }
 
+/// The payload address of a `string` object, for callers that need a C
+/// `char*`. Every string block reserves a terminator word, and the byte at
+/// `len(s)` is always zero, so the payload is a valid NUL-terminated C string
+/// even when the length is an exact multiple of 8.
+#[symbol("pickle_str_data")]
+fn abiStrData(s: *int) -> *int {
+    unsafe {
+        return ((s as int) + BYTES_WORD * 8) as *int
+    }
+}
+
 /// Copy `n` bytes from a raw byte address into a fresh `string`.
 /// Mirrors `strings.rs::string_from_bytes`.
 #[symbol("pickle_str_from_bytes")]
@@ -725,6 +756,60 @@ fn abiStrFromBytes(ptr: *int, n: int) -> *int {
         }
         var p = newStr(n)
         copyPayloadTo(p, 0, ptr, n)
+        return p
+    }
+}
+
+/// Copy a borrowed NUL-terminated C string into a fresh managed `string`.
+///
+/// This is the export entry path for a `string` parameter: the host passes
+/// `const char*`, the wrapper calls this, and the Pickle body sees an ordinary
+/// immutable `string`. A null pointer maps to the empty string, so a host may
+/// pass NULL instead of special-casing an absent value.
+#[symbol("pickle_str_from_cstr")]
+fn abiStrFromCstr(ptr: *int) -> *int {
+    unsafe {
+        if ((ptr as int) == 0) {
+            return newStr(0)
+        }
+        var n = 0
+        while (rawByteAt(ptr, n) != 0) {
+            n = n + 1
+        }
+        if (n < 1) {
+            return newStr(0)
+        }
+        var p = newStr(n)
+        copyPayloadTo(p, 0, ptr, n)
+        return p
+    }
+}
+
+/// Copy `s` to a NUL-terminated raw buffer owned by the raw heap. The host
+/// releases it with `pickle_free`.
+///
+/// A null `s` returns null. That only happens when the exported body left a
+/// pending throw and returned its default value: the wrapper's fatal boundary
+/// check reports the throw and exits before any host reads the result, so the
+/// null never escapes.
+#[symbol("pickle_str_to_cstr")]
+fn abiStrToCstr(s: *int) -> *int {
+    unsafe {
+        if ((s as int) == 0) {
+            return 0 as *int
+        }
+        let n = s[LEN_WORD]
+        // At least one word, so the terminator always has a slot.
+        let words = (n + 8) / 8
+        var p = alloc(int, words) as *int
+        // The raw heap is not guaranteed to be zeroed, and the byte loop below
+        // only ORs. Clear first so the terminator and unused high bytes are 0.
+        memset(p, 0, words * 8)
+        var i = 0
+        while (i < n) {
+            p[i >> 3] = p[i >> 3] | (byteAt(s, i) << ((i & 7) * 8))
+            i = i + 1
+        }
         return p
     }
 }
@@ -761,12 +846,13 @@ fn abiStrConcat(a: *int, b: *int) -> *int {
                 var pv = (a[BYTES_WORD] & 255) | ((b[BYTES_WORD] & ((1 << (lb * 8)) - 1)) << 8)
                 return shortInternWord(pv, n)
             }
-            // Inline of `newStrRaw` for the one-word case. `wordsFor` returns 4
-            // for an empty result and 5 otherwise; allocating five
-            // unconditionally keeps the always-written payload word inside the
-            // block (the empty case otherwise wrote one word past a 32-byte
-            // allocation).
+            // Inline of `newStrRaw` for the one-word case. The payload always
+            // has one word; an eight-byte result also needs the terminator
+            // word, so it allocates six words instead of five.
             var bytes = 40
+            if (n == 8) {
+                bytes = 48
+            }
             var addr = 0
             if (bytes <= MANAGED_MAX_BUMP && managedArenaUsed + bytes <= managedArenaCap) {
                 addr = managedArenaBase + managedArenaUsed
@@ -800,6 +886,9 @@ fn abiStrConcat(a: *int, b: *int) -> *int {
                 v = (a[BYTES_WORD] & ((1 << (la * 8)) - 1)) | ((b[BYTES_WORD] & ((1 << (lb * 8)) - 1)) << (la * 8))
             }
             p[BYTES_WORD] = v
+            if (n == 8) {
+                p[BYTES_WORD + 1] = 0
+            }
             return p
         }
         return abiStrConcatWide(a, b, la, lb)
@@ -864,6 +953,8 @@ fn abiStrConcatWide(a: *int, b: *int, la: int, lb: int) -> *int {
             var rem = n & 7
             if (rem != 0) {
                 p[BYTES_WORD + (n >> 3)] = p[BYTES_WORD + (n >> 3)] & ((1 << (rem * 8)) - 1)
+            } else {
+                p[BYTES_WORD + (n >> 3)] = 0
             }
             return p
         }
@@ -871,9 +962,11 @@ fn abiStrConcatWide(a: *int, b: *int, la: int, lb: int) -> *int {
         memcpy(dst as *int, ((a as int) + BYTES_WORD * 8) as *int, la)
         memcpy((dst + la) as *int, ((b as int) + BYTES_WORD * 8) as *int, lb)
         var r = n & 7
+        var w = BYTES_WORD + (n >> 3)
         if (r != 0) {
-            var w = BYTES_WORD + (n >> 3)
             p[w] = p[w] & ((1 << (r * 8)) - 1)
+        } else {
+            p[w] = 0
         }
         return p
     }
@@ -897,8 +990,9 @@ fn abiStrConcatWide(a: *int, b: *int, la: int, lb: int) -> *int {
 /// two operands are the same object, so `s = s + s` duplicates instead of
 /// smearing; `byteOverwrite` is used there because the spare capacity bytes are
 /// uninitialised and an OR would not clear them. On the copying path the new
-/// buffer is fully written below `n` and its final word is masked, which keeps
-/// the padding invariant every other string operation relies on.
+/// buffer is fully written below `n`, its final word is masked, and an exact
+/// multiple of 8 clears the terminator word, which keeps the padding invariant
+/// every other string operation relies on.
 #[symbol("pickle_str_append_owned")]
 fn abiStrAppendOwned(a: *int, b: *int) -> *int {
     unsafe {
@@ -907,7 +1001,7 @@ fn abiStrAppendOwned(a: *int, b: *int) -> *int {
         var n = la + lb
         var flags = a[SIZE_WORD]
         var capBytes = flags & (0 - 8)
-        if ((flags & FLAG_HEAP) == 0 || (flags & FLAG_SHARED) != 0 || n > capBytes - BYTES_WORD * 8) {
+        if ((flags & FLAG_HEAP) == 0 || (flags & FLAG_SHARED) != 0 || n + 1 > capBytes - BYTES_WORD * 8) {
             return abiStrAppendCopy(a, b, la, lb, n)
         }
         if ((a as int) == (b as int)) {
@@ -939,9 +1033,11 @@ fn abiStrAppendOwned(a: *int, b: *int) -> *int {
         // Keep the capacity bits, drop the now-stale cached hash.
         a[SIZE_WORD] = capBytes | FLAG_HEAP
         var rem = n & 7
+        var tw = BYTES_WORD + (n >> 3)
         if (rem != 0) {
-            var tw = BYTES_WORD + (n >> 3)
             a[tw] = a[tw] & ((1 << (rem * 8)) - 1)
+        } else {
+            a[tw] = 0
         }
         return a
     }
@@ -975,9 +1071,11 @@ fn abiStrAppendMark(a: *int, n: int, capBytes: int) -> *int {
         a[LEN_WORD] = n
         a[SIZE_WORD] = capBytes | FLAG_HEAP
         var rem = n & 7
+        var w = BYTES_WORD + (n >> 3)
         if (rem != 0) {
-            var w = BYTES_WORD + (n >> 3)
             a[w] = a[w] & ((1 << (rem * 8)) - 1)
+        } else {
+            a[w] = 0
         }
         return a
     }
@@ -1055,7 +1153,7 @@ fn abiStrAppendTwo(a: *int, b: *int, c: *int) -> *int {
         var n = la + lb + lc
         var flags = a[SIZE_WORD]
         var capBytes = flags & (0 - 8)
-        if ((flags & FLAG_HEAP) == 0 || (flags & FLAG_SHARED) != 0 || n > capBytes - BYTES_WORD * 8) {
+        if ((flags & FLAG_HEAP) == 0 || (flags & FLAG_SHARED) != 0 || n + 1 > capBytes - BYTES_WORD * 8) {
             return abiStrAppendTwoCopy(a, b, c, la, lb, lc, n)
         }
         // A wide piece cannot use the packed word stores below, but the
@@ -1098,9 +1196,11 @@ fn abiStrAppendTwo(a: *int, b: *int, c: *int) -> *int {
         a[LEN_WORD] = n
         a[SIZE_WORD] = capBytes | FLAG_HEAP
         var rem = n & 7
+        var tw = BYTES_WORD + (n >> 3)
         if (rem != 0) {
-            var tw = BYTES_WORD + (n >> 3)
             a[tw] = a[tw] & ((1 << (rem * 8)) - 1)
+        } else {
+            a[tw] = 0
         }
         return a
     }
@@ -1233,6 +1333,53 @@ fn abiStrIndexOf(s: *int, needle: *int) -> *int {
     if (nn > sn) {
         return 0 as *int
     }
+    if (nn == 1) {
+        unsafe {
+            // Single-byte needle: scan payload words for the byte instead of
+            // entering `strMatchAt` once per position. `m` detects the presence
+            // of a zero lane; a false lane bit is possible after a borrow, so
+            // the exact offset is confirmed byte-wise inside the word.
+            var c = byteAt(needle, 0)
+            var k = c * 0x0101010101010101
+            var hi = 0 - 0x7F7F7F7F7F7F7F80
+            var full = sn >> 3
+            var wi = 0
+            while (wi < full) {
+                var x = s[BYTES_WORD + wi] ^ k
+                var m = (x - 0x0101010101010101) & ~x & hi
+                if (m != 0) {
+                    var b = 0
+                    while (b < 8) {
+                        if (((x >> (b * 8)) & 255) == 0) {
+                            return abiBoxI64(wi * 8 + b)
+                        }
+                        b = b + 1
+                    }
+                }
+                wi = wi + 1
+            }
+            var rem = sn & 7
+            if (rem != 0) {
+                // The last word holds only `rem` real bytes; compare it under a
+                // lane mask so the zero padding cannot be mistaken for a hit,
+                // and skip the byte loop entirely on a miss.
+                var bytesMask = (1 << (rem * 8)) - 1
+                var x2 = (s[BYTES_WORD + full] ^ k) & bytesMask
+                var laneMask = bytesMask & hi
+                var m2 = (x2 - 0x0101010101010101) & ~x2 & laneMask
+                if (m2 != 0) {
+                    var b2 = 0
+                    while (b2 < rem) {
+                        if (((x2 >> (b2 * 8)) & 255) == 0) {
+                            return abiBoxI64(full * 8 + b2)
+                        }
+                        b2 = b2 + 1
+                    }
+                }
+            }
+            return 0 as *int
+        }
+    }
     var last = sn - nn
     var i = 0
     while (i <= last) {
@@ -1326,13 +1473,9 @@ fn abiStrTrim(s: *int) -> *int {
         if (start == 0 && end == n) {
             return s
         }
-        var out = newStr(end - start)
-        var i = start
-        while (i < end) {
-            byteInto(out, i - start, byteAt(s, i))
-            i = i + 1
-        }
-        return out
+        // A word-wise copy from `strSubFast` handles long lines and interns
+        // short ones, so trimming no longer walks the payload byte by byte.
+        return strSubFast(s, start, end)
     }
 }
 
@@ -1604,12 +1747,28 @@ fn abiStrSplitWhitespace(s: *int) -> *int {
 /// case mapping needs tables, so the scope is deliberately ASCII: `a`-`z` lose
 /// 32, and every other byte - including all bytes >= 0x80, so every UTF-8
 /// continuation/lead byte - is copied unchanged. A multi-byte scalar is
-/// therefore never split or corrupted. Always returns a fresh string, so
-/// mutating the result cannot affect the receiver.
+/// therefore never split or corrupted. Short results are interned values
+/// shared across the process, so a caller that mutates a result gets a copy
+/// from the mutating helper rather than writing through the shared object.
 #[symbol("pickle_str_to_upper")]
 fn abiStrToUpper(s: *int) -> *int {
     unsafe {
         var n = abiStrLen(s)
+        if (n > 0 && n <= 8) {
+            // Map the one payload word directly. Short results are interned, so
+            // a repeated head such as `"f".toUpper()` costs a probe, not an
+            // allocation. The padding bytes are dropped by the intern mask.
+            var v = s[BYTES_WORD]
+            var r = 0
+            while (r < n) {
+                var c = (v >> (r * 8)) & 255
+                if (c >= 97 && c <= 122) {
+                    v = v ^ (32 << (r * 8))
+                }
+                r = r + 1
+            }
+            return shortInternWord(v, n)
+        }
         var out = newStr(n)
         var i = 0
         while (i < n) {
@@ -1629,11 +1788,23 @@ fn abiStrToUpper(s: *int) -> *int {
 ///
 /// BEYOND PARITY - the mirror of `abiStrToUpper`. Only `A`-`Z` change (they
 /// gain 32); every other byte passes through, so multi-byte scalars survive
-/// byte-for-byte. Always returns a fresh string.
+/// byte-for-byte. Short results are interned like `abiStrToUpper` results.
 #[symbol("pickle_str_to_lower")]
 fn abiStrToLower(s: *int) -> *int {
     unsafe {
         var n = abiStrLen(s)
+        if (n > 0 && n <= 8) {
+            var v = s[BYTES_WORD]
+            var r = 0
+            while (r < n) {
+                var c = (v >> (r * 8)) & 255
+                if (c >= 65 && c <= 90) {
+                    v = v | (32 << (r * 8))
+                }
+                r = r + 1
+            }
+            return shortInternWord(v, n)
+        }
         var out = newStr(n)
         var i = 0
         while (i < n) {
@@ -1658,7 +1829,8 @@ fn abiStrToLower(s: *int) -> *int {
 /// `s.substring(i, i + needle.len())` extracts a match. A span that splits a
 /// multi-byte scalar copies the raw bytes, so the result is not guaranteed to
 /// be valid UTF-8; callers working with non-ASCII text must slice on scalar
-/// boundaries. Always returns a fresh string.
+/// boundaries. Short spans (eight bytes or fewer) are interned shared values;
+/// mutating helpers copy them, so the value semantics are unchanged.
 #[symbol("pickle_str_substring")]
 fn abiStrSubstring(s: *int, start: int, end: int) -> *int {
     unsafe {
@@ -1752,6 +1924,55 @@ fn abiStrSplit(s: *int, sep: *int) -> *int {
         var out = abiListNew(0)
         if (sn == 0) {
             abiListPush(out, abiStrSubstring(s, 0, n))
+            return out
+        }
+        if (sn == 1) {
+            // Separator is one byte: scan payload words for it and push each
+            // field through `strSubFast`, so short fields share the interned
+            // vocabulary. The masked final word handles the tail without a
+            // byte-at-a-time loop on a miss.
+            var c = byteAt(sep, 0)
+            var k = c * 0x0101010101010101
+            var one = 0x0101010101010101
+            var hi = 0 - 0x7F7F7F7F7F7F7F80
+            var s0 = 0
+            var full = n >> 3
+            var wi = 0
+            while (wi < full) {
+                var x = s[BYTES_WORD + wi] ^ k
+                var m = (x - one) & ~x & hi
+                if (m != 0) {
+                    var b = 0
+                    while (b < 8) {
+                        if (((x >> (b * 8)) & 255) == 0) {
+                            var at = wi * 8 + b
+                            abiListPush(out, strSubFast(s, s0, at))
+                            s0 = at + 1
+                        }
+                        b = b + 1
+                    }
+                }
+                wi = wi + 1
+            }
+            var rem = n & 7
+            if (rem != 0) {
+                var bytesMask = (1 << (rem * 8)) - 1
+                var x2 = (s[BYTES_WORD + full] ^ k) & bytesMask
+                var laneMask = bytesMask & hi
+                var m2 = (x2 - one) & ~x2 & laneMask
+                if (m2 != 0) {
+                    var b2 = 0
+                    while (b2 < rem) {
+                        if (((x2 >> (b2 * 8)) & 255) == 0) {
+                            var at2 = full * 8 + b2
+                            abiListPush(out, strSubFast(s, s0, at2))
+                            s0 = at2 + 1
+                        }
+                        b2 = b2 + 1
+                    }
+                }
+            }
+            abiListPush(out, strSubFast(s, s0, n))
             return out
         }
         var start = 0
@@ -2403,10 +2624,12 @@ fn utf8Len(cp: int) -> int {
 fn abiStrToBytes(s: *int) -> *int {
     unsafe {
         var len = s[LEN_WORD]
+        // Keep the ordinary tagged spelling: code compiled by an earlier
+        // compiler reaches this list through the old unpinned inline get.
         var out = abiListNew(len)
         var i = 0
         while (i < len) {
-            abiListPush(out, abiBoxI64(byteAt(s, i)))
+            abiListPushInt(out, byteAt(s, i))
             i = i + 1
         }
         return out

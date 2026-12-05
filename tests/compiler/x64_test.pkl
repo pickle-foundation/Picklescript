@@ -1,4 +1,4 @@
-module compiler.x64_test
+﻿module compiler.x64_test
 
 import { IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, IrParam, IrExtern, IrExport, IrBlock, IrFunc, IrModule, Callee } from compiler.ir
 import { X64Func, X64Out, x64LowerModule, x64LowerModuleEx, hex2, f64ToBits, x64Dump, magicDivConst, externMayCollect } from compiler.x64
@@ -546,8 +546,11 @@ test fn branch_fixup_patched() {
     bs.push(IrBlock(2, [IrInstr.Const(1, IrConst.Int(7))], IrTerm.Return(none)))
     let f = mkFunc("f", "pkl_f", IrTy.Unit, List<IrTy>(), bs)
     let xf = lowerF(f)
-    assertBytes(xf, "554889e54881ec2000000048b8010000000000000084c00f8505000000e9050000004889ec5dc34889ec5dc3")
-    expect(len(xf.bytes)).toBe(44)
+    // Block 1 is the fallthrough successor of the branch, so the terminator
+    // inverts the condition and jumps straight to block 2 instead of emitting
+    // `jcc then; jmp else`.
+    assertBytes(xf, "554889e54881ec2000000048b8010000000000000084c00f84050000004889ec5dc34889ec5dc3")
+    expect(len(xf.bytes)).toBe(39)
 }
 
 test fn managed_slot_shadow_push_pop() {
@@ -778,23 +781,26 @@ test fn long_forward_branch_chain_reaches_arm() {
     instrs.push(IrInstr.BinOp(1, IrBinOp.Eq, 0, 0))
     // Branch to the last block (the "arm"), skipping every filler block.
     blocks.push(IrBlock(0, instrs, IrTerm.BranchIf(1, 24, 1)))
+    // Every filler stays reachable through the else edge and carries its own
+    // forward branch to the arm, so the fixup pass sees a long chain of
+    // forward targets rather than one branch over dead blocks.
     var b = 1
     while (b < 24) {
-        blocks.push(IrBlock(b, List<IrInstr>(), IrTerm.Branch(1)))
+        var filler = List<IrInstr>()
+        filler.push(IrInstr.Const(b, IrConst.Bool(true)))
+        blocks.push(IrBlock(b, filler, IrTerm.BranchIf(b, 24, b + 1)))
         b = b + 1
     }
     let arm = List<IrInstr>()
-    arm.push(IrInstr.Const(2, IrConst.Int(1)))
-    blocks.push(IrBlock(24, arm, IrTerm.Return(2)))
+    arm.push(IrInstr.Const(25, IrConst.Int(1)))
+    blocks.push(IrBlock(24, arm, IrTerm.Return(25)))
     let f = mkFunc("f", "pkl_f", IrTy.Int, List<IrTy>(), blocks)
     let xf = lowerF(f)
-    // Prologue, then the tag test in rax (`movabs 1` from the folded
-    // `Eq(5, 5)`, then `test al,al`) and a `jne` that must land on the arm past
-    // all 24 filler blocks. Each filler is a 5-byte `jmp rel32` back to block 1,
-    // so filler k carries rel = -(5*(k+1)); the last is -0x73. Asserting the
-    // whole image pins every forward fixup: resolving one against the wrong
-    // block start lands elsewhere in this image and fails.
-    assertBytes(xf, "554889e54881ec2000000048b8010000000000000084c00f8578000000e900000000e9fbffffffe9f6ffffffe9f1ffffffe9ecffffffe9e7ffffffe9e2ffffffe9ddffffffe9d8ffffffe9d3ffffffe9ceffffffe9c9ffffffe9c4ffffffe9bfffffffe9baffffffe9b5ffffffe9b0ffffffe9abffffffe9a6ffffffe9a1ffffffe99cffffffe997ffffffe992ffffffe98dffffff48b801000000000000004889ec5dc3")
+    // Every filler's else arm is its own fallthrough block, so each terminator
+    // is a single forward `jcc` to the arm; the last filler has both targets at
+    // the arm and emits no branch. Pinning the whole image checks every forward
+    // fixup in the chain.
+    assertBytes(xf, "554889e54881ec2000000048b8010000000000000084c00f859801000048b8010000000000000084c00f858601000048b8010000000000000084c00f857401000048b8010000000000000084c00f856201000048b8010000000000000084c00f855001000048b8010000000000000084c00f853e01000048b8010000000000000084c00f852c01000048b8010000000000000084c00f851a01000048b8010000000000000084c00f850801000048b8010000000000000084c00f85f600000048b8010000000000000084c00f85e400000048b8010000000000000084c00f85d200000048b8010000000000000084c00f85c000000048b8010000000000000084c00f85ae00000048b8010000000000000084c00f859c00000048b8010000000000000084c00f858a00000048b8010000000000000084c00f857800000048b8010000000000000084c00f856600000048b8010000000000000084c00f855400000048b8010000000000000084c00f854200000048b8010000000000000084c00f853000000048b8010000000000000084c00f851e00000048b8010000000000000084c00f850c00000048b8010000000000000084c048b801000000000000004889ec5dc3")
 }
 
 /// The `[M, s]` pairs the strength reducer computes, pinned against values
@@ -817,16 +823,17 @@ test fn magic_div_const_pairs() {
 }
 
 test fn int_div_by_const_uses_magic_multiply() {
-    // A parameter numerator keeps the constant divisor un-folded, so the
-    // backend must pick the magic path: `mul r11`, not `cqo; idiv rcx`.
+    // A parameter numerator keeps the constant divisor un-folded. The
+    // non-negative fast path uses `mul r11`; negatives branch to `idiv rcx`.
     let f = mkFuncParams("f", "pkl_f", [IrParam("x", IrTy.Int)], IrTy.Int, [IrTy.Int], oneBlockTerm(
         IrTerm.Return(2),
         [IrInstr.LoadSlot(0, 0),
          IrInstr.Const(1, IrConst.Int(7)),
          IrInstr.BinOp(2, IrBinOp.Div, 0, 1)]))
     let xf = lowerF(f)
+    expect(containsSeq(xf.bytes, [0x48, 0x85, 0xC0])).toBe(true)
     expect(containsSeq(xf.bytes, [0x49, 0xF7, 0xE3])).toBe(true)
-    expect(containsSeq(xf.bytes, [0x48, 0xF7, 0xF9])).toBe(false)
+    expect(containsSeq(xf.bytes, [0x48, 0xF7, 0xF9])).toBe(true)
 }
 
 test fn int_mod_by_const_uses_magic_multiply() {
@@ -836,8 +843,9 @@ test fn int_mod_by_const_uses_magic_multiply() {
          IrInstr.Const(1, IrConst.Int(100)),
          IrInstr.BinOp(2, IrBinOp.Mod, 0, 1)]))
     let xf = lowerF(f)
+    expect(containsSeq(xf.bytes, [0x48, 0x85, 0xC0])).toBe(true)
     expect(containsSeq(xf.bytes, [0x49, 0xF7, 0xE3])).toBe(true)
-    expect(containsSeq(xf.bytes, [0x48, 0xF7, 0xF9])).toBe(false)
+    expect(containsSeq(xf.bytes, [0x48, 0xF7, 0xF9])).toBe(true)
 }
 
 /// Differential test: `q`/`r` are the strength-reduced `x / C` and `x % C`
@@ -916,8 +924,17 @@ test fn inline_list_get_lowering() {
          IrInstr.Const(1, IrConst.Int(0)),
          IrInstr.Call(2, Callee.Extern(0), [0, 1])]))
     let xf = lowerFExt(f, e)
-    assertBytes(xf, "554889e54881ec5000000048894de8488b45e84889c148ba00000000000000004885d27813488b41184839c27d0a488b4128488b04d0eb0231c04889ec5dc3")
-    expect(len(xf.relocs)).toBe(0)
+    // data load and bounds check, then the element load followed by the
+    // raw-capacity sign test that keeps a raw scalar list out of the pointer
+    // fast path.
+    expect(containsSeq(xf.bytes, [0x48, 0x8B, 0x41, 0x28, 0x48, 0x3B, 0x51, 0x18])).toBe(true)
+    expect(containsSeq(xf.bytes, [0x48, 0x8B, 0x04, 0xD0, 0x48, 0x83, 0x79, 0x20, 0x00])).toBe(true)
+    var calls = 0
+    for (r in xf.relocs) {
+        if (r.sym == "pickle_list_get") { calls = calls + 1 }
+    }
+    // Only the raw arm calls the runtime body; the tagged/boxed path is inline.
+    expect(calls).toBe(1)
 }
 
 test fn inline_list_set_lowering() {
@@ -929,17 +946,16 @@ test fn inline_list_set_lowering() {
          IrInstr.LoadSlot(2, 1),
          IrInstr.Call(none, Callee.Extern(0), [0, 1, 2])]))
     let xf = lowerFExt(f, e)
-    // test rdx, rdx; js done; mov rax, [rcx+24]; cmp rdx, rax; jge done;
-    // mov rax, [rcx+40]; mov [rax+rdx*8], r8.
-    expect(containsSeq(xf.bytes, [0x48, 0x85, 0xD2, 0x78, 0x11, 0x48, 0x8B, 0x41, 0x18, 0x48, 0x39, 0xC2, 0x7D, 0x08, 0x48, 0x8B, 0x41, 0x28, 0x4C, 0x89, 0x04, 0xD0])).toBe(true)
+    // data load and bounds check; the raw-capacity sign test guards the store.
+    expect(containsSeq(xf.bytes, [0x48, 0x8B, 0x41, 0x28, 0x48, 0x3B, 0x51, 0x18])).toBe(true)
+    expect(containsSeq(xf.bytes, [0x4C, 0x89, 0x04, 0xD0])).toBe(true)
     var calls = 0
     for (r in xf.relocs) {
         if (r.sym == "pickle_list_set") { calls = calls + 1 }
     }
-    // The function still has its conservative shadow-frame pair because call
-    // classification happens before backend inlining. No relocation may target
-    // the runtime list setter.
-    expect(calls).toBe(0)
+    // The pointer store is inline; only a raw scalar list enters the runtime
+    // body, which decodes the stored kind.
+    expect(calls).toBe(1)
 }
 
 test fn inline_list_len_lowering() {
@@ -968,7 +984,7 @@ test fn inline_unbox_i64_lowering() {
         IrTerm.Return(1),
         [IrInstr.LoadSlot(0, 0), IrInstr.Call(1, Callee.Extern(0), [0])]))
     let xf = lowerFExt(f, e)
-    assertBytes(xf, "554889e54881ec5000000048894df0488b45f04889c1488b41184889ec5dc3")
+    assertBytes(xf, "554889e54881ec5000000048894df0488b45f0a8010f8509000000488b4018e90300000048d1f84889ec5dc3")
     expect(len(xf.relocs)).toBe(0)
 }
 
@@ -979,7 +995,7 @@ test fn inline_unbox_char_lowering() {
         [IrInstr.LoadSlot(0, 0), IrInstr.Call(1, Callee.Extern(0), [0])]))
     let xf = lowerFExt(f, e)
     expect(len(xf.relocs)).toBe(0)
-    assertBytes(xf, "554889e54881ec5000000048894df0488b45f04889c1488b41184889ec5dc3")
+    assertBytes(xf, "554889e54881ec5000000048894df0488b45f0a8010f8509000000488b4018e90300000048d1f84889ec5dc3")
 }
 
 test fn inline_unbox_f64_lowering() {
@@ -989,31 +1005,34 @@ test fn inline_unbox_f64_lowering() {
         [IrInstr.LoadSlot(0, 0), IrInstr.Call(1, Callee.Extern(0), [0])]))
     let xf = lowerFExt(f, e)
     expect(len(xf.relocs)).toBe(0)
-    assertBytes(xf, "554889e54881ec5000000048894df0488b45f04889c1f20f104118f20f1145d8f20f1045d84889ec5dc3")
+    assertBytes(xf, "554889e54881ec5000000048894df0488b45f0f20f104018f20f1145d8f20f1045d84889ec5dc3")
 }
 
 /// `pickle_box_i64` is NOT a no-call inline: the shared-box cache is probed
 /// inline (one global load, an unsigned range check, one table load) and the
 /// real extern is called on a miss, a cold table, or an out-of-range value.
-/// Because the extern is may-collect, the function keeps its shadow frame and
-/// push/pop pair around the whole sequence - the slow leg still needs them.
-/// The relocations pin the frame pair, the cache probe and the fallback call.
+/// The boxed value is defined by the collecting call itself and returned in
+/// rax, so no caller-owned managed home is live across the call and the
+/// function needs no shadow frame. The relocations pin the cache probe and
+/// the fallback call.
 test fn inline_box_i64_lowering() {
     let e = IrExtern("pickle_box_i64", [IrTy.Int], IrTy.Ptr)
     let f = mkFuncParams("f", "pkl_f", [IrParam("v", IrTy.Int)], IrTy.Ptr, [IrTy.Int], oneBlockTerm(
         IrTerm.Return(1),
         [IrInstr.LoadSlot(0, 0), IrInstr.Call(1, Callee.Extern(0), [0])]))
     let xf = lowerFExt(f, e)
-    assertBytes(xf, "554889e54881ec500000000f57e448b80000000000000000488945f848b8010000003000005a488945f048894de0488d4de84c8d150000000041ffd2488b45e04889c148894dd8488d0500000000488b004885c00f84940200004881f9001000000f8353010000488b04c84885c00f8584020000b9200000004889c8ba080000004883f808480f4cc24883c0074883e0f8483d000004000f8f400000004c8d1500000000498b124c8d1d000000004d8b034c8d0c024d39c10f8f1f0000004c8d1d000000004d8b1b4901d34c8d15000000004d890a4c89d8e90a0000004c8d150000000041ffd248c7000000000048c740080300000048c7401020000000488b55d848895018488945f84889c14885c90f8489000000488d0500000000488338020f856e000000488d0500000000488338000f845d000000488b5110488d05000000004c8b00488d05000000004c3b000f833f000000488d0500000000488b004a890cc0488d05000000004d8d50014c8910488d0500000000480110488d050000000048ff00488d0500000000480110e90a0000004c8d150000000041ffd2488b45f84c8d05000000004d8b00488b55d8498904d0e93e010000b9200000004889c8ba080000004883f808480f4cc24883c0074883e0f8483d000004000f8f400000004c8d1500000000498b124c8d1d000000004d8b034c8d0c024d39c10f8f1f0000004c8d1d000000004d8b1b4901d34c8d15000000004d890a4c89d8e90a0000004c8d150000000041ffd248c7000000000048c740080300000048c7401020000000488b55d848895018488945f84889c14885c90f8489000000488d0500000000488338020f856e000000488d0500000000488338000f845d000000488b5110488d05000000004c8b00488d05000000004c3b000f833f000000488d0500000000488b004a890cc0488d05000000004d8d50014c8910488d0500000000480110488d050000000048ff00488d0500000000480110e90a0000004c8d150000000041ffd2488b45f8e90a0000004c8d150000000041ffd2488945f8488d4de84c8d150000000041ffd2488b45f84889ec5dc3")
-    // The inline is the 0..4095 cache probe, the allocating small-value miss
-    // (alloc + stamp + register + table insert), the out-of-cache allocating
-    // tail (same, without the insert) and the cold-table fallback. Both
-    // allocating tails are only reachable after the table sentinel proves the
-    // cache exists, and both rejoin the fallback's `done` label.
-    // The register gate is `cmp qword [rax], 2 ; jne slow` for `envInited`
-    // (2 = published) and `cmp qword [rax], 0 ; je slow` for `noAutoGc`, so
-    // the pinned bytes carry `02 0F 85` at the first check.
-    let want: List<string> = ["pickle_shadow_push", "pkl_global_smallBoxTab", "pkl_global_managedArenaUsed", "pkl_global_managedArenaCap", "pkl_global_managedArenaBase", "pkl_global_managedArenaUsed", "pkl_abiManagedAlloc", "pkl_global_envInited", "pkl_global_noAutoGc", "pkl_global_regCount", "pkl_global_regCap", "pkl_global_regBase", "pkl_global_regCount", "pkl_global_regBytes", "pkl_global_rawAllocCount", "pkl_global_rawAllocBytes", "pkl_abiEngineRegister", "pkl_global_smallBoxTab", "pkl_global_managedArenaUsed", "pkl_global_managedArenaCap", "pkl_global_managedArenaBase", "pkl_global_managedArenaUsed", "pkl_abiManagedAlloc", "pkl_global_envInited", "pkl_global_noAutoGc", "pkl_global_regCount", "pkl_global_regCap", "pkl_global_regBase", "pkl_global_regCount", "pkl_global_regBytes", "pkl_global_rawAllocCount", "pkl_global_rawAllocBytes", "pkl_abiEngineRegister", "pickle_box_i64", "pickle_shadow_pop"]
+    assertBytes(xf, "554889e54881ec5000000048894de0488b45e04889c148894dd8488d0500000000488b004885c00f84f70100004881f9002000000f83b6000000488b04c84885c00f85e7010000b9200000004889c8ba080000004883f808480f4cc24883c0074883e0f8483d000004000f8f400000004c8d1500000000498b124c8d1d000000004d8b034c8d0c024d39c10f8f1f0000004c8d1d000000004d8b1b4901d34c8d15000000004d890a4c89d8e90a0000004c8d150000000041ffd248c7000000000048c740080300000048c7401020000000488b55d8488950184c8d05000000004d8b00488b55d8498904d0e93e010000b9200000004889c8ba080000004883f808480f4cc24883c0074883e0f8483d000004000f8f400000004c8d1500000000498b124c8d1d000000004d8b034c8d0c024d39c10f8f1f0000004c8d1d000000004d8b1b4901d34c8d15000000004d890a4c89d8e90a0000004c8d150000000041ffd248c7000000000048c740080300000048c7401020000000488b55d848895018488945f84889c14885c90f8489000000488d0500000000488338020f856e000000488d0500000000488338000f845d000000488b5110488d05000000004c8b00488d05000000004c3b000f833f000000488d0500000000488b004a890cc0488d05000000004d8d50014c8910488d0500000000480110488d050000000048ff00488d0500000000480110e90a0000004c8d150000000041ffd2488b45f8e90a0000004c8d150000000041ffd24889ec5dc3")
+    // The inline is the 0..8191 cache probe, the allocating small-value miss
+    // (alloc + stamp + table insert, deliberately unregistered because the
+    // table is raw storage the collector cannot trace), the out-of-cache
+    // allocating tail (alloc + stamp + register) and the cold-table fallback.
+    // Both allocating tails are only reachable after the table sentinel proves
+    // the cache exists, and both rejoin the fallback's `done` label.
+    // The register gate in the out-of-cache tail is `cmp qword [rax], 2 ;
+    // jne slow` for `envInited` (2 = published) and `cmp qword [rax], 0 ;
+    // je slow` for `noAutoGc`, so the pinned bytes carry `02 0F 85` at that
+    // check.
+    let want: List<string> = ["pkl_global_smallBoxTab", "pkl_global_managedArenaUsed", "pkl_global_managedArenaCap", "pkl_global_managedArenaBase", "pkl_global_managedArenaUsed", "pkl_abiManagedAlloc", "pkl_global_smallBoxTab", "pkl_global_managedArenaUsed", "pkl_global_managedArenaCap", "pkl_global_managedArenaBase", "pkl_global_managedArenaUsed", "pkl_abiManagedAlloc", "pkl_global_envInited", "pkl_global_noAutoGc", "pkl_global_regCount", "pkl_global_regCap", "pkl_global_regBase", "pkl_global_regCount", "pkl_global_regBytes", "pkl_global_rawAllocCount", "pkl_global_rawAllocBytes", "pkl_abiEngineRegister", "pickle_box_i64"]
     expect(len(xf.relocs)).toBe(len(want))
     var i = 0
     while (i < len(want)) {
