@@ -1,0 +1,790 @@
+module runtime.gc.abi_shadow
+
+/// Port of the `runtime/src/shadow.rs` thread registry + frame lists, via the
+/// platform substrate `runtime/abi_sys` (thread-local slots and the process
+/// heap), the storage and allocator this language does not otherwise have. Slice S3 of the live-GC qualification (native parities:
+/// `register_thread`/`unregister_thread`/`insert_thread_locked`/
+/// `ensure_registered_locked`, `push_frame`/`pop_frame` under the registry
+/// lock, `pickle_gc_register_thread`/`pickle_gc_unregister_thread` ids from 1).
+///
+/// THE SHAPE. A `GcThread` node is a three-word raw-heap block `[frames, id,
+/// next]` (native struct: `*mut ShadowFrame`, `u32`, registry link) linked into
+/// the process registry list `shadowRegHead` (native `THREAD_HEAD`). The
+/// thread's own handle lives in a Win32 TLS slot that holds the NODE POINTER
+/// (native `CURRENT_THREAD`), not the frame head - `node[0]` is the frame
+/// list head. `shadowNextId` is native `THREAD_COUNT` (ids from 1; a fresh
+/// registration after an unregister gets the next value, monotonic forever).
+/// Nodes are raw-heap blocks, so the Pickle collector can never reclaim them
+/// - the exact position of native's `Box::into_raw`. Unregistering
+/// (`pickle_gc_unregister_thread`) unlinks the node and returns it to a free
+/// list; nodes are recycled rather than `Box::from_raw`d because lock-free
+/// diagnostic walks can still hold the pointer when a join retires it.
+///
+/// THE LOCK. `shadowLock` (an SRWLOCK) serialises `shadowRegHead`, node
+/// creation/unregistration, and the collector's registry walk. Frame push and
+/// pop are not under it in the steady state: each thread owns its frame chain,
+/// and the collector only walks chains after the barrier has parked every
+/// RUNNING thread. A NATIVE thread cannot mutate its chain, and a thread
+/// leaving a native section polls before it can push again. The lock is still
+/// taken on the one-time TLS-slot and node publication path, and
+/// `shadowInitNode` stays loop-free because the emitter places a safepoint on
+/// every loop header.
+///
+/// The pop-time LIFO check cannot reach the panic channel from this leaf
+/// (`writeStderr` sits above the collector), so a pop out of order is a silent
+/// `sysExit(1)`, not native's panicked "shadow stack pop out of order"
+/// message. The emitter always pops exactly the frames it pushed, so the check
+/// is a debugger aid, not a runtime contract.
+///
+/// THE UNREGISTER LAW. Native `pop_frame` also runs `ensure_registered`,
+/// which has a same-thread consequence the plain ABI does not show: after
+/// `pickle_gc_unregister_thread` the next push/pop on the SAME thread
+/// creates a FRESH node (a new id - `shadowNextId` keeps advancing) with an
+/// empty frame list. The free list may hand back the exact block the unregister
+/// retired, so a pointer-identity probe after such a sequence can read the new
+/// node as if the old one survived; probes and suites must discriminate through
+/// ids and registry walks, never through addresses.
+/// And because each node carries the thread's LIVE frame list, unregistering
+/// a thread whose frames are still in use tears the whole chain away - the
+/// next pop trips the out-of-order check (native: panic; here: silent
+/// `sysExit(1)`). The seam is therefore for END-OF-LIFE threads: either a
+/// spawned worker finishing, or the process tail. No suite may unregister
+/// the running harness thread.
+///
+/// WHEN THE CHAIN MUST BE READ. The collector walks EVERY registered thread's
+/// frame list under the lock (native `gc.rs` trace holds `lock_registry()` and
+/// walks `all_threads()`); the engine seeds its worklist per registry node
+/// through `abiShadowRegistryHead()` between `shadowRegistryLockAcquire()`
+/// and `shadowRegistryLockRelease()`. `abiShadowHead()` keeps the
+/// per-thread head read (native `current_thread()`'s node frames) for the
+/// callers that want only this thread's chain.
+/// The lock-step build against `combined.lib` is NOT qualified: that library
+/// still links the native collector, which walks the Rust `GcThread` registry
+/// (`THREAD_HEAD` -> `GcThread.frames`) and cannot see a head that lives only
+/// in Win32 TLS. A lock-step AOT program that allocates enough to trip the
+/// adaptive GC threshold then takes a use-after-free on a live frame - observed
+/// as 0xC0000005 on a depth-30 x 2000-iteration recursion with a live list. In
+/// `abi_gc`-importing images the native collector never runs (the ported
+/// `pickle_gc_collect` owns the cycle), so the split cannot surface there.
+/// `collector.pkl` (the modelled collector) walks a `ShadowRegistry` model and
+/// is the shape the ported collector follows.
+///
+/// WHY THE BODY STAYS ZERO-CELL. `x64.pkl::pushShadow` emits
+/// `call pickle_shadow_push` only when `plan.ncells > 0` (line 864), and the
+/// `popShadow()` call at the `Return` term is gated the same way (line 1590).
+/// A body with no managed locals therefore cannot instrument itself. This
+/// body's locals are all `int`, the touched globals are scalar `var`s, and the
+/// TLS/heap/exit/sleep builtins deal in `Int` values only, so it has zero
+/// managed cells. That is the property the 2026-10-03 attempt lacked - it
+/// stored the chain in a managed list and re-entered itself until the stack
+/// died. If this ever regresses, the failure mode is the same loud stack
+/// overflow, not silent corruption.
+///
+/// THE LAYOUT IS THE REFERENCE'S. The emitter's frame pointer is the base of a
+/// `ShadowFrame`: header is 16 bytes with `prev` at word 0 and `slot_count` at
+/// word 2 (writer tracks them at `shadowBytes`, `shadowBytes - 8`), and slots
+/// follow at `+16 + 8*i`. `frame[0]` is therefore exactly the reference's
+/// `prev` field, and `frame[slot]` is never touched here - slot spilling is
+/// `pickle_shadow_set` / `pickle_shadow_get`, which stay Rust and are exercised
+/// only by a program whose safepoints spill managed locals.
+///
+/// TLS INDEX. Allocated lazily at the first `ensure-registered` and kept in a
+/// scalar top-level `var`, which is image data valid from process entry - the
+/// `abi_statics` `cellsBase`/`cellsCap` pattern, the only mutable module
+/// storage a runtime body may reach. `-1` is spelled `TLS_OUT_OF_INDEXES`;
+/// `TlsAlloc` never returns it, so it is a safe "not yet allocated" sentinel.
+/// A freshly allocated index may legitimately be 0 and must not be mistaken
+/// for unset.
+///
+/// THE JIT CAVEAT. Like `abi_exception`, this channel can split under
+/// `pickle-cli run`: the JIT may execute the Pickle body while another side
+/// still reads Rust state. It is safe for AOT builds and for the selflink.
+/// The selflink image is the only one exercised end-to-end (no native
+/// collector, so no GC can free a live frame); lock-step AOT covers the body's
+/// mechanical correctness at small volumes but must not be pushed past the GC
+/// threshold. Byte-parity probes therefore run against the selflink.
+
+// Lock cells are taken through the raw lock seam rather than naming an OS
+// primitive here: `abi_lock` is the portable contract, `abi_world_impl` the
+// platform backend. The collector imports this layer directly because the
+// GC-aware `abi_world` depends on the collector.
+import { rawLockAcquire, rawLockRelease } from runtime.concurrency.abi_lock
+import { sysTlsAlloc, sysTlsGet, sysTlsSet, sysTlsThreadExit, sysHeapAlloc, sysExit } from runtime.system.abi_sys
+
+/// The Win32 TLS index holding this thread's `GcThread` node pointer, or
+/// `-1` (`TLS_OUT_OF_INDEXES`) before the first push/registration.
+var shadowTlsSlot: int = -1
+
+/// Per-thread runtime record, stored in the same raw node the shadow registry
+/// already owns. The node began as native's `GcThread { frames, id, next }`;
+/// the words after it are the parallel-runtime extension: a private bump arena,
+/// a private registry block, the allocation bytes since the last collection,
+/// and the safepoint state. Keeping them here means the collector's existing
+/// registry walk already visits every thread's state, and no second registry
+/// or TLS slot has to be kept in sync.
+///
+/// Layout (word offsets, 8 bytes each):
+///   0 frames        1 id            2 next          3 arenaBase
+///   4 arenaUsed     5 arenaCap      6 arenaChunk    7 regBase
+///   8 regCount      9 regCap       10 allocBytes   11 state
+///  12 parkCv       13 gcEpoch     14 pinned       15 flags
+///  16 parkLock     17 critical     18 tempBase     19 tempCount
+///  20 tempCap
+///  21 allocCount  22 regBytes    23 linked       24 prev
+///  25 boxTab      26 shortTab    27 shortCap     28 shortCount
+///  29 intTab      30 excPayload  31 excPending
+///
+/// `boxTab`/`shortTab`/`intTab` are this thread's private caches for the
+/// small-int box table, the short-string intern table and the small-`str(int)`
+/// table. In parallel mode each thread probes only its own table, so the
+/// per-value cache lines are no longer shared. The tables are managed-arena
+/// blocks (never reclaimed) and survive node recycling; the words are preserved
+/// across `shadowInitNode` by `shadowAllocNodeLocked`.
+///
+/// `allocCount`/`regBytes` are this thread's pending registration statistics:
+/// the collector folds them into the process-wide counters during its registry
+/// pass, and the accessors add them on read. Keeping them per-thread removes
+/// the three shared cache-line writes that every registration used to make.
+///
+/// `tempBase`/`tempCount`/`tempCap` are this thread's temp-root lease array
+/// (the `gc.rs::temp_root` equivalent). Keeping them on the node makes the
+/// collector's existing registry walk visit them, and makes root/unroot
+/// thread-private: no shared lock on the allocation hot path. The array itself
+/// is a raw-heap block (`alloc`), never a managed object.
+///
+/// `parkCv`/`parkLock` are a condition variable and the lock cell paired with
+/// it for this thread's safepoint. Both are zero-initialized words whose
+/// encoding is a backend detail; the safepoint code only ever passes their
+/// addresses to the `abi_lock` seam.
+const SHADOW_W_FRAMES: int = 0
+const SHADOW_W_ID: int = 1
+const SHADOW_W_NEXT: int = 2
+const SHADOW_W_ARENA_BASE: int = 3
+const SHADOW_W_ARENA_USED: int = 4
+const SHADOW_W_ARENA_CAP: int = 5
+const SHADOW_W_ARENA_CHUNK: int = 6
+const SHADOW_W_REG_BASE: int = 7
+const SHADOW_W_REG_COUNT: int = 8
+const SHADOW_W_REG_CAP: int = 9
+const SHADOW_W_ALLOC_BYTES: int = 10
+const SHADOW_W_STATE: int = 11
+const SHADOW_W_PARK: int = 12
+const SHADOW_W_EPOCH: int = 13
+const SHADOW_W_PINNED: int = 14
+const SHADOW_W_FLAGS: int = 15
+const SHADOW_W_PARK_LOCK: int = 16
+/// Depth of runtime-internal critical sections on this thread. A safepoint
+/// poll must not park while it is non-zero: the collector never takes these
+/// locks, but a *second* mutator blocked on one is counted and cannot reach a
+/// safepoint until the holder releases. Parking the holder inside the section
+/// would therefore deadlock the barrier (observed in the old process-global
+/// temp-root dedupe loop under `teLock`).
+const SHADOW_W_CRITICAL: int = 17
+const SHADOW_W_TEMP_BASE: int = 18
+const SHADOW_W_TEMP_COUNT: int = 19
+const SHADOW_W_TEMP_CAP: int = 20
+/// Registrations appended by this thread since the last collection, and their
+/// byte total. Folded into `rawAllocCount`/`rawAllocBytes`/`regBytes` by the
+/// collector's `geSweepBlock`; read directly by the statistics accessors.
+const SHADOW_W_ALLOC_COUNT: int = 21
+const SHADOW_W_REG_BYTES: int = 22
+/// Registry state: 1 = linked and owned by a live thread, 2 = linked but the
+/// thread is gone (its registry block still holds live objects the sweep must
+/// reach), 0 = on the free list. Doubles as the double-retire guard.
+const SHADOW_W_LINKED: int = 23
+/// Registry predecessor. A doubly linked list makes unlink O(1), so no
+/// poll-bearing loop runs under `shadowLock`; while retired, the word is the
+/// free-list link.
+const SHADOW_W_PREV: int = 24
+/// Per-thread parallel caches. The box table is `SMALL_BOX_CAP` words, the
+/// short-intern table is an open-addressed word table with `shortCap` slots,
+/// and the `str(int)` table is 2000 words indexed by `v + 1000`. All three are
+/// allocated lazily by their owning module and are private to this thread while
+/// it is live; a recycled node hands them to the next thread.
+const SHADOW_W_BOX_TAB: int = 25
+const SHADOW_W_SHORT_TAB: int = 26
+const SHADOW_W_SHORT_CAP: int = 27
+const SHADOW_W_SHORT_COUNT: int = 28
+const SHADOW_W_INT_TAB: int = 29
+/// The thread's pending exception channel. The payload is a managed object, so
+/// it must be reachable from the collector's root walk; keeping it in the node
+/// rather than a TLS slot is what makes that possible. `pending` is a plain
+/// flag and does not need a root.
+const SHADOW_W_EXC_PAYLOAD: int = 30
+const SHADOW_W_EXC_PENDING: int = 31
+const SHADOW_NODE_WORDS: int = 32
+const SHADOW_NODE_BYTES: int = 256
+
+/// Safepoint states.
+const SHADOW_STATE_RUNNING: int = 0
+const SHADOW_STATE_PARKED: int = 1
+const SHADOW_STATE_NATIVE: int = 2
+const SHADOW_STATE_COLLECTING: int = 3
+
+/// The current thread's node, registering it if this is its first call. This is
+/// the allocator's and registry's entry to the per-thread record. It takes the
+/// registry lock, so it is a slow-path helper, never the inline fast path.
+fn abiShadowSelf() -> int {
+    unsafe {
+        shadowRegistryLockAcquire()
+        let node = shadowEnsureRegisteredLocked()
+        shadowRegistryLockRelease()
+        return node
+    }
+}
+
+/// The current thread's node if it is already registered, else 0. No lock and
+/// no registration: the collector uses it to avoid creating a node for a
+/// thread that never allocated.
+fn abiShadowSelfIfRegistered() -> int {
+    unsafe {
+        if (shadowTlsSlot == -1) {
+            return 0
+        }
+        return sysTlsGet(shadowTlsSlot)
+    }
+}
+
+/// Mark `node` as belonging to a thread that is leaving. The row cannot be
+/// retired here: the entry lambda's own epilogue still has to pop its shadow
+/// frame, and that pop reads the node through TLS. The final pop sees the
+/// empty frame list and this flag, then clears the row.
+fn abiShadowMarkExiting(node: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_FLAGS] = 1
+    }
+}
+
+/// Publish this thread's pending exception payload. The collector scans the
+/// node's payload word as a root, so the object survives until the next throw
+/// replaces it or the thread exits.
+fn abiShadowSetExcPayload(node: int, obj: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_EXC_PAYLOAD] = obj
+    }
+}
+
+/// This thread's pending exception payload, or 0.
+fn abiShadowExcPayload(node: int) -> int {
+    if (node == 0) {
+        return 0
+    }
+    unsafe {
+        return (node as *int)[SHADOW_W_EXC_PAYLOAD]
+    }
+}
+
+/// Set or clear this thread's pending flag.
+fn abiShadowSetExcPending(node: int, pending: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_EXC_PENDING] = pending
+    }
+}
+
+/// This thread's pending flag.
+fn abiShadowExcPending(node: int) -> int {
+    if (node == 0) {
+        return 0
+    }
+    unsafe {
+        return (node as *int)[SHADOW_W_EXC_PENDING]
+    }
+}
+
+/// Drop a departing thread's exception channel. The payload is no longer
+/// reachable by any handler, so keeping it rooted would retain it until the
+/// node is recycled.
+fn abiShadowClearExc(node: int) {
+    if (node == 0) {
+        return
+    }
+    unsafe {
+        (node as *int)[SHADOW_W_EXC_PAYLOAD] = 0
+        (node as *int)[SHADOW_W_EXC_PENDING] = 0
+    }
+}
+
+/// Enter a runtime-internal critical section. The safepoint poll returns
+/// without parking while the depth is non-zero, so a thread that holds one of
+/// the runtime's own locks (the temp-root, manual-root and static-root
+/// registries today) can never park there. The collector does not take those
+/// locks, so a holder that parks would still be "safe" from the collector's
+/// point of view - but a peer blocked on the lock is counted and cannot reach
+/// a safepoint, which hangs the barrier. Keeping the holder runnable lets the
+/// peer acquire, release, and park at its next poll.
+///
+/// The depth is per-thread and only the owner writes it, so no atomic is
+/// needed. A thread with no node is not counted and cannot park anyway.
+fn shadowCriticalEnter() {
+    unsafe {
+        let node = abiShadowSelfIfRegistered()
+        if (node != 0) {
+            (node as *int)[SHADOW_W_CRITICAL] = (node as *int)[SHADOW_W_CRITICAL] + 1
+        }
+    }
+}
+
+/// Leave a runtime-internal critical section. Balanced with
+/// `shadowCriticalEnter`; a defensive floor at zero keeps a double release
+/// from turning into a permanent "never park" state.
+fn shadowCriticalExit() {
+    unsafe {
+        let node = abiShadowSelfIfRegistered()
+        if (node != 0) {
+            let depth = (node as *int)[SHADOW_W_CRITICAL]
+            if (depth > 0) {
+                (node as *int)[SHADOW_W_CRITICAL] = depth - 1
+            }
+        }
+    }
+}
+
+/// Process registry head: the chain of `GcThread` nodes (native
+/// `THREAD_HEAD`), each `[frames, id, next]` on the raw heap.
+var shadowRegHead: int = 0
+
+/// Id handed to the NEXT thread that registers. Native `THREAD_COUNT` starts
+/// at 1 so 0 can mean "no thread"; `fetch_add` returns the old value, so ids
+/// observed in the registry are exactly 1, 2, 3, ... in registration order.
+var shadowNextId: int = 1
+
+/// Retired nodes, linked through `SHADOW_W_PREV`. Recycling instead of freeing
+/// keeps a lock-free diagnostic walk valid if it already holds the pointer;
+/// the list is bounded by peak concurrent threads, not by spawn count.
+var shadowFreeHead: int = 0
+
+/// Registry owner word (native `REGISTRY` Mutex): 1 = an acquirer holds the
+/// exclusive lock, 0 = unlocked.
+var shadowLock: int = 0
+
+/// Take the registry lock. A zero-initialized `SRWLOCK` is the Win32 unlocked
+/// state, and a spawned task's first shadow push is a real second caller, so
+/// the owner word must be taken atomically. The SRW pair is the linkable
+/// primitive (`InterlockedCompareExchange64` is a compiler intrinsic, not an
+/// export); it parks a waiter rather than spinning, and a failed raw-node
+/// allocation exits without leaving the lock held.
+fn shadowRegistryLockAcquire() {
+    unsafe {
+        rawLockAcquire((&shadowLock) as int)
+    }
+}
+
+/// Release the registry lock.
+fn shadowRegistryLockRelease() {
+    unsafe {
+        rawLockRelease((&shadowLock) as int)
+    }
+}
+
+/// Initialise a freshly allocated `GcThread` node: zero every word (the raw
+/// heap does not), then link it with its id and the registry head. The
+/// parallel-runtime fields stay zero, which is exactly "no arena, no registry
+/// block, RUNNING, no park cell".
+fn shadowInitNode(node: int) -> int {
+    unsafe {
+        // Straight-line: a loop here is a loop under `shadowLock`, and the
+        // emitter places a safepoint poll at every loop header in a
+        // spawn-capable module. The poll would take `shadowLock` again
+        // (`abiGcPoll` -> `abiShadowSelf`) on a non-reentrant SRW lock and
+        // deadlock the collector. Thirty stores cost nothing next to the
+        // raw-heap allocation above them. The five cache words are saved and
+        // restored by `shadowAllocNodeLocked`, so a recycled node keeps its
+        // per-thread tables.
+        (node as *int)[0] = 0
+        (node as *int)[1] = 0
+        (node as *int)[2] = 0
+        (node as *int)[3] = 0
+        (node as *int)[4] = 0
+        (node as *int)[5] = 0
+        (node as *int)[6] = 0
+        (node as *int)[7] = 0
+        (node as *int)[8] = 0
+        (node as *int)[9] = 0
+        (node as *int)[10] = 0
+        (node as *int)[11] = 0
+        (node as *int)[12] = 0
+        (node as *int)[13] = 0
+        (node as *int)[14] = 0
+        (node as *int)[15] = 0
+        (node as *int)[16] = 0
+        (node as *int)[17] = 0
+        (node as *int)[18] = 0
+        (node as *int)[19] = 0
+        (node as *int)[20] = 0
+        (node as *int)[SHADOW_W_ALLOC_COUNT] = 0
+        (node as *int)[SHADOW_W_REG_BYTES] = 0
+        (node as *int)[SHADOW_W_LINKED] = 1
+        (node as *int)[SHADOW_W_PREV] = 0
+        (node as *int)[SHADOW_W_BOX_TAB] = 0
+        (node as *int)[SHADOW_W_SHORT_TAB] = 0
+        (node as *int)[SHADOW_W_SHORT_CAP] = 0
+        (node as *int)[SHADOW_W_SHORT_COUNT] = 0
+        (node as *int)[SHADOW_W_INT_TAB] = 0
+        (node as *int)[SHADOW_W_EXC_PAYLOAD] = 0
+        (node as *int)[SHADOW_W_EXC_PENDING] = 0
+        (node as *int)[SHADOW_W_ID] = shadowNextId
+        shadowNextId = shadowNextId + 1
+        (node as *int)[SHADOW_W_NEXT] = shadowRegHead
+        if (shadowRegHead != 0) {
+            (shadowRegHead as *int)[SHADOW_W_PREV] = node
+        }
+        shadowRegHead = node
+        return node
+    }
+}
+
+/// Allocate and link a node, assuming `shadowLock` is held. Retired nodes are
+/// recycled through `shadowFreeHead`; only the peak concurrent thread count
+/// ever reaches `sysHeapAlloc`. A recycled node keeps its per-thread cache
+/// tables: the five cache words are read before `shadowInitNode` zeroes the
+/// node and written back after. The tables hold immutable values (boxes,
+/// interned strings) and managed-arena blocks are never reused, so a new thread
+/// inheriting them is safe. Returns 0 on allocation failure.
+fn shadowAllocNodeLocked() -> int {
+    unsafe {
+        var node = shadowFreeHead
+        if (node != 0) {
+            shadowFreeHead = (node as *int)[SHADOW_W_PREV]
+            let boxTab = (node as *int)[SHADOW_W_BOX_TAB]
+            let shortTab = (node as *int)[SHADOW_W_SHORT_TAB]
+            let shortCap = (node as *int)[SHADOW_W_SHORT_CAP]
+            let shortCount = (node as *int)[SHADOW_W_SHORT_COUNT]
+            let intTab = (node as *int)[SHADOW_W_INT_TAB]
+            let fresh = shadowInitNode(node)
+            (fresh as *int)[SHADOW_W_BOX_TAB] = boxTab
+            (fresh as *int)[SHADOW_W_SHORT_TAB] = shortTab
+            (fresh as *int)[SHADOW_W_SHORT_CAP] = shortCap
+            (fresh as *int)[SHADOW_W_SHORT_COUNT] = shortCount
+            (fresh as *int)[SHADOW_W_INT_TAB] = intTab
+            return fresh
+        }
+        node = sysHeapAlloc(SHADOW_NODE_BYTES)
+        if (node == 0) {
+            return 0
+        }
+        return shadowInitNode(node)
+    }
+}
+
+/// Ensure this thread is registered, assuming the lock is held (native
+/// `ensure_registered_locked`): TLS -1 (unallocated) allocates the slot; TLS
+/// slot 0 (no node) creates the node on the raw heap, links it, remembers the
+/// TLS handle; an existing node is returned untouched. Every referenced node
+/// word is written explicitly - `sysHeapAlloc` does NOT zero. A failed node
+/// allocation (null under commit pressure) releases the lock and exits, the
+/// same divergence `abiShadowPop` takes for native panics - writes through
+/// address 0 inside the lock would be the worst possible failure shape.
+fn shadowEnsureRegisteredLocked() -> int {
+    unsafe {
+        if (shadowTlsSlot == -1) {
+            shadowTlsSlot = sysTlsAlloc()
+        }
+        var node = sysTlsGet(shadowTlsSlot)
+        if (node == 0) {
+            node = shadowAllocNodeLocked()
+            if (node == 0) {
+                shadowRegistryLockRelease()
+                sysExit(1)
+            }
+            let _ = sysTlsSet(shadowTlsSlot, node)
+        }
+        return node
+    }
+}
+
+/// ABI: push `frame` onto the current thread's shadow stack (native
+/// `push_frame`, with auto-registration).
+///
+/// LOCK-FREE STEADY STATE. The chain head lives in this thread's node and only
+/// this thread mutates it. The collector walks it only after the barrier has
+/// parked every RUNNING thread; a NATIVE thread cannot push, and
+/// `abiGcLeaveNative` polls before returning to Pickle code, so no lock is
+/// needed on the hot path. The registry lock still covers the one-time TLS
+/// slot allocation and node publication. `shadowInitNode` stays loop-free: a
+/// loop there would carry a safepoint poll inside that lock.
+#[symbol("pickle_shadow_push")]
+fn abiShadowPush(frame: *int) {
+    unsafe {
+        if (shadowTlsSlot != -1) {
+            let fast = sysTlsGet(shadowTlsSlot)
+            if (fast != 0) {
+                frame[0] = (fast as *int)[0]
+                (fast as *int)[0] = frame as int
+                return
+            }
+        }
+        let lockAddr = (&shadowLock) as int
+        rawLockAcquire(lockAddr)
+        if (shadowTlsSlot == -1) {
+            shadowTlsSlot = sysTlsAlloc()
+        }
+        var node = sysTlsGet(shadowTlsSlot)
+        if (node == 0) {
+            node = shadowAllocNodeLocked()
+            if (node == 0) {
+                rawLockRelease(lockAddr)
+                sysExit(1)
+            }
+            let _ = sysTlsSet(shadowTlsSlot, node)
+        }
+        frame[0] = (node as *int)[0]
+        (node as *int)[0] = frame as int
+        rawLockRelease(lockAddr)
+    }
+}
+
+/// ABI: pop `frame`, which the emitter guarantees is the current head of this
+/// thread's stack (native `pop_frame`, with the same LIFO check). The steady
+/// state is lock-free for the same reason as `abiShadowPush`; the lock remains
+/// only for the impossible node-missing path. Out-of-order pop takes the
+/// silent `sysExit(1)` divergence instead of native's panic message (the leaf
+/// cannot reach `writeStderr`).
+#[symbol("pickle_shadow_pop")]
+fn abiShadowPop(frame: *int) {
+    unsafe {
+        if (shadowTlsSlot != -1) {
+            let fast = sysTlsGet(shadowTlsSlot)
+            if (fast != 0) {
+                if ((fast as *int)[0] != (frame as int)) {
+                    sysExit(1)
+                }
+                (fast as *int)[0] = frame[0]
+                frame[0] = 0
+                // The thread is leaving and this was its last frame. Retire
+                // the TLS row only now: `abiThreadRun` returns before the
+                // entry lambda's epilogue, so clearing it there would make
+                // this pop see a fresh, empty node and exit 1.
+                if ((fast as *int)[0] == 0 && (fast as *int)[SHADOW_W_FLAGS] != 0) {
+                    sysTlsThreadExit()
+                }
+                return
+            }
+        }
+        if (shadowTlsSlot != -1) {
+            let lockAddr = (&shadowLock) as int
+            rawLockAcquire(lockAddr)
+            var node = sysTlsGet(shadowTlsSlot)
+            if (node == 0) {
+                node = shadowAllocNodeLocked()
+                if (node == 0) {
+                    rawLockRelease(lockAddr)
+                    sysExit(1)
+                }
+                let _ = sysTlsSet(shadowTlsSlot, node)
+            }
+            if ((node as *int)[0] != (frame as int)) {
+                rawLockRelease(lockAddr)
+                sysExit(1)
+            }
+            (node as *int)[0] = frame[0]
+            frame[0] = 0
+            let retire = ((node as *int)[0] == 0 && (node as *int)[SHADOW_W_FLAGS] != 0)
+            rawLockRelease(lockAddr)
+            if (retire) {
+                sysTlsThreadExit()
+            }
+        }
+    }
+}
+
+/// ABI-read: this thread's shadow-frame chain head (a `ShadowFrame` base), or
+/// 0 when nothing has been pushed on this thread yet (native
+/// `current_thread()` -> `GcThread.frames`).
+fn abiShadowHead() -> int {
+    unsafe {
+        if (shadowTlsSlot == -1) {
+            return 0
+        }
+        var node = sysTlsGet(shadowTlsSlot)
+        if (node == 0) {
+            return 0
+        }
+        return (node as *int)[0]
+    }
+}
+
+/// Lookup: the process registry head for a collector walk (native
+/// `all_threads()`). Read and walk between the lock calls; the caller holds
+/// the lock exactly as native's trace holds `lock_registry()`.
+fn abiShadowRegistryHead() -> int {
+    return shadowRegHead
+}
+
+/// Lookup: the number of linked thread nodes (counted by walking the chain the
+/// way native's `all_threads()` walk would). Includes dead nodes whose registry
+/// block has not emptied yet; those are reaped by the next collection.
+/// Diagnostic/test seam.
+fn abiShadowRegistryCount() -> int {
+    var count = 0
+    var node = shadowRegHead
+    while (node != 0) {
+        count = count + 1
+        unsafe {
+            node = (node as *int)[2]
+        }
+    }
+    return count
+}
+
+/// ABI: register the calling OS thread with the collector and return its id
+/// (native `pickle_gc_register_thread` -> `register_thread().id`, ids from 1).
+/// Idempotent per thread like the reference's `ensure_registered`.
+#[symbol("pickle_gc_register_thread")]
+fn abiGcRegisterThread() -> int {
+    unsafe {
+        shadowRegistryLockAcquire()
+        var node = shadowEnsureRegisteredLocked()
+        shadowRegistryLockRelease()
+        return (node as *int)[1]
+    }
+}
+
+/// Retire a thread's registry node at end of life. Three outcomes, all under
+/// `shadowLock`:
+///
+///   * the node still owns frames (a thread that unregistered itself while
+///     running) - leave it linked and live; its frames must stay walkable;
+///   * the node has no frames but its private registry block still holds live
+///     objects - free the temp-root array, mark the node dead (`LINKED = 2`)
+///     and leave it linked. The collector keeps sweeping the block, and
+///     `abiShadowReapDeadLocked` recycles the node once the block empties.
+///     Unlinking here would lose every object the thread allocated and that
+///     outlived it, which the sweep could then never free;
+///   * no frames, no registrations - unlink, free both arrays, recycle.
+///
+/// The doubly linked list makes the unlink straight-line, so no
+/// safepoint-bearing loop ever runs under `shadowLock` (the deadlock this
+/// function exists to remove). Nodes are recycled rather than
+/// `sysHeapFree`d: a lock-free diagnostic walk can still hold the pointer,
+/// and recycling keeps that read inside live process memory.
+fn abiShadowRetireNode(node: int) {
+    if (node == 0) {
+        return
+    }
+    var tempBase = 0
+    var regBase = 0
+    unsafe {
+        shadowRegistryLockAcquire()
+        let linked = (node as *int)[SHADOW_W_LINKED]
+        if (linked == 0 || linked == 2) {
+            shadowRegistryLockRelease()
+            return
+        }
+        if ((node as *int)[SHADOW_W_FRAMES] != 0) {
+            // Live thread: its chain is still in use. Detaching TLS is the
+            // caller's business; the node itself must stay linked.
+            shadowRegistryLockRelease()
+            return
+        }
+        tempBase = (node as *int)[SHADOW_W_TEMP_BASE]
+        (node as *int)[SHADOW_W_TEMP_BASE] = 0
+        (node as *int)[SHADOW_W_TEMP_COUNT] = 0
+        (node as *int)[SHADOW_W_TEMP_CAP] = 0
+        if ((node as *int)[SHADOW_W_REG_COUNT] != 0) {
+            (node as *int)[SHADOW_W_LINKED] = 2
+            shadowRegistryLockRelease()
+            if (tempBase != 0) {
+                free(tempBase as *int)
+            }
+            return
+        }
+        (node as *int)[SHADOW_W_LINKED] = 0
+        let prev = (node as *int)[SHADOW_W_PREV]
+        let next = (node as *int)[SHADOW_W_NEXT]
+        if (prev == 0) {
+            shadowRegHead = next
+        } else {
+            (prev as *int)[SHADOW_W_NEXT] = next
+        }
+        if (next != 0) {
+            (next as *int)[SHADOW_W_PREV] = prev
+        }
+        regBase = (node as *int)[SHADOW_W_REG_BASE]
+        (node as *int)[SHADOW_W_REG_BASE] = 0
+        (node as *int)[SHADOW_W_REG_COUNT] = 0
+        (node as *int)[SHADOW_W_REG_CAP] = 0
+        (node as *int)[SHADOW_W_NEXT] = 0
+        (node as *int)[SHADOW_W_PREV] = shadowFreeHead
+        shadowFreeHead = node
+        shadowRegistryLockRelease()
+    }
+    unsafe {
+        if (tempBase != 0) {
+            free(tempBase as *int)
+        }
+        if (regBase != 0) {
+            free(regBase as *int)
+        }
+    }
+}
+
+/// Recycle every dead node whose registry block the sweep has emptied. The
+/// collector calls this with `shadowLock` held, immediately after the per-node
+/// sweep, so each candidate's block is already compacted and its counters
+/// folded. The loop carries safepoint polls; that is safe only because the
+/// caller is the collector (`abiGcPoll` returns early in the COLLECTING
+/// state). A mutator must never call this.
+fn abiShadowReapDeadLocked() {
+    var prev = 0
+    var node = shadowRegHead
+    while (node != 0) {
+        unsafe {
+            let next = (node as *int)[SHADOW_W_NEXT]
+            if ((node as *int)[SHADOW_W_LINKED] == 2 && (node as *int)[SHADOW_W_FRAMES] == 0 && (node as *int)[SHADOW_W_REG_COUNT] == 0) {
+                if (prev == 0) {
+                    shadowRegHead = next
+                } else {
+                    (prev as *int)[SHADOW_W_NEXT] = next
+                }
+                if (next != 0) {
+                    (next as *int)[SHADOW_W_PREV] = prev
+                }
+                let regBase = (node as *int)[SHADOW_W_REG_BASE]
+                (node as *int)[SHADOW_W_REG_BASE] = 0
+                (node as *int)[SHADOW_W_REG_CAP] = 0
+                (node as *int)[SHADOW_W_LINKED] = 0
+                (node as *int)[SHADOW_W_NEXT] = 0
+                (node as *int)[SHADOW_W_PREV] = shadowFreeHead
+                shadowFreeHead = node
+                if (regBase != 0) {
+                    free(regBase as *int)
+                }
+            } else {
+                prev = node
+            }
+            node = next
+        }
+    }
+}
+
+/// ABI: unregister the calling OS thread from the collector (native
+/// `pickle_gc_unregister_thread`): detach the TLS handle, then retire the node.
+/// A never-registered thread is a no-op like the reference (node null check).
+/// End-of-life only: a node that still owns frames stays linked (its chain must
+/// stay walkable); a node with live registrations is marked dead so the sweep
+/// can still reach them.
+#[symbol("pickle_gc_unregister_thread")]
+fn abiGcUnregisterThread() {
+    unsafe {
+        if (shadowTlsSlot == -1) {
+            return
+        }
+        let node = sysTlsGet(shadowTlsSlot)
+        if (node == 0) {
+            return
+        }
+        let _ = sysTlsSet(shadowTlsSlot, 0)
+        abiShadowRetireNode(node)
+    }
+}
+
+

@@ -55,14 +55,14 @@ $srcs = @()
 switch ($Shapes) {
     "battery"  { $srcs += Get-ChildItem "tests\pickle\*.pkl" -File }
     "examples" { $srcs += Get-ChildItem "examples" -Recurse -Filter *.pkl -File }
-    "runtime"  { $srcs += Get-ChildItem "runtime\*.pkl" -File }
-    "self"     { $srcs += Get-ChildItem "compiler\*.pkl" -File; $srcs += Get-ChildItem "cli\*.pkl" -File }
+    "runtime"  { $srcs += Get-ChildItem "runtime" -Recurse -Filter *.pkl -File }
+    "self"     { $srcs += Get-ChildItem "compiler" -Recurse -Filter *.pkl -File; $srcs += Get-ChildItem "cli" -Recurse -Filter *.pkl -File }
     "all" {
         $srcs += Get-ChildItem "tests\pickle\*.pkl" -File
         $srcs += Get-ChildItem "examples" -Recurse -Filter *.pkl -File
-        $srcs += Get-ChildItem "compiler\*.pkl" -File
-        $srcs += Get-ChildItem "cli\*.pkl" -File
-        $srcs += Get-ChildItem "runtime\*.pkl" -File
+        $srcs += Get-ChildItem "compiler" -Recurse -Filter *.pkl -File
+        $srcs += Get-ChildItem "cli" -Recurse -Filter *.pkl -File
+        $srcs += Get-ChildItem "runtime" -Recurse -Filter *.pkl -File
     }
 }
 # Drop scratch/debug sources that are not part of the real surface. These are
@@ -100,7 +100,7 @@ foreach ($f in $srcs) {
 
 # ported symbol -> declaring file, from the #[symbol("...")] convention
 $ported = @{}
-foreach ($rf in Get-ChildItem "runtime\*.pkl" -File) {
+foreach ($rf in Get-ChildItem "runtime" -Recurse -Filter *.pkl -File) {
     $rt = [System.IO.File]::ReadAllText($rf.FullName)
     foreach ($m in [regex]::Matches($rt, '#\[symbol\("([^"]+)"\)\]')) {
         $ported[$m.Groups[1].Value] = $rf.Name
