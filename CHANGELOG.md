@@ -124,6 +124,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PKL_INTRINSIC_MANAGED_ALLOC=0` keeps the call and restores the target's
   earlier inline path.
 
+- Unboxing an `int` or `char` now uses one shared MIR shape: an odd slot word
+  is a tagged scalar and decodes with an arithmetic shift, anything else is a
+  box whose payload is word 3. The runtime body has no slow call, so the
+  expansion replaces the call outright; both selectors stop emitting their own
+  copy. `PKL_INTRINSIC_UNBOX=0` keeps the call and the earlier inline path.
+
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,
   writes, appends, fills, sorting, hashing, equality, and the collection

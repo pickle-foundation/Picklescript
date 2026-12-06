@@ -38,6 +38,8 @@ const LIST_CAP_MASK: int = 0x0FFFFFFFFFFFFFFF
 /// `MANAGED_MAX_BUMP` in runtime/gc/abi_raw.pkl: a larger request goes to the
 /// heap instead of the bump arena.
 const MANAGED_MAX_BUMP: int = 262144
+/// Byte offset of an int, char or bool box payload (`PAYLOAD_WORD` 3).
+const BOX_PAYLOAD_OFFSET: int = 24
 
 /// The three cells `abiManagedAlloc`'s bump path reads and writes.
 class AllocGlobals {
@@ -86,14 +88,16 @@ class IntrinsicOptions {
     var listSet: bool
     var listPush: bool
     var managedAlloc: bool
+    var unbox: bool
     /// Bit 1 managed, bit 2 int, bit 4 bool, bit 8 char.
     var pushMask: int = 15
 
-    constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool) {
+    constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool, unbox: bool) {
         this.listGet = listGet
         this.listSet = listSet
         this.listPush = listPush
         this.managedAlloc = managedAlloc
+        this.unbox = unbox
     }
 }
 
@@ -131,7 +135,8 @@ fn readIntrinsicOptions() -> IntrinsicOptions {
         intrinsicEnabled("LIST_GET"),
         intrinsicEnabled("LIST_SET"),
         intrinsicEnabled("LIST_PUSH"),
-        intrinsicEnabled("MANAGED_ALLOC"))
+        intrinsicEnabled("MANAGED_ALLOC"),
+        intrinsicEnabled("UNBOX"))
     if (options.listPush) {
         options.pushMask = pushVariantMask()
     } else {
@@ -234,6 +239,15 @@ fn variantOfScalarSymbol(symbol: string) -> string {
     "int"
 }
 
+/// Whether the call has a result temp. A word unbox with no result has no
+/// observable rewrite, so it keeps its call.
+fn callHasResult(destination: int?) -> bool {
+    match (destination) {
+        case some(_) -> true
+        case none -> false
+    }
+}
+
 /// Which expansion, if any, applies to this instruction. `none` means leave it
 /// as an ordinary call.
 fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptions, canExpandAlloc: bool) -> IntrinsicSite? {
@@ -251,6 +265,10 @@ fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptio
                         symbol = irModule.funcs[functionId].symbol
                     }
                 }
+            }
+            if (len(arguments) == 1 && options.unbox && callHasResult(destination)
+                    && (symbol == "pickle_unbox_i64" || symbol == "pickle_unbox_char")) {
+                return IntrinsicSite("unbox", "word", callee, destination, arguments)
             }
             if (len(arguments) == 1 && options.managedAlloc && canExpandAlloc && symbol == "pkl_abiManagedAlloc") {
                 return IntrinsicSite("alloc", "managed", callee, destination, arguments)
@@ -1075,6 +1093,66 @@ fn expandManagedAlloc(func: IrFunc, block: IrBlock, instructionIndex: int, site:
     joinBlock
 }
 
+/// `pickle_unbox_i64(obj)` and `pickle_unbox_char(obj)`: a slot word with bit
+/// 0 set is a tagged scalar `(v << 1) | 1`, decoded by one arithmetic shift;
+/// anything else is the ordinary box, whose payload is word 3. The runtime body
+/// has no other case and no slow call, so the expansion replaces the call.
+fn expandUnboxWord(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let split = splitBlock(block, instructionIndex)
+    let objectValue = site.arguments[0]
+    let resultSlot = allocateResultSlot(func, site.destination, IrTy.Int)
+
+    let taggedBlockId = state.blockId()
+    let boxedBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    let one = state.tempId()
+    let tagBits = state.tempId()
+    let zero = state.tempId()
+    let tagged = state.tempId()
+    block.instrs = split.prefix
+    block.instrs.push(IrInstr.Const(one, IrConst.Int(1)))
+    block.instrs.push(IrInstr.BinOp(tagBits, IrBinOp.BitAnd, objectValue, one))
+    block.instrs.push(IrInstr.Const(zero, IrConst.Int(0)))
+    block.instrs.push(IrInstr.BinOp(tagged, IrBinOp.Ne, tagBits, zero))
+    block.term = IrTerm.BranchIf(tagged, taggedBlockId, boxedBlockId)
+
+    let shifted = state.tempId()
+    var taggedInstrs = List<IrInstr>()
+    taggedInstrs.push(IrInstr.BinOp(shifted, IrBinOp.Shr, objectValue, one))
+    if (resultSlot >= 0) {
+        taggedInstrs.push(IrInstr.StoreSlot(resultSlot, shifted))
+    }
+    let taggedBlock = IrBlock(taggedBlockId, taggedInstrs, IrTerm.Branch(joinBlockId))
+
+    let payloadOffset = state.tempId()
+    let payloadAddress = state.tempId()
+    let payload = state.tempId()
+    var boxedInstrs = List<IrInstr>()
+    boxedInstrs.push(IrInstr.Const(payloadOffset, IrConst.Int(BOX_PAYLOAD_OFFSET)))
+    boxedInstrs.push(IrInstr.BinOp(payloadAddress, IrBinOp.Add, objectValue, payloadOffset))
+    boxedInstrs.push(IrInstr.LoadRaw(payload, payloadAddress, IrTy.Int))
+    if (resultSlot >= 0) {
+        boxedInstrs.push(IrInstr.StoreSlot(resultSlot, payload))
+    }
+    let boxedBlock = IrBlock(boxedBlockId, boxedInstrs, IrTerm.Branch(joinBlockId))
+
+    var joinInstrs = List<IrInstr>()
+    match (site.destination) {
+        case some(callDestination) -> joinInstrs.push(IrInstr.LoadSlot(callDestination, resultSlot))
+        case none -> {}
+    }
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+
+    state.appended.push(taggedBlock)
+    state.appended.push(boxedBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
 /// Expand every eligible call in one block. The continuation is rescanned so a
 /// block with two intrinsic calls expands both.
 fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: IntrinsicOptions, allocGlobals: AllocGlobals?, state: ExpansionState) -> bool {
@@ -1097,6 +1175,8 @@ fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: Intrin
                     case some(globals) -> tail = expandManagedAlloc(func, tail, instructionIndex, site, globals, state)
                     case none -> {}
                 }
+            } else if (site.kind == "unbox") {
+                tail = expandUnboxWord(func, tail, instructionIndex, site, state)
             } else {
                 tail = expandListPush(func, tail, instructionIndex, site, state)
             }
@@ -1132,7 +1212,7 @@ fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions, alloc
 /// not densely numbered is left untouched; its calls still work, just without
 /// the fast path.
 fn expandIntrinsicCallsWith(irModule: IrModule, options: IntrinsicOptions) -> IrModule {
-    if (!options.listGet && !options.listSet && !options.listPush && !options.managedAlloc) {
+    if (!options.listGet && !options.listSet && !options.listPush && !options.managedAlloc && !options.unbox) {
         return irModule
     }
     let allocGlobals = managedAllocGlobals(irModule)
