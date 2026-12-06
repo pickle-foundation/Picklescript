@@ -1,0 +1,333 @@
+module compiler.mir_verify_test
+
+import { Callee, IrBinOp, IrBlock, IrConst, IrExtern, IrFunc, IrGlobal, IrInstr, IrModule, IrParam, IrTerm, IrTy } from compiler.midend.ir
+import { verifyModule } from compiler.midend.verify
+
+// ---------------------------------------------------------------------------
+// The verifier is the backend's contract with the front end. These cases pin
+// both directions: well-formed modules pass, and each malformed shape produces
+// the diagnostic that names it. The shapes are hand-built PickleIR so a failure
+// points at one rule instead of a whole program.
+// ---------------------------------------------------------------------------
+
+fn emptyNames() -> Map<string, int> {
+    var names = {"": 0}
+    names.remove("")
+    names
+}
+
+fn emptyStrings() -> List<List<int>> {
+    var strings = [[0]]
+    strings.pop()
+    strings
+}
+
+fn moduleOf(funcs: List<IrFunc>) -> IrModule {
+    IrModule(funcs, List<IrExtern>(), emptyNames(), emptyStrings(), List<IrGlobal>())
+}
+
+fn moduleWith(funcs: List<IrFunc>, externs: List<IrExtern>, globals: List<IrGlobal>) -> IrModule {
+    IrModule(funcs, externs, emptyNames(), emptyStrings(), globals)
+}
+
+/// A function with no parameters, entry block 0 and the given blocks.
+fn functionOf(name: string, ret: IrTy, slots: List<IrTy>, blocks: List<IrBlock>) -> IrFunc {
+    IrFunc(name, name, List<IrParam>(), ret, slots, 0, blocks, false, false, List<string>())
+}
+
+fn blockOf(id: int, instrs: List<IrInstr>, term: IrTerm) -> IrBlock {
+    IrBlock(id, instrs, term)
+}
+
+fn unitExtern(symbol: string, params: List<IrTy>) -> IrExtern {
+    IrExtern(symbol, params, IrTy.Unit)
+}
+
+/// Whether any message contains `needle`.
+fn hasError(errors: List<string>, needle: string) -> bool {
+    var found = false
+    for (message in errors) {
+        if (message.contains(needle)) {
+            found = true
+        }
+    }
+    found
+}
+
+fn expectClean(irModule: IrModule) {
+    let errors = verifyModule(irModule)
+    if (len(errors) != 0) {
+        for (message in errors) {
+            println("unexpected MIR error: " + message)
+        }
+    }
+    expect(len(errors)).toBe(0)
+}
+
+fn expectError(irModule: IrModule, needle: string) {
+    let errors = verifyModule(irModule)
+    if (!hasError(errors, needle)) {
+        for (message in errors) {
+            println("MIR error was: " + message)
+        }
+    }
+    expect(hasError(errors, needle)).toBe(true)
+}
+
+fn intFunction(name: string, body: List<IrInstr>, term: IrTerm) -> IrFunc {
+    functionOf(name, IrTy.Int, List<IrTy>(), [blockOf(0, body, term)])
+}
+
+fn unitFunction(name: string, body: List<IrInstr>, term: IrTerm) -> IrFunc {
+    functionOf(name, IrTy.Unit, List<IrTy>(), [blockOf(0, body, term)])
+}
+
+describe("mir verifier accepts", {
+    test("an empty unit function", {
+        expectClean(moduleOf([unitFunction("f", List<IrInstr>(), IrTerm.Return(none))]))
+    })
+
+    test("straight-line integer math and a return", {
+        let func = intFunction("f", [
+            IrInstr.Const(0, IrConst.Int(2)),
+            IrInstr.Const(1, IrConst.Int(3)),
+            IrInstr.BinOp(2, IrBinOp.Mul, 0, 1),
+            IrInstr.BinOp(3, IrBinOp.Add, 2, 0)
+        ], IrTerm.Return(3))
+        expectClean(moduleOf([func]))
+    })
+
+    test("a diamond with a slot written on both arms", {
+        let func = functionOf("f", IrTy.Int, [IrTy.Int], [
+            blockOf(0, [
+                IrInstr.Const(0, IrConst.Bool(true))
+            ], IrTerm.BranchIf(0, 1, 2)),
+            blockOf(1, [
+                IrInstr.Const(1, IrConst.Int(7)),
+                IrInstr.StoreSlot(0, 1)
+            ], IrTerm.Branch(3)),
+            blockOf(2, [
+                IrInstr.Const(2, IrConst.Int(9)),
+                IrInstr.StoreSlot(0, 2)
+            ], IrTerm.Branch(3)),
+            blockOf(3, [
+                IrInstr.LoadSlot(3, 0)
+            ], IrTerm.Return(3))
+        ])
+        expectClean(moduleOf([func]))
+    })
+
+    test("an unreachable block whose own body is well formed", {
+        let func = unitFunction("f", List<IrInstr>(), IrTerm.Return(none))
+        let deadBlock = blockOf(7, [
+            IrInstr.Const(0, IrConst.Int(5)),
+            IrInstr.BinOp(1, IrBinOp.Add, 0, 0)
+        ], IrTerm.Return(none))
+        expectClean(moduleOf([IrFunc("f", "f", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, [func.blocks[0], deadBlock], false, false, List<string>())]))
+    })
+
+    test("an unreachable block that uses an undefined temp", {
+        // The front end's abstract-dispatch fallthrough is dead but still
+        // stores the temp it never allocated. The emitter drops the block, so
+        // the verifier must not treat that use as a codegen hazard.
+        let blocks = [
+            blockOf(0, [IrInstr.Const(0, IrConst.Bool(true))], IrTerm.BranchIf(0, 1, 2)),
+            blockOf(1, List<IrInstr>(), IrTerm.Return(none)),
+            blockOf(2, List<IrInstr>(), IrTerm.Unreachable()),
+            blockOf(3, [IrInstr.StoreSlot(0, 9)], IrTerm.Branch(1))
+        ]
+        let func = IrFunc("f", "f", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, blocks, false, false, List<string>())
+        expectClean(moduleOf([func]))
+    })
+
+    test("a unit result stored into a pointer slot", {
+        let func = functionOf("f", IrTy.Unit, [IrTy.Ptr], [
+            blockOf(0, [
+                IrInstr.Call(0, Callee.Extern(0), List<int>()),
+                IrInstr.StoreSlot(0, 0)
+            ], IrTerm.Return(none))
+        ])
+        expectClean(moduleWith([func], [unitExtern("pickle_support_tick", List<IrTy>())], List<IrGlobal>()))
+    })
+
+    test("string and pointer labels are the same word", {
+        let func = functionOf("f", IrTy.Unit, List<IrTy>(), [
+            blockOf(0, [
+                IrInstr.Const(0, IrConst.Str(0)),
+                IrInstr.Call(none, Callee.Extern(0), [0])
+            ], IrTerm.Return(none))
+        ])
+        var strings = [[65]]
+        let irModule = IrModule([func], [unitExtern("pickle_support_tick", [IrTy.Ptr])], emptyNames(), strings, List<IrGlobal>())
+        expectClean(irModule)
+    })
+
+    test("an int constant returned from a float function", {
+        let func = functionOf("f", IrTy.Float, List<IrTy>(), [
+            blockOf(0, [IrInstr.Const(0, IrConst.Int(0))], IrTerm.Return(0))
+        ])
+        expectClean(moduleOf([func]))
+    })
+
+    test("an int argument for a bool parameter", {
+        let func = functionOf("f", IrTy.Unit, List<IrTy>(), [
+            blockOf(0, [
+                IrInstr.Const(0, IrConst.Int(1)),
+                IrInstr.Call(none, Callee.Extern(0), [0])
+            ], IrTerm.Return(none))
+        ])
+        expectClean(moduleWith([func], [unitExtern("pickle_support_tick", [IrTy.Bool])], List<IrGlobal>()))
+    })
+})
+
+describe("mir verifier rejects", {
+    test("a temp defined twice", {
+        let func = unitFunction("f", [
+            IrInstr.Const(0, IrConst.Int(1)),
+            IrInstr.Const(0, IrConst.Int(2))
+        ], IrTerm.Return(none))
+        expectError(moduleOf([func]), "t0 is defined more than once")
+    })
+
+    test("a use with no definition", {
+        let func = unitFunction("f", [
+            IrInstr.Copy(0, 9)
+        ], IrTerm.Return(none))
+        expectError(moduleOf([func]), "uses undefined t9")
+    })
+
+    test("a use before the definition in the same block", {
+        let func = unitFunction("f", [
+            IrInstr.Copy(0, 1),
+            IrInstr.Const(1, IrConst.Int(4))
+        ], IrTerm.Return(none))
+        expectError(moduleOf([func]), "t1 is used before its definition")
+    })
+
+    test("a definition in a sibling arm", {
+        let func = unitFunction("f", List<IrInstr>(), IrTerm.Return(none))
+        let blocks = [
+            blockOf(0, [IrInstr.Const(0, IrConst.Bool(true))], IrTerm.BranchIf(0, 1, 2)),
+            blockOf(1, [IrInstr.Const(1, IrConst.Int(3))], IrTerm.Branch(3)),
+            blockOf(2, [IrInstr.Copy(2, 1)], IrTerm.Branch(3)),
+            blockOf(3, List<IrInstr>(), IrTerm.Return(none))
+        ]
+        let irModule = moduleOf([IrFunc("f", "f", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, blocks, false, false, List<string>())])
+        expectError(irModule, "does not dominate")
+    })
+
+    test("a definition in an unreachable block", {
+        let blocks = [
+            blockOf(0, [IrInstr.Const(0, IrConst.Bool(true))], IrTerm.BranchIf(0, 1, 2)),
+            blockOf(1, [IrInstr.Copy(1, 5)], IrTerm.Return(none)),
+            blockOf(2, List<IrInstr>(), IrTerm.Return(none)),
+            blockOf(9, [IrInstr.Const(5, IrConst.Int(1))], IrTerm.Return(none))
+        ]
+        let irModule = moduleOf([IrFunc("f", "f", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, blocks, false, false, List<string>())])
+        expectError(irModule, "does not dominate")
+    })
+
+    test("a branch to a missing block", {
+        let func = unitFunction("f", List<IrInstr>(), IrTerm.Branch(7))
+        expectError(moduleOf([func]), "branches to missing block 7")
+    })
+
+    test("a non-bool branch condition", {
+        let blocks = [
+            blockOf(0, [IrInstr.Const(0, IrConst.Int(1))], IrTerm.BranchIf(0, 1, 2)),
+            blockOf(1, List<IrInstr>(), IrTerm.Return(none)),
+            blockOf(2, List<IrInstr>(), IrTerm.Return(none))
+        ]
+        let irModule = moduleOf([IrFunc("f", "f", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, blocks, false, false, List<string>())])
+        expectError(irModule, "branch condition is int64")
+    })
+
+    test("a float returned from an int function", {
+        let func = intFunction("f", [
+            IrInstr.Const(0, IrConst.Int(1)),
+            IrInstr.Itof(1, 0)
+        ], IrTerm.Return(1))
+        expectError(moduleOf([func]), "returns float64 but the function returns int64")
+    })
+
+    test("a bare return from an int function", {
+        expectError(moduleOf([intFunction("f", List<IrInstr>(), IrTerm.Return(none))]), "bare return in a function returning int64")
+    })
+
+    test("a value returned from a unit function", {
+        expectError(moduleOf([unitFunction("f", [IrInstr.Const(0, IrConst.Int(1))], IrTerm.Return(0))]), "unit function returns int64")
+    })
+
+    test("a slot outside the frame", {
+        expectError(moduleOf([unitFunction("f", [IrInstr.LoadSlot(0, 0)], IrTerm.Return(none))]), "slot 0 out of range")
+    })
+
+    test("a global outside the module", {
+        expectError(moduleOf([unitFunction("f", [IrInstr.LoadGlobal(0, 0, IrTy.Int)], IrTerm.Return(none))]), "global 0 out of range")
+    })
+
+    test("a call with the wrong arity", {
+        let func = unitFunction("f", [
+            IrInstr.Const(0, IrConst.Int(1)),
+            IrInstr.Call(none, Callee.Extern(0), [0])
+        ], IrTerm.Return(none))
+        expectError(moduleWith([func], [unitExtern("pickle_support_tick", List<IrTy>())], List<IrGlobal>()), "call arity 1 does not match 0 parameters")
+    })
+
+    test("a call argument of the wrong representation", {
+        let func = unitFunction("f", [
+            IrInstr.Const(0, IrConst.Int(1)),
+            IrInstr.Call(none, Callee.Extern(0), [0])
+        ], IrTerm.Return(none))
+        expectError(moduleWith([func], [unitExtern("pickle_support_tick", [IrTy.Float])], List<IrGlobal>()), "argument 0 is int64 but the parameter is float64")
+    })
+
+    test("a string constant outside the pool", {
+        expectError(moduleOf([unitFunction("f", [IrInstr.Const(0, IrConst.Str(5))], IrTerm.Return(none))]), "string 5 out of range")
+    })
+
+    test("a float stored into an int slot", {
+        let func = functionOf("f", IrTy.Unit, [IrTy.Int], [
+            blockOf(0, [
+                IrInstr.Const(0, IrConst.Float(2.0)),
+                IrInstr.StoreSlot(0, 0)
+            ], IrTerm.Return(none))
+        ])
+        expectError(moduleOf([func]), "store of float64 into int64 slot")
+    })
+
+    test("a missing entry block", {
+        let func = functionOf("f", IrTy.Unit, List<IrTy>(), [blockOf(0, List<IrInstr>(), IrTerm.Return(none))])
+        let broken = IrFunc("f", "f", List<IrParam>(), IrTy.Unit, List<IrTy>(), 5, func.blocks, false, false, List<string>())
+        expectError(moduleOf([broken]), "entry block 5 does not exist")
+    })
+
+    test("a parameter whose slot has another representation", {
+        let func = IrFunc("f", "f", [IrParam("x", IrTy.Float)], IrTy.Unit, [IrTy.Int], 0, [
+            blockOf(0, List<IrInstr>(), IrTerm.Return(none))
+        ], false, false, List<string>())
+        expectError(moduleOf([func]), "parameter x is float64 but slot 0 is int64")
+    })
+
+    test("a duplicate block id", {
+        let func = functionOf("f", IrTy.Unit, List<IrTy>(), [
+            blockOf(0, List<IrInstr>(), IrTerm.Branch(0)),
+            blockOf(0, List<IrInstr>(), IrTerm.Return(none))
+        ])
+        expectError(moduleOf([func]), "duplicate block id 0")
+    })
+
+    test("a float raw address", {
+        let func = unitFunction("f", [
+            IrInstr.Const(0, IrConst.Float(1.0)),
+            IrInstr.LoadRaw(1, 0, IrTy.Int)
+        ], IrTerm.Return(none))
+        expectError(moduleOf([func]), "raw load address is float64")
+    })
+
+    test("a global loaded with the wrong type", {
+        let func = unitFunction("f", [IrInstr.LoadGlobal(0, 0, IrTy.Float)], IrTerm.Return(none))
+        let globals = [IrGlobal("g", IrTy.Int, true, none)]
+        expectError(moduleWith([func], List<IrExtern>(), globals), "loadglobal is float64 but global is int64")
+    })
+})

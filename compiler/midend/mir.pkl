@@ -1,0 +1,288 @@
+module compiler.midend.mir
+
+import { IrBlock, IrFunc, IrInstr, IrTerm } from compiler.midend.ir
+
+// ---------------------------------------------------------------------------
+// MIR: the checked middle form between PickleIR and the shared lowering.
+//
+// PickleIR already has the two properties MIR needs from its values: temps are
+// single-assignment, and every definition carries an explicit id. Slots stay
+// memory; turning them into SSA is a later pass. This module supplies the
+// structural view the verifier and the effect summary share:
+//
+//   * definitions and uses of each instruction and terminator;
+//   * the control-flow graph, including reachability from the entry block;
+//   * dominator sets, so a verifier can reject a use that the definition does
+//     not dominate;
+//   * the alias classes the effect summaries are built from.
+//
+// The instruction records stay in their existing form for now. The design's
+// compact stride encoding is a later step; readable accessors come first so
+// the verifier and effect tests can settle the semantics.
+// ---------------------------------------------------------------------------
+
+/// Alias classes for memory effects. They name the kind of storage, not a
+/// proof of non-aliasing: two different lists are both ALIAS_LIST.
+const ALIAS_SLOT: int = 1
+const ALIAS_LIST: int = 2
+const ALIAS_STRING: int = 4
+const ALIAS_MAP: int = 8
+const ALIAS_GLOBAL: int = 16
+const ALIAS_RAW: int = 32
+const ALIAS_HEAP: int = 64
+const ALIAS_ALL: int = 127
+
+/// Definition temp of an instruction, or -1 when it defines nothing.
+fn instrDef(instruction: IrInstr) -> int {
+    match (instruction) {
+        case IrInstr.Const(temp, _) -> temp
+        case IrInstr.UnOp(temp, _, _) -> temp
+        case IrInstr.BinOp(temp, _, _, _) -> temp
+        case IrInstr.Copy(temp, _) -> temp
+        case IrInstr.Itof(temp, _) -> temp
+        case IrInstr.Ftoi(temp, _) -> temp
+        case IrInstr.Chartoi(temp, _) -> temp
+        case IrInstr.Itochar(temp, _) -> temp
+        case IrInstr.LoadSlot(temp, _) -> temp
+        case IrInstr.LocalAddr(temp, _) -> temp
+        case IrInstr.GlobalAddr(temp, _) -> temp
+        case IrInstr.LoadGlobal(temp, _, _) -> temp
+        case IrInstr.LoadRaw(temp, _, _) -> temp
+        case IrInstr.Call(destination, _, _) -> {
+            match (destination) {
+                case some(temp) -> temp
+                case none -> -1
+            }
+        }
+        case IrInstr.CallInd(destination, _, _, _, _) -> {
+            match (destination) {
+                case some(temp) -> temp
+                case none -> -1
+            }
+        }
+        case _ -> -1
+    }
+}
+
+/// Temps read by an instruction, in operand order. Block ids in terminators are
+/// not values and never appear here.
+fn instrUses(instruction: IrInstr) -> List<int> {
+    match (instruction) {
+        case IrInstr.UnOp(_, _, value) -> [value]
+        case IrInstr.BinOp(_, _, left, right) -> [left, right]
+        case IrInstr.Copy(_, value) -> [value]
+        case IrInstr.Itof(_, value) -> [value]
+        case IrInstr.Ftoi(_, value) -> [value]
+        case IrInstr.Chartoi(_, value) -> [value]
+        case IrInstr.Itochar(_, value) -> [value]
+        case IrInstr.StoreSlot(_, value) -> [value]
+        case IrInstr.StoreGlobal(_, value, _) -> [value]
+        case IrInstr.LoadRaw(_, address, _) -> [address]
+        case IrInstr.StoreRaw(address, value, _) -> [address, value]
+        case IrInstr.Call(_, _, arguments) -> arguments
+        case IrInstr.CallInd(_, functionAddress, _, _, arguments) -> {
+            var uses = [functionAddress]
+            for (argument in arguments) {
+                uses.push(argument)
+            }
+            uses
+        }
+        case _ -> List<int>()
+    }
+}
+
+/// Temps read by a terminator, if any.
+fn termUses(terminator: IrTerm) -> List<int> {
+    match (terminator) {
+        case IrTerm.BranchIf(condition, _, _) -> [condition]
+        case IrTerm.Return(value) -> {
+            match (value) {
+                case some(returnedValue) -> [returnedValue]
+                case none -> List<int>()
+            }
+        }
+        case _ -> List<int>()
+    }
+}
+
+/// Control-flow graph in function block order. `entry` is the block index of
+/// `func.entry`, or -1 when the declared entry block is missing.
+class Cfg {
+    var blockIds: List<int>
+    var positions: Map<int, int>
+    var entry: int
+    var successors: List<List<int>>
+    var predecessors: List<List<int>>
+    var reachable: List<bool>
+
+    constructor(blockIds: List<int>, positions: Map<int, int>, entry: int, successors: List<List<int>>, predecessors: List<List<int>>, reachable: List<bool>) {
+        this.blockIds = blockIds
+        this.positions = positions
+        this.entry = entry
+        this.successors = successors
+        this.predecessors = predecessors
+        this.reachable = reachable
+    }
+}
+
+fn blockSuccs(terminator: IrTerm) -> List<int> {
+    match (terminator) {
+        case IrTerm.Branch(target) -> [target]
+        case IrTerm.BranchIf(_, thenBlock, elseBlock) -> [thenBlock, elseBlock]
+        case _ -> List<int>()
+    }
+}
+
+fn buildCfg(func: IrFunc) -> Cfg {
+    var blockIds: List<int> = []
+    var positions = {0: 0}
+    positions.remove(0)
+    for (block in func.blocks) {
+        positions[block.id] = len(blockIds)
+        blockIds.push(block.id)
+    }
+    var entry = 0 - 1
+    if (positions.has(func.entry)) {
+        entry = positions[func.entry]
+    }
+    var blockCount = len(blockIds)
+    var successors: List<List<int>> = []
+    var predecessors: List<List<int>> = []
+    var blockIndex = 0
+    while (blockIndex < blockCount) {
+        successors.push(List<int>())
+        predecessors.push(List<int>())
+        blockIndex = blockIndex + 1
+    }
+    blockIndex = 0
+    while (blockIndex < blockCount) {
+        let block = func.blocks[blockIndex]
+        for (target in blockSuccs(block.term)) {
+            if (positions.has(target)) {
+                let targetIndex = positions[target]
+                successors[blockIndex].push(targetIndex)
+                predecessors[targetIndex].push(blockIndex)
+            }
+        }
+        blockIndex = blockIndex + 1
+    }
+    var reachable: List<bool> = []
+    blockIndex = 0
+    while (blockIndex < blockCount) {
+        reachable.push(false)
+        blockIndex = blockIndex + 1
+    }
+    if (entry >= 0) {
+        var pending = [entry]
+        reachable[entry] = true
+        while (len(pending) > 0) {
+            let current = pending.pop()
+            for (successor in successors[current]) {
+                if (!reachable[successor]) {
+                    reachable[successor] = true
+                    pending.push(successor)
+                }
+            }
+        }
+    }
+    Cfg(blockIds, positions, entry, successors, predecessors, reachable)
+}
+
+/// Number of 64-bit words needed to hold one bit per block.
+fn domWordCount(blockCount: int) -> int {
+    (blockCount + 63) / 64
+}
+
+/// A bitset row with every bit 0..blockCount-1 (and possibly the padding bits)
+/// set to `fill`. Padding bits disappear through the intersection, so no
+/// masking is needed; they never appear in a query index.
+fn domRow(blockCount: int, fill: int) -> List<int> {
+    var row: List<int> = []
+    let wordCount = domWordCount(blockCount)
+    var wordIndex = 0
+    while (wordIndex < wordCount) {
+        row.push(fill)
+        wordIndex = wordIndex + 1
+    }
+    row
+}
+
+/// Dominator sets for the reachable blocks: bit `j` of `dominance[i]` is set
+/// when block `i` is dominated by block `j`. Unreachable blocks get an empty
+/// set and are skipped as predecessors, since entry reachability does not
+/// extend backwards along a dead edge into a live block. The entry block
+/// dominates only itself. A reachable non-entry block always has at least one
+/// reachable predecessor, so the intersection is never taken over an empty set.
+///
+/// Rows are 64-bit bitsets rather than one bool per block: a 1000-block
+/// function would otherwise allocate a million-element list per iteration.
+fn dominators(controlFlow: Cfg) -> List<List<int>> {
+    let blockCount = len(controlFlow.blockIds)
+    var dominance: List<List<int>> = []
+    var blockIndex = 0
+    while (blockIndex < blockCount) {
+        if (controlFlow.reachable[blockIndex]) {
+            dominance.push(domRow(blockCount, -1))
+        } else {
+            dominance.push(domRow(blockCount, 0))
+        }
+        blockIndex = blockIndex + 1
+    }
+    if (controlFlow.entry >= 0) {
+        var entryRow = domRow(blockCount, 0)
+        entryRow[controlFlow.entry / 64] = 1 << (controlFlow.entry % 64)
+        dominance[controlFlow.entry] = entryRow
+    }
+    let wordCount = domWordCount(blockCount)
+    var changed = true
+    while (changed) {
+        changed = false
+        blockIndex = 0
+        while (blockIndex < blockCount) {
+            if (controlFlow.reachable[blockIndex] && blockIndex != controlFlow.entry) {
+                var row: List<int> = []
+                var wordIndex = 0
+                while (wordIndex < wordCount) {
+                    var bits = -1
+                    var sawPredecessor = false
+                    for (predecessor in controlFlow.predecessors[blockIndex]) {
+                        if (controlFlow.reachable[predecessor]) {
+                            sawPredecessor = true
+                            bits = bits & dominance[predecessor][wordIndex]
+                        }
+                    }
+                    if (!sawPredecessor) {
+                        bits = 0
+                    }
+                    row.push(bits)
+                    wordIndex = wordIndex + 1
+                }
+                row[blockIndex / 64] = row[blockIndex / 64] | (1 << (blockIndex % 64))
+                var different = false
+                wordIndex = 0
+                while (wordIndex < wordCount) {
+                    if (row[wordIndex] != dominance[blockIndex][wordIndex]) {
+                        different = true
+                    }
+                    wordIndex = wordIndex + 1
+                }
+                if (different) {
+                    dominance[blockIndex] = row
+                    changed = true
+                }
+            }
+            blockIndex = blockIndex + 1
+        }
+    }
+    dominance
+}
+
+/// True when `definitionBlock` dominates `useBlock` (both block indexes).
+/// Unreachable blocks have no dominance relation; the verifier compensates with
+/// its any-definition rule there.
+fn dominates(dominance: List<List<int>>, definitionBlock: int, useBlock: int) -> bool {
+    if (definitionBlock < 0 || useBlock < 0 || useBlock >= len(dominance) || definitionBlock >= len(dominance)) {
+        return false
+    }
+    (dominance[useBlock][definitionBlock / 64] & (1 << (definitionBlock % 64))) != 0
+}

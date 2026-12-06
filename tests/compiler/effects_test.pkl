@@ -1,0 +1,222 @@
+module compiler.effects_test
+
+import { Callee, IrBlock, IrConst, IrExtern, IrFunc, IrGlobal, IrInstr, IrModule, IrParam, IrTerm, IrTy } from compiler.midend.ir
+import { ALIAS_ALL, ALIAS_GLOBAL, ALIAS_HEAP, ALIAS_RAW } from compiler.midend.mir
+import { Effects, callEffects, computeMayGC, effectsEqual, externEffects, externMayCollect, fullEffects, joinEffects, moduleEffects, noEffects, summarizeFunction } from compiler.midend.effects
+
+// ---------------------------------------------------------------------------
+// Call and memory effect summaries. The frame plan trusts `mayGC` completely:
+// a wrong "cannot collect" hides live locals from the collector. These cases
+// pin the whitelist, the leaf precision, and the propagation across a call
+// chain.
+// ---------------------------------------------------------------------------
+
+fn emptyNames() -> Map<string, int> {
+    var names = {"": 0}
+    names.remove("")
+    names
+}
+
+fn noMayGC() -> Map<string, bool> {
+    var mayCollect = {"": false}
+    mayCollect.remove("")
+    mayCollect
+}
+
+fn moduleOf(funcs: List<IrFunc>, externs: List<IrExtern>) -> IrModule {
+    IrModule(funcs, externs, emptyNames(), [[65]], List<IrGlobal>())
+}
+
+fn functionOf(name: string, body: List<IrInstr>) -> IrFunc {
+    IrFunc(name, name, List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, [IrBlock(0, body, IrTerm.Return(none))], false, false, List<string>())
+}
+
+fn callFunction(functionId: int) -> IrInstr {
+    IrInstr.Call(none, Callee.Func(functionId), List<int>())
+}
+
+fn callExtern(externId: int) -> IrInstr {
+    IrInstr.Call(none, Callee.Extern(externId), List<int>())
+}
+
+fn tickExtern() -> IrExtern {
+    IrExtern("pickle_support_tick", List<IrTy>(), IrTy.Unit)
+}
+
+describe("extern collection whitelist", {
+    test("read-only runtime helpers cannot collect", {
+        expect(externMayCollect("pickle_list_get")).toBe(false)
+        expect(externMayCollect("pickle_map_get")).toBe(false)
+        expect(externMayCollect("pickle_str_len")).toBe(false)
+        expect(externMayCollect("pickle_unbox_i64")).toBe(false)
+        expect(externMayCollect("__imp_memcpy")).toBe(false)
+        expect(externMayCollect("pickle_raw_alloc")).toBe(false)
+    })
+
+    test("allocating and unknown entry points stay conservative", {
+        expect(externMayCollect("pickle_list_new")).toBe(true)
+        expect(externMayCollect("abi_list_new")).toBe(true)
+        expect(externMayCollect("pickle_map_new")).toBe(true)
+        expect(externMayCollect("__imp_HeapAlloc_unknown")).toBe(true)
+    })
+
+    test("an extern summary reads and writes every alias class and may throw", {
+        let summary = externEffects("pickle_list_new")
+        expect(summary.reads).toBe(ALIAS_ALL)
+        expect(summary.writes).toBe(ALIAS_ALL)
+        expect(summary.mayGC).toBe(true)
+        expect(summary.mayThrow).toBe(true)
+    })
+
+    test("a whitelisted extern summary still may throw but cannot collect", {
+        let summary = externEffects("pickle_list_get")
+        expect(summary.mayGC).toBe(false)
+        expect(summary.mayThrow).toBe(true)
+    })
+})
+
+describe("leaf memory summaries", {
+    test("a body with no memory traffic reports nothing", {
+        let func = functionOf("f", [IrInstr.Const(0, IrConst.Int(1))])
+        let summary = summarizeFunction(func, noMayGC())
+        expect(summary.reads).toBe(0)
+        expect(summary.writes).toBe(0)
+        expect(summary.mayGC).toBe(false)
+        expect(summary.mayThrow).toBe(false)
+    })
+
+    test("slot traffic stays invisible to a caller", {
+        let func = IrFunc("f", "f", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, [
+            IrBlock(0, [IrInstr.LoadSlot(0, 0), IrInstr.StoreSlot(0, 0)], IrTerm.Return(none))
+        ], false, false, List<string>())
+        let summary = summarizeFunction(func, noMayGC())
+        expect(summary.reads).toBe(0)
+        expect(summary.writes).toBe(0)
+    })
+
+    test("globals and raw memory land in their alias classes", {
+        let func = functionOf("f", [
+            IrInstr.LoadGlobal(0, 0, IrTy.Int),
+            IrInstr.StoreGlobal(0, 0, IrTy.Int),
+            IrInstr.LoadRaw(0, 0, IrTy.Int),
+            IrInstr.StoreRaw(0, 0, IrTy.Int)
+        ])
+        let globals = [IrGlobal("g", IrTy.Int, true, none)]
+        let summary = summarizeFunction(func, noMayGC())
+        expect(summary.reads).toBe(ALIAS_GLOBAL | ALIAS_RAW | ALIAS_HEAP)
+        expect(summary.writes).toBe(ALIAS_GLOBAL | ALIAS_RAW | ALIAS_HEAP)
+        expect(summary.mayThrow).toBe(false)
+    })
+
+    test("any call widens reads and writes and may throw", {
+        let func = functionOf("f", [callExtern(0)])
+        var mayCollect = noMayGC()
+        mayCollect["f"] = true
+        let summary = summarizeFunction(func, mayCollect)
+        expect(summary.reads).toBe(ALIAS_ALL)
+        expect(summary.writes).toBe(ALIAS_ALL)
+        expect(summary.mayGC).toBe(true)
+        expect(summary.mayThrow).toBe(true)
+    })
+
+    test("may-GC is copied from the map, not guessed from the body", {
+        let func = functionOf("f", [callExtern(0)])
+        let summary = summarizeFunction(func, noMayGC())
+        expect(summary.mayGC).toBe(false)
+    })
+})
+
+describe("may-GC propagation", {
+    test("an unknown extern makes its caller collecting", {
+        let caller = functionOf("caller", [callExtern(0)])
+        let irModule = moduleOf([caller], [tickExtern()])
+        let mayCollect = computeMayGC(irModule)
+        expect(mayCollect.has("caller")).toBe(true)
+    })
+
+    test("collection flows backwards along a call chain", {
+        let leaf = functionOf("leaf", [callExtern(0)])
+        let middle = functionOf("middle", [callFunction(0)])
+        let caller = functionOf("caller", [callFunction(1)])
+        let irModule = moduleOf([leaf, middle, caller], [tickExtern()])
+        let mayCollect = computeMayGC(irModule)
+        expect(mayCollect.has("leaf")).toBe(true)
+        expect(mayCollect.has("middle")).toBe(true)
+        expect(mayCollect.has("caller")).toBe(true)
+    })
+
+    test("a chain of leaves stays collecting-free", {
+        let leaf = functionOf("leaf", List<IrInstr>())
+        let middle = functionOf("middle", [callFunction(0)])
+        let caller = functionOf("caller", [callFunction(1)])
+        let irModule = moduleOf([leaf, middle, caller], List<IrExtern>())
+        let mayCollect = computeMayGC(irModule)
+        expect(mayCollect.has("leaf")).toBe(false)
+        expect(mayCollect.has("middle")).toBe(false)
+        expect(mayCollect.has("caller")).toBe(false)
+    })
+
+    test("an indirect call is collecting", {
+        let func = functionOf("f", [IrInstr.CallInd(none, 0, List<IrTy>(), IrTy.Unit, List<int>())])
+        let irModule = moduleOf([func], List<IrExtern>())
+        expect(computeMayGC(irModule).has("f")).toBe(true)
+    })
+
+    test("the engine register is the seed", {
+        let func = IrFunc("pkl_abiEngineRegister", "pkl_abiEngineRegister", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, [
+            IrBlock(0, List<IrInstr>(), IrTerm.Return(none))
+        ], false, false, List<string>())
+        expect(computeMayGC(moduleOf([func], List<IrExtern>())).has("pkl_abiEngineRegister")).toBe(true)
+    })
+})
+
+describe("summary composition", {
+    test("noEffects and fullEffects are the two ends", {
+        expect(effectsEqual(noEffects(), Effects(0, 0, false, false))).toBe(true)
+        expect(effectsEqual(fullEffects(), Effects(ALIAS_ALL, ALIAS_ALL, true, true))).toBe(true)
+        expect(effectsEqual(noEffects(), fullEffects())).toBe(false)
+    })
+
+    test("join unions aliases and ORs the flags", {
+        let left = Effects(1, 2, false, false)
+        let right = Effects(4, 8, true, false)
+        let joined = joinEffects(left, right)
+        expect(joined.reads).toBe(5)
+        expect(joined.writes).toBe(10)
+        expect(joined.mayGC).toBe(true)
+        expect(joined.mayThrow).toBe(false)
+    })
+
+    test("class predicates read their bit", {
+        let summary = Effects(2, 8, false, false)
+        expect(summary.readsClass(2)).toBe(true)
+        expect(summary.readsClass(8)).toBe(false)
+        expect(summary.writesClass(8)).toBe(true)
+        expect(summary.writesClass(2)).toBe(false)
+    })
+
+    test("a direct call uses the callee summary", {
+        let func = IrFunc("f", "f", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, [
+            IrBlock(0, [IrInstr.LoadSlot(0, 0)], IrTerm.Return(none))
+        ], false, false, List<string>())
+        let irModule = moduleOf([func], List<IrExtern>())
+        let summaries = moduleEffects(irModule)
+        expect(effectsEqual(summaries["f"], summarizeFunction(func, computeMayGC(irModule)))).toBe(true)
+    })
+
+    test("a direct call with no summary falls back to the full effect", {
+        let func = functionOf("f", List<IrInstr>())
+        let irModule = moduleOf([func], List<IrExtern>())
+        var summaries: Map<string, Effects> = {"": noEffects()}
+        summaries.remove("")
+        let summary = callEffects(irModule, summaries, Callee.Func(0))
+        expect(effectsEqual(summary, fullEffects())).toBe(true)
+    })
+
+    test("an extern call uses the extern summary", {
+        let func = functionOf("f", List<IrInstr>())
+        let irModule = moduleOf([func], [tickExtern()])
+        let summary = callEffects(irModule, moduleEffects(irModule), Callee.Extern(0))
+        expect(effectsEqual(summary, externEffects("pickle_support_tick"))).toBe(true)
+    })
+})

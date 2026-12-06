@@ -1,0 +1,978 @@
+module compiler.midend.intrinsics
+
+import { Callee, IrBinOp, IrBlock, IrConst, IrFunc, IrInstr, IrModule, IrTerm, IrTy } from compiler.midend.ir
+import { instrDef, instrUses, termUses } from compiler.midend.mir
+import { sysEnvFlag } from runtime.system.abi_sys
+
+// ---------------------------------------------------------------------------
+// Shared intrinsic expansion.
+//
+// The hot list fast paths used to live in each ISA selector. This pass rewrites
+// a call to a runtime entry point into the target-independent fast path plus a
+// slow call, so both backends compile one shape.
+//
+// PickleIR has no phi and no block parameters, so a value-producing expansion
+// communicates through a result slot: the fast arms store, the continuation
+// loads once into the call's original destination temp. That keeps every temp
+// single-assignment, which the MIR verifier enforces.
+//
+// The fast arms only cover what the old inline sequences could prove: an
+// in-bounds read and the element spelling the list was built with. Anything
+// else goes to the runtime body, so the two paths cannot disagree about an
+// edge case.
+//
+// Each intrinsic has its own switch, `PKL_INTRINSIC_<NAME>`. The default is on;
+// `=0` turns the shared expansion off and leaves the call to the selector's old
+// inline path, which is the bisect fallback until that path is removed. The
+// selector reads the same options object, so the two spellings never both run.
+// ---------------------------------------------------------------------------
+
+/// Managed list layout, from runtime/object/abi_list.pkl:
+/// words 0..2 are the object header, then len, capacity and the element span.
+const LIST_LEN_WORD: int = 3
+const LIST_CAP_WORD: int = 4
+const LIST_DATA_WORD: int = 5
+const WORD_BYTES: int = 8
+/// Capacity word bits above the count: raw flag plus scalar kind.
+const LIST_CAP_MASK: int = 0x0FFFFFFFFFFFFFFF
+
+/// One switch per intrinsic. New entries are added here before their expansion
+/// lands so a selector can consult the same decision the mid-end made.
+///
+/// `pushMask` narrows the push family to one or more element spellings. It
+/// defaults to every spelling; the per-variant switches exist so a miscompile
+/// in one shape can be bisected without turning the whole family off.
+class IntrinsicOptions {
+    var listGet: bool
+    var listSet: bool
+    var listPush: bool
+    /// Bit 1 managed, bit 2 int, bit 4 bool, bit 8 char.
+    var pushMask: int = 15
+
+    constructor(listGet: bool, listSet: bool, listPush: bool) {
+        this.listGet = listGet
+        this.listSet = listSet
+        this.listPush = listPush
+    }
+}
+
+/// `PKL_INTRINSIC_<NAME>` is a three-state switch, like `PKL_VERIFY_MIR`:
+/// unset and any non-zero value enable, an explicit `0` disables.
+fn intrinsicEnabled(name: string) -> bool {
+    sysEnvFlag("PKL_INTRINSIC_" + name) != 0
+}
+
+/// A per-variant switch inherits the family switch when unset. Only an explicit
+/// `0` narrows the family.
+fn variantInherits(name: string) -> bool {
+    sysEnvFlag("PKL_INTRINSIC_" + name) != 0
+}
+
+fn pushVariantMask() -> int {
+    var mask = 0
+    if (variantInherits("PUSH_MANAGED")) {
+        mask = mask | 1
+    }
+    if (variantInherits("PUSH_INT")) {
+        mask = mask | 2
+    }
+    if (variantInherits("PUSH_BOOL")) {
+        mask = mask | 4
+    }
+    if (variantInherits("PUSH_CHAR")) {
+        mask = mask | 8
+    }
+    mask
+}
+
+fn readIntrinsicOptions() -> IntrinsicOptions {
+    let options = IntrinsicOptions(
+        intrinsicEnabled("LIST_GET"),
+        intrinsicEnabled("LIST_SET"),
+        intrinsicEnabled("LIST_PUSH"))
+    if (options.listPush) {
+        options.pushMask = pushVariantMask()
+    } else {
+        options.pushMask = 0
+    }
+    options
+}
+
+/// Fresh temp and block ids for one function's expansion. Block ids start at
+/// the end of the dense block list, so appending keeps `blocks[id]` valid.
+class ExpansionState {
+    var nextTemp: int
+    var nextBlock: int
+    var appended: List<IrBlock>
+
+    constructor(nextTemp: int, nextBlock: int) {
+        this.nextTemp = nextTemp
+        this.nextBlock = nextBlock
+        this.appended = List<IrBlock>()
+    }
+
+    fn tempId() -> int {
+        let temp = this.nextTemp
+        this.nextTemp = temp + 1
+        temp
+    }
+
+    fn blockId() -> int {
+        let block = this.nextBlock
+        this.nextBlock = block + 1
+        block
+    }
+}
+
+/// Highest temp id read or written by the function. Expansion ids start above
+/// it so they cannot collide with a temp the front end already allocated.
+fn maxTempId(func: IrFunc) -> int {
+    var highest = 0
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            let defined = instrDef(instruction)
+            if (defined > highest) {
+                highest = defined
+            }
+            for (value in instrUses(instruction)) {
+                if (value > highest) {
+                    highest = value
+                }
+            }
+        }
+        for (value in termUses(block.term)) {
+            if (value > highest) {
+                highest = value
+            }
+        }
+    }
+    highest
+}
+
+/// The backends index blocks by position in a few places, so expansion only
+/// runs on the dense ids the front end and the optimizer produce.
+fn blocksAreDense(func: IrFunc) -> bool {
+    var blockIndex = 0
+    while (blockIndex < len(func.blocks)) {
+        if (func.blocks[blockIndex].id != blockIndex) {
+            return false
+        }
+        blockIndex = blockIndex + 1
+    }
+    true
+}
+
+/// A runtime call that an expansion can replace. The callee is kept whole so the
+/// slow arm calls the same target the original instruction named: the runtime
+/// body may arrive as an extern or as a function merged into the module.
+class IntrinsicSite {
+    var kind: string
+    var variant: string
+    var callee: Callee
+    var destination: int?
+    var arguments: List<int>
+
+    constructor(kind: string, variant: string, callee: Callee, destination: int?, arguments: List<int>) {
+        this.kind = kind
+        this.variant = variant
+        this.callee = callee
+        this.destination = destination
+        this.arguments = arguments
+    }
+}
+
+/// The element spelling named by a typed list entry point.
+fn variantOfScalarSymbol(symbol: string) -> string {
+    if (symbol == "pickle_list_get_bool" || symbol == "pickle_list_set_bool" || symbol == "pickle_list_push_bool") {
+        return "bool"
+    }
+    if (symbol == "pickle_list_get_char" || symbol == "pickle_list_set_char" || symbol == "pickle_list_push_char") {
+        return "char"
+    }
+    "int"
+}
+
+/// Which expansion, if any, applies to this instruction. `none` means leave it
+/// as an ordinary call.
+fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptions) -> IntrinsicSite? {
+    match (instruction) {
+        case IrInstr.Call(destination, callee, arguments) -> {
+            var symbol = ""
+            match (callee) {
+                case Callee.Extern(externId) -> {
+                    if (externId >= 0 && externId < len(irModule.externs)) {
+                        symbol = irModule.externs[externId].symbol
+                    }
+                }
+                case Callee.Func(functionId) -> {
+                    if (functionId >= 0 && functionId < len(irModule.funcs)) {
+                        symbol = irModule.funcs[functionId].symbol
+                    }
+                }
+            }
+            if (len(arguments) == 2) {
+                if (options.listGet) {
+                    if (symbol == "pickle_list_get") {
+                        return IntrinsicSite("get", "managed", callee, destination, arguments)
+                    }
+                    if (symbol == "pickle_list_get_int" || symbol == "pickle_list_get_bool" || symbol == "pickle_list_get_char") {
+                        return IntrinsicSite("get", variantOfScalarSymbol(symbol), callee, destination, arguments)
+                    }
+                }
+                if (options.listPush) {
+                    if ((options.pushMask & 1) != 0 && symbol == "pickle_list_push") {
+                        return IntrinsicSite("push", "managed", callee, destination, arguments)
+                    }
+                    if ((options.pushMask & 2) != 0 && symbol == "pickle_list_push_int") {
+                        return IntrinsicSite("push", "int", callee, destination, arguments)
+                    }
+                    if ((options.pushMask & 4) != 0 && symbol == "pickle_list_push_bool") {
+                        return IntrinsicSite("push", "bool", callee, destination, arguments)
+                    }
+                    if ((options.pushMask & 8) != 0 && symbol == "pickle_list_push_char") {
+                        return IntrinsicSite("push", "char", callee, destination, arguments)
+                    }
+                }
+            }
+            if (len(arguments) == 3 && options.listSet) {
+                if (symbol == "pickle_list_set") {
+                    return IntrinsicSite("set", "managed", callee, destination, arguments)
+                }
+                if (symbol == "pickle_list_set_int" || symbol == "pickle_list_set_bool" || symbol == "pickle_list_set_char") {
+                    return IntrinsicSite("set", variantOfScalarSymbol(symbol), callee, destination, arguments)
+                }
+            }
+        }
+        case _ -> {}
+    }
+    none
+}
+
+/// The original block cut around one call: everything before it, everything
+/// after it, and the terminator the continuation inherits.
+class BlockSplit {
+    var prefix: List<IrInstr>
+    var remainder: List<IrInstr>
+    var terminator: IrTerm
+
+    constructor(prefix: List<IrInstr>, remainder: List<IrInstr>, terminator: IrTerm) {
+        this.prefix = prefix
+        this.remainder = remainder
+        this.terminator = terminator
+    }
+}
+
+fn splitBlock(block: IrBlock, instructionIndex: int) -> BlockSplit {
+    var prefix = List<IrInstr>()
+    var position = 0
+    while (position < instructionIndex) {
+        prefix.push(block.instrs[position])
+        position = position + 1
+    }
+    var remainder = List<IrInstr>()
+    position = instructionIndex + 1
+    while (position < len(block.instrs)) {
+        remainder.push(block.instrs[position])
+        position = position + 1
+    }
+    BlockSplit(prefix, remainder, block.term)
+}
+
+/// Guard temps shared by the indexed list operations: the length check rejects
+/// both a negative index and one past the end, and the capacity sign says
+/// whether the element span holds managed words or bare scalars.
+class ListIndexGuard {
+    var inBounds: int
+    var rawList: int
+    var length: int
+    var lengthAddress: int
+    var zero: int
+
+    constructor(inBounds: int, rawList: int, length: int, lengthAddress: int, zero: int) {
+        this.inBounds = inBounds
+        this.rawList = rawList
+        this.length = length
+        this.lengthAddress = lengthAddress
+        this.zero = zero
+    }
+}
+
+fn appendListIndexGuard(state: ExpansionState, guard: List<IrInstr>, listValue: int, indexValue: int) -> ListIndexGuard {
+    let lengthOffset = state.tempId()
+    let lengthAddress = state.tempId()
+    let length = state.tempId()
+    let zero = state.tempId()
+    let nonNegative = state.tempId()
+    let inRange = state.tempId()
+    let inBounds = state.tempId()
+    let capacityOffset = state.tempId()
+    let capacityAddress = state.tempId()
+    let capacity = state.tempId()
+    let rawList = state.tempId()
+    guard.push(IrInstr.Const(lengthOffset, IrConst.Int(LIST_LEN_WORD * WORD_BYTES)))
+    guard.push(IrInstr.BinOp(lengthAddress, IrBinOp.Add, listValue, lengthOffset))
+    guard.push(IrInstr.LoadRaw(length, lengthAddress, IrTy.Int))
+    guard.push(IrInstr.Const(zero, IrConst.Int(0)))
+    // Two signed compares instead of one unsigned compare: PickleIR has no
+    // unsigned relational op, and a negative index must not read below `data`.
+    guard.push(IrInstr.BinOp(nonNegative, IrBinOp.Le, zero, indexValue))
+    guard.push(IrInstr.BinOp(inRange, IrBinOp.Lt, indexValue, length))
+    guard.push(IrInstr.BinOp(inBounds, IrBinOp.BitAnd, nonNegative, inRange))
+    guard.push(IrInstr.Const(capacityOffset, IrConst.Int(LIST_CAP_WORD * WORD_BYTES)))
+    guard.push(IrInstr.BinOp(capacityAddress, IrBinOp.Add, listValue, capacityOffset))
+    guard.push(IrInstr.LoadRaw(capacity, capacityAddress, IrTy.Int))
+    // A raw list stores bare scalar words in its span, so it cannot hand a slot
+    // back as a managed pointer and cannot accept one. Its capacity word has the
+    // sign bit set; the runtime body applies the stored scalar kind.
+    guard.push(IrInstr.BinOp(rawList, IrBinOp.Lt, capacity, zero))
+    ListIndexGuard(inBounds, rawList, length, lengthAddress, zero)
+}
+
+/// The append guard: the length must stay below the capacity (the capacity word
+/// carries the raw flag and kind above its count), and the same raw flag picks
+/// which arm can store the incoming word unchanged.
+class ListPushGuard {
+    var hasRoom: int
+    var rawList: int
+    var length: int
+    var lengthAddress: int
+    var zero: int
+
+    constructor(hasRoom: int, rawList: int, length: int, lengthAddress: int, zero: int) {
+        this.hasRoom = hasRoom
+        this.rawList = rawList
+        this.length = length
+        this.lengthAddress = lengthAddress
+        this.zero = zero
+    }
+}
+
+fn appendListPushGuard(state: ExpansionState, guard: List<IrInstr>, listValue: int) -> ListPushGuard {
+    let lengthOffset = state.tempId()
+    let lengthAddress = state.tempId()
+    let length = state.tempId()
+    let capacityOffset = state.tempId()
+    let capacityAddress = state.tempId()
+    let capacityWord = state.tempId()
+    let capacityMask = state.tempId()
+    let capacity = state.tempId()
+    let zero = state.tempId()
+    let rawList = state.tempId()
+    let hasRoom = state.tempId()
+    guard.push(IrInstr.Const(lengthOffset, IrConst.Int(LIST_LEN_WORD * WORD_BYTES)))
+    guard.push(IrInstr.BinOp(lengthAddress, IrBinOp.Add, listValue, lengthOffset))
+    guard.push(IrInstr.LoadRaw(length, lengthAddress, IrTy.Int))
+    guard.push(IrInstr.Const(capacityOffset, IrConst.Int(LIST_CAP_WORD * WORD_BYTES)))
+    guard.push(IrInstr.BinOp(capacityAddress, IrBinOp.Add, listValue, capacityOffset))
+    guard.push(IrInstr.LoadRaw(capacityWord, capacityAddress, IrTy.Int))
+    guard.push(IrInstr.Const(capacityMask, IrConst.Int(LIST_CAP_MASK)))
+    guard.push(IrInstr.BinOp(capacity, IrBinOp.BitAnd, capacityWord, capacityMask))
+    guard.push(IrInstr.Const(zero, IrConst.Int(0)))
+    guard.push(IrInstr.BinOp(rawList, IrBinOp.Lt, capacityWord, zero))
+    guard.push(IrInstr.BinOp(hasRoom, IrBinOp.Lt, length, capacity))
+    ListPushGuard(hasRoom, rawList, length, lengthAddress, zero)
+}
+
+/// A raw list slot holds one full word, but a bool temp only owns its low byte
+/// and a char temp its low 32 bits. A 64-bit read of such a home would keep
+/// whatever the neighbouring slots left behind. `Chartoi` loads the source at
+/// its own width and writes a full word, which is exactly the zero-extension
+/// the slot needs, and both targets lower it that way.
+fn appendWordValue(state: ExpansionState, instructions: List<IrInstr>, value: int, variant: string) -> int {
+    if (variant != "bool" && variant != "char") {
+        return value
+    }
+    let word = state.tempId()
+    instructions.push(IrInstr.Chartoi(word, value))
+    word
+}
+
+/// Element address from an already loaded data pointer and an index.
+fn appendElementAddress(state: ExpansionState, instructions: List<IrInstr>, data: int, indexValue: int) -> int {
+    let shift = state.tempId()
+    let scaledIndex = state.tempId()
+    let elementAddress = state.tempId()
+    instructions.push(IrInstr.Const(shift, IrConst.Int(3)))
+    instructions.push(IrInstr.BinOp(scaledIndex, IrBinOp.Shl, indexValue, shift))
+    instructions.push(IrInstr.BinOp(elementAddress, IrBinOp.Add, data, scaledIndex))
+    elementAddress
+}
+
+/// Load the element span pointer.
+fn appendDataPointer(state: ExpansionState, instructions: List<IrInstr>, listValue: int) -> int {
+    let dataOffset = state.tempId()
+    let dataAddress = state.tempId()
+    let data = state.tempId()
+    instructions.push(IrInstr.Const(dataOffset, IrConst.Int(LIST_DATA_WORD * WORD_BYTES)))
+    instructions.push(IrInstr.BinOp(dataAddress, IrBinOp.Add, listValue, dataOffset))
+    instructions.push(IrInstr.LoadRaw(data, dataAddress, IrTy.Ptr))
+    data
+}
+
+/// The tagged spelling of a scalar: `(v << 1) | 1`, plus the exact window test
+/// `(v << 1) >> 1 == v` the old inline sequences used. A value outside the
+/// window needs an allocating box, which stays in the runtime body.
+class TagEncoding {
+    var tagged: int
+    var inWindow: int
+
+    constructor(tagged: int, inWindow: int) {
+        this.tagged = tagged
+        this.inWindow = inWindow
+    }
+}
+
+fn appendTagEncoding(state: ExpansionState, instructions: List<IrInstr>, value: int, one: int) -> TagEncoding {
+    let shifted = state.tempId()
+    let tagged = state.tempId()
+    let roundTrip = state.tempId()
+    let inWindow = state.tempId()
+    instructions.push(IrInstr.BinOp(shifted, IrBinOp.Shl, value, one))
+    instructions.push(IrInstr.BinOp(tagged, IrBinOp.BitOr, shifted, one))
+    instructions.push(IrInstr.BinOp(roundTrip, IrBinOp.Shr, shifted, one))
+    instructions.push(IrInstr.BinOp(inWindow, IrBinOp.Eq, roundTrip, value))
+    TagEncoding(tagged, inWindow)
+}
+
+/// Both conditions are 0/1 words, so a bitwise and is the conjunction.
+fn appendAnd(state: ExpansionState, instructions: List<IrInstr>, left: int, right: int) -> int {
+    let combined = state.tempId()
+    instructions.push(IrInstr.BinOp(combined, IrBinOp.BitAnd, left, right))
+    combined
+}
+
+fn appendOr(state: ExpansionState, instructions: List<IrInstr>, left: int, right: int) -> int {
+    let combined = state.tempId()
+    instructions.push(IrInstr.BinOp(combined, IrBinOp.BitOr, left, right))
+    combined
+}
+
+/// Invert a 0/1 condition temp.
+fn appendNot(state: ExpansionState, instructions: List<IrInstr>, value: int, zero: int) -> int {
+    let inverted = state.tempId()
+    instructions.push(IrInstr.BinOp(inverted, IrBinOp.Eq, value, zero))
+    inverted
+}
+
+/// A call destination still has a defining instruction after the split. Unit
+/// calls carry the front end's integer zero, so the continuation recreates it.
+fn appendUnitResult(destination: int?, instructions: List<IrInstr>) {
+    match (destination) {
+        case some(temp) -> instructions.push(IrInstr.Const(temp, IrConst.Int(0)))
+        case none -> {}
+    }
+}
+
+/// The result slot is only needed when the call produces a value the rest of
+/// the function reads. A discarded read still runs its slow path, but not the
+/// funnel.
+fn allocateResultSlot(func: IrFunc, destination: int?, slotTy: IrTy) -> int {
+    match (destination) {
+        case some(_) -> {
+            let slot = len(func.slots)
+            func.slots.push(slotTy)
+            slot
+        }
+        case none -> 0 - 1
+    }
+}
+
+/// The join of every list read: reload the funnel slot, and for a bool read
+/// normalize the decoded word the same way the runtime body does.
+fn appendReadJoin(split: BlockSplit, destination: int?, resultSlot: int, wantBool: bool, zero: int, state: ExpansionState) -> List<IrInstr> {
+    var joinInstrs = List<IrInstr>()
+    if (resultSlot >= 0) {
+        match (destination) {
+            case some(callDestination) -> {
+                if (wantBool) {
+                    let decoded = state.tempId()
+                    joinInstrs.push(IrInstr.LoadSlot(decoded, resultSlot))
+                    joinInstrs.push(IrInstr.BinOp(callDestination, IrBinOp.Ne, decoded, zero))
+                } else {
+                    joinInstrs.push(IrInstr.LoadSlot(callDestination, resultSlot))
+                }
+            }
+            case none -> {}
+        }
+    }
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+    joinInstrs
+}
+
+/// A managed read takes the fast arm when the list already stores managed
+/// words; a raw list needs the runtime's kind-driven re-box.
+fn expandManagedListGet(func: IrFunc, block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let indexValue = site.arguments[1]
+    let resultSlot = allocateResultSlot(func, site.destination, IrTy.Ptr)
+
+    var guard = List<IrInstr>()
+    let indexGuard = appendListIndexGuard(state, guard, listValue, indexValue)
+    let notRaw = appendNot(state, guard, indexGuard.rawList, indexGuard.zero)
+    let fastCondition = appendAnd(state, guard, indexGuard.inBounds, notRaw)
+
+    let fastBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, indexValue)
+    let element = state.tempId()
+    fastInstrs.push(IrInstr.LoadRaw(element, elementAddress, IrTy.Ptr))
+    fastInstrs.push(IrInstr.StoreSlot(resultSlot, element))
+
+    let returned = state.tempId()
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(returned, site.callee, site.arguments))
+    slowInstrs.push(IrInstr.StoreSlot(resultSlot, returned))
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+    block.term = IrTerm.BranchIf(fastCondition, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    let joinBlock = IrBlock(joinBlockId, appendReadJoin(split, site.destination, resultSlot, false, indexGuard.zero, state), split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+/// A scalar read handles both spellings: a raw slot is the value, a managed
+/// slot is either a tagged word or a box whose payload is word 3.
+fn expandScalarListGet(func: IrFunc, block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let indexValue = site.arguments[1]
+    let resultSlot = allocateResultSlot(func, site.destination, IrTy.Int)
+
+    var guard = List<IrInstr>()
+    let indexGuard = appendListIndexGuard(state, guard, listValue, indexValue)
+
+    let spellingBlockId = state.blockId()
+    let rawResultId = state.blockId()
+    let decodeBlockId = state.blockId()
+    let taggedBlockId = state.blockId()
+    let payloadBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var spellingInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, spellingInstrs, listValue)
+    let elementAddress = appendElementAddress(state, spellingInstrs, data, indexValue)
+    let element = state.tempId()
+    spellingInstrs.push(IrInstr.LoadRaw(element, elementAddress, IrTy.Int))
+    let one = state.tempId()
+    spellingInstrs.push(IrInstr.Const(one, IrConst.Int(1)))
+    let tagBit = state.tempId()
+    spellingInstrs.push(IrInstr.BinOp(tagBit, IrBinOp.BitAnd, element, one))
+    // A branch condition must be a bool, and a bit test is a word; compare it
+    // against zero so the verifier sees the same type the machine will test.
+    let isTagged = state.tempId()
+    spellingInstrs.push(IrInstr.BinOp(isTagged, IrBinOp.Ne, tagBit, indexGuard.zero))
+
+    var rawInstrs = List<IrInstr>()
+    if (resultSlot >= 0) {
+        rawInstrs.push(IrInstr.StoreSlot(resultSlot, element))
+    }
+
+    var taggedInstrs = List<IrInstr>()
+    let shifted = state.tempId()
+    taggedInstrs.push(IrInstr.BinOp(shifted, IrBinOp.Shr, element, one))
+    if (resultSlot >= 0) {
+        taggedInstrs.push(IrInstr.StoreSlot(resultSlot, shifted))
+    }
+
+    var payloadInstrs = List<IrInstr>()
+    let payloadOffset = state.tempId()
+    let payloadAddress = state.tempId()
+    let payload = state.tempId()
+    payloadInstrs.push(IrInstr.Const(payloadOffset, IrConst.Int(3 * WORD_BYTES)))
+    payloadInstrs.push(IrInstr.BinOp(payloadAddress, IrBinOp.Add, element, payloadOffset))
+    payloadInstrs.push(IrInstr.LoadRaw(payload, payloadAddress, IrTy.Int))
+    if (resultSlot >= 0) {
+        payloadInstrs.push(IrInstr.StoreSlot(resultSlot, payload))
+    }
+
+    let returned = state.tempId()
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(returned, site.callee, site.arguments))
+    if (resultSlot >= 0) {
+        slowInstrs.push(IrInstr.StoreSlot(resultSlot, returned))
+    }
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+    block.term = IrTerm.BranchIf(indexGuard.inBounds, spellingBlockId, slowBlockId)
+    let spellingBlock = IrBlock(spellingBlockId, spellingInstrs, IrTerm.BranchIf(indexGuard.rawList, rawResultId, decodeBlockId))
+    let rawBlock = IrBlock(rawResultId, rawInstrs, IrTerm.Branch(joinBlockId))
+    let decodeBlock = IrBlock(decodeBlockId, List<IrInstr>(), IrTerm.BranchIf(isTagged, taggedBlockId, payloadBlockId))
+    let taggedBlock = IrBlock(taggedBlockId, taggedInstrs, IrTerm.Branch(joinBlockId))
+    let payloadBlock = IrBlock(payloadBlockId, payloadInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    let joinBlock = IrBlock(joinBlockId, appendReadJoin(split, site.destination, resultSlot, site.variant == "bool", indexGuard.zero, state), split.terminator)
+    state.appended.push(spellingBlock)
+    state.appended.push(rawBlock)
+    state.appended.push(decodeBlock)
+    state.appended.push(taggedBlock)
+    state.appended.push(payloadBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+fn expandListGet(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let split = splitBlock(block, instructionIndex)
+    if (site.variant == "managed") {
+        expandManagedListGet(func, block, split, site, state)
+    } else {
+        expandScalarListGet(func, block, split, site, state)
+    }
+}
+
+class ScalarSetGuard {
+    var fastCondition: int
+    var taggedWord: int
+
+    constructor(fastCondition: int, taggedWord: int) {
+        this.fastCondition = fastCondition
+        this.taggedWord = taggedWord
+    }
+}
+
+/// A scalar set sees the tagged spelling only for int and byte; bool and char
+/// need a boxed value, which the runtime body owns. `taggedWord` is the word the
+/// non-raw arm stores, or 0 when the variant has no tagged arm.
+fn appendScalarSetGuard(state: ExpansionState, guard: List<IrInstr>, indexGuard: ListIndexGuard, site: IntrinsicSite, storedValue: int) -> ScalarSetGuard {
+    if (site.variant != "int") {
+        return ScalarSetGuard(appendAnd(state, guard, indexGuard.inBounds, indexGuard.rawList), 0)
+    }
+    let one = state.tempId()
+    guard.push(IrInstr.Const(one, IrConst.Int(1)))
+    let encoding = appendTagEncoding(state, guard, storedValue, one)
+    let spellingFast = appendOr(state, guard, indexGuard.rawList, encoding.inWindow)
+    ScalarSetGuard(appendAnd(state, guard, indexGuard.inBounds, spellingFast), encoding.tagged)
+}
+
+fn expandManagedListSet(block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let indexValue = site.arguments[1]
+    let storedValue = site.arguments[2]
+
+    var guard = List<IrInstr>()
+    let indexGuard = appendListIndexGuard(state, guard, listValue, indexValue)
+    let notRaw = appendNot(state, guard, indexGuard.rawList, indexGuard.zero)
+    let fastCondition = appendAnd(state, guard, indexGuard.inBounds, notRaw)
+
+    let fastBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, indexValue)
+    fastInstrs.push(IrInstr.StoreRaw(elementAddress, storedValue, IrTy.Ptr))
+
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(none, site.callee, site.arguments))
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+    block.term = IrTerm.BranchIf(fastCondition, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    var joinInstrs = List<IrInstr>()
+    appendUnitResult(site.destination, joinInstrs)
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+fn expandScalarListSet(block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let indexValue = site.arguments[1]
+    let storedValue = site.arguments[2]
+
+    var guard = List<IrInstr>()
+    let indexGuard = appendListIndexGuard(state, guard, listValue, indexValue)
+    let setGuard = appendScalarSetGuard(state, guard, indexGuard, site, storedValue)
+
+    var joinInstrs = List<IrInstr>()
+    appendUnitResult(site.destination, joinInstrs)
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(none, site.callee, site.arguments))
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+
+    if (site.variant != "int") {
+        let fastBlockId = state.blockId()
+        let slowBlockId = state.blockId()
+        let joinBlockId = state.blockId()
+        var fastInstrs = List<IrInstr>()
+        let data = appendDataPointer(state, fastInstrs, listValue)
+        let elementAddress = appendElementAddress(state, fastInstrs, data, indexValue)
+        let storeValue = appendWordValue(state, fastInstrs, storedValue, site.variant)
+        fastInstrs.push(IrInstr.StoreRaw(elementAddress, storeValue, IrTy.Int))
+        block.term = IrTerm.BranchIf(setGuard.fastCondition, fastBlockId, slowBlockId)
+        let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+        let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+        let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+        state.appended.push(fastBlock)
+        state.appended.push(slowBlock)
+        state.appended.push(joinBlock)
+        return joinBlock
+    }
+
+    let fastBlockId = state.blockId()
+    let rawStoreId = state.blockId()
+    let taggedStoreId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, indexValue)
+    let rawInstrs = [IrInstr.StoreRaw(elementAddress, storedValue, IrTy.Int)]
+    let taggedInstrs = [IrInstr.StoreRaw(elementAddress, setGuard.taggedWord, IrTy.Int)]
+
+    block.term = IrTerm.BranchIf(setGuard.fastCondition, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.BranchIf(indexGuard.rawList, rawStoreId, taggedStoreId))
+    let rawBlock = IrBlock(rawStoreId, rawInstrs, IrTerm.Branch(joinBlockId))
+    let taggedBlock = IrBlock(taggedStoreId, taggedInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(rawBlock)
+    state.appended.push(taggedBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+fn expandListSet(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let split = splitBlock(block, instructionIndex)
+    if (site.variant == "managed") {
+        expandManagedListSet(block, split, site, state)
+    } else {
+        expandScalarListSet(block, split, site, state)
+    }
+}
+
+fn expandManagedListPush(block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let storedValue = site.arguments[1]
+
+    var guard = List<IrInstr>()
+    let pushGuard = appendListPushGuard(state, guard, listValue)
+    let notRaw = appendNot(state, guard, pushGuard.rawList, pushGuard.zero)
+    let fastCondition = appendAnd(state, guard, pushGuard.hasRoom, notRaw)
+
+    let fastBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, pushGuard.length)
+    fastInstrs.push(IrInstr.StoreRaw(elementAddress, storedValue, IrTy.Ptr))
+    let one = state.tempId()
+    let nextLength = state.tempId()
+    fastInstrs.push(IrInstr.Const(one, IrConst.Int(1)))
+    fastInstrs.push(IrInstr.BinOp(nextLength, IrBinOp.Add, pushGuard.length, one))
+    fastInstrs.push(IrInstr.StoreRaw(pushGuard.lengthAddress, nextLength, IrTy.Int))
+
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(none, site.callee, site.arguments))
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+    block.term = IrTerm.BranchIf(fastCondition, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    var joinInstrs = List<IrInstr>()
+    appendUnitResult(site.destination, joinInstrs)
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+fn expandScalarListPush(block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let storedValue = site.arguments[1]
+
+    var guard = List<IrInstr>()
+    let pushGuard = appendListPushGuard(state, guard, listValue)
+    let one = state.tempId()
+    guard.push(IrInstr.Const(one, IrConst.Int(1)))
+    var fastCondition = 0
+    var taggedWord = 0
+    if (site.variant == "int") {
+        let encoding = appendTagEncoding(state, guard, storedValue, one)
+        taggedWord = encoding.tagged
+        let spellingFast = appendOr(state, guard, pushGuard.rawList, encoding.inWindow)
+        fastCondition = appendAnd(state, guard, pushGuard.hasRoom, spellingFast)
+    } else {
+        fastCondition = appendAnd(state, guard, pushGuard.hasRoom, pushGuard.rawList)
+    }
+
+    var joinInstrs = List<IrInstr>()
+    appendUnitResult(site.destination, joinInstrs)
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(none, site.callee, site.arguments))
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+
+    if (site.variant != "int") {
+        let fastBlockId = state.blockId()
+        let slowBlockId = state.blockId()
+        let joinBlockId = state.blockId()
+        var fastInstrs = List<IrInstr>()
+        let data = appendDataPointer(state, fastInstrs, listValue)
+        let elementAddress = appendElementAddress(state, fastInstrs, data, pushGuard.length)
+        let storeValue = appendWordValue(state, fastInstrs, storedValue, site.variant)
+        fastInstrs.push(IrInstr.StoreRaw(elementAddress, storeValue, IrTy.Int))
+        let nextLength = state.tempId()
+        fastInstrs.push(IrInstr.BinOp(nextLength, IrBinOp.Add, pushGuard.length, one))
+        fastInstrs.push(IrInstr.StoreRaw(pushGuard.lengthAddress, nextLength, IrTy.Int))
+        block.term = IrTerm.BranchIf(fastCondition, fastBlockId, slowBlockId)
+        let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+        let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+        let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+        state.appended.push(fastBlock)
+        state.appended.push(slowBlock)
+        state.appended.push(joinBlock)
+        return joinBlock
+    }
+
+    let fastBlockId = state.blockId()
+    let rawStoreId = state.blockId()
+    let taggedStoreId = state.blockId()
+    let bumpBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, pushGuard.length)
+    let rawInstrs = [IrInstr.StoreRaw(elementAddress, storedValue, IrTy.Int)]
+    let taggedInstrs = [IrInstr.StoreRaw(elementAddress, taggedWord, IrTy.Int)]
+    let nextLength = state.tempId()
+    let bumpInstrs = [
+        IrInstr.BinOp(nextLength, IrBinOp.Add, pushGuard.length, one),
+        IrInstr.StoreRaw(pushGuard.lengthAddress, nextLength, IrTy.Int)
+    ]
+
+    block.term = IrTerm.BranchIf(fastCondition, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.BranchIf(pushGuard.rawList, rawStoreId, taggedStoreId))
+    let rawBlock = IrBlock(rawStoreId, rawInstrs, IrTerm.Branch(bumpBlockId))
+    let taggedBlock = IrBlock(taggedStoreId, taggedInstrs, IrTerm.Branch(bumpBlockId))
+    let bumpBlock = IrBlock(bumpBlockId, bumpInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(rawBlock)
+    state.appended.push(taggedBlock)
+    state.appended.push(bumpBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+fn expandListPush(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let split = splitBlock(block, instructionIndex)
+    if (site.variant == "managed") {
+        expandManagedListPush(block, split, site, state)
+    } else {
+        expandScalarListPush(block, split, site, state)
+    }
+}
+
+/// Expand every eligible call in one block. The continuation is rescanned so a
+/// block with two intrinsic calls expands both.
+fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: IntrinsicOptions, state: ExpansionState) -> bool {
+    var changed = false
+    var tail = block
+    var instructionIndex = 0
+    while (instructionIndex < len(tail.instrs)) {
+        if (let some(site) = intrinsicAt(irModule, tail.instrs[instructionIndex], options)) {
+            if (site.kind == "get") {
+                tail = expandListGet(func, tail, instructionIndex, site, state)
+            } else if (site.kind == "set") {
+                tail = expandListSet(func, tail, instructionIndex, site, state)
+            } else {
+                tail = expandListPush(func, tail, instructionIndex, site, state)
+            }
+            changed = true
+            instructionIndex = 0
+        } else {
+            instructionIndex = instructionIndex + 1
+        }
+    }
+    changed
+}
+
+fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions) -> bool {
+    if (!blocksAreDense(func)) {
+        return false
+    }
+    let state = ExpansionState(maxTempId(func) + 1, len(func.blocks))
+    var changed = false
+    var blockIndex = 0
+    while (blockIndex < len(func.blocks)) {
+        if (expandBlock(irModule, func, func.blocks[blockIndex], options, state)) {
+            changed = true
+        }
+        blockIndex = blockIndex + 1
+    }
+    for (block in state.appended) {
+        func.blocks.push(block)
+    }
+    changed
+}
+
+/// Expand the module with a fixed set of switches. A function whose blocks are
+/// not densely numbered is left untouched; its calls still work, just without
+/// the fast path.
+fn expandIntrinsicCallsWith(irModule: IrModule, options: IntrinsicOptions) -> IrModule {
+    if (!options.listGet && !options.listSet && !options.listPush) {
+        return irModule
+    }
+    for (func in irModule.funcs) {
+        expandFunc(irModule, func, options)
+    }
+    irModule
+}

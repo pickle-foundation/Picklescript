@@ -5,7 +5,11 @@ import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrB
 import { optimizeModule } from compiler.midend.irop
 import { sliceRange } from std.text.format
 import { SMALL_BOX_CAP } from runtime.object.abi_box
-import { AbiDesc, ABI_SYSV, ENTRY_SYMBOL, EXC_UNCAUGHT, LIB_SETUP_SYMBOL, SHADOW_HEADER_BYTES, CELL_BYTES, ObjFunc, ObjOut, Reloc, isManaged, isFloatTy, tyWidth, tyBytes, isCmp, magicDivConst, alignK, funcSymbolOf, constTy, callRet, isDirectRuntimeCall, i64MinBits, f64ToBits, defTy, inferTypes, externMayCollect, computeMayGC, computePollFree, moduleCallsSpawn } from compiler.backend.arch
+import { AbiDesc, ABI_SYSV, ENTRY_SYMBOL, EXC_UNCAUGHT, LIB_SETUP_SYMBOL, SHADOW_HEADER_BYTES, CELL_BYTES, ObjFunc, ObjOut, Reloc, isManaged, isFloatTy, tyWidth, tyBytes, isCmp, magicDivConst, alignK, funcSymbolOf, isDirectRuntimeCall, i64MinBits, f64ToBits, computePollFree, moduleCallsSpawn } from compiler.backend.arch
+import { constTy, callRet, defTy, inferTypes, instrTyDef } from compiler.midend.types
+import { externMayCollect, computeMayGC } from compiler.midend.effects
+import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
+import { IntrinsicOptions, expandIntrinsicCallsWith, readIntrinsicOptions } from compiler.midend.intrinsics
 import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
 import { abiArgLocs, stackParamBase, abiExportSymbols, abiByteParamIndices } from compiler.backend.abi
 import { intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt } from compiler.isa.x64.desc
@@ -1234,6 +1238,10 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
 
 class X64Emitter {
     var m: IrModule
+    /// Which shared intrinsic fast paths the mid-end already expanded. The
+    /// selector must not inline a call the expansion left to the runtime, or
+    /// the slow arm grows a second inline fast path.
+    var intrinsics: IntrinsicOptions
     /// The calling convention this module is lowered for.
     var abi: AbiDesc
     var diags: DiagnosticSink
@@ -1371,8 +1379,9 @@ class X64Emitter {
     /// `pickle_str_append_two` call with both pieces.
     var appendFuse: Map<int, List<int>>
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc, intrinsics: IntrinsicOptions) {
         this.m = m
+        this.intrinsics = intrinsics
         this.abi = abi
         this.fun = fun
         this.diags = diags
@@ -1864,7 +1873,7 @@ class X64Emitter {
                 return addr == t && w == 64
             }
             case IrInstr.Chartoi(d, v) -> {
-                return v == t && w == 32
+                return v == t && tyWidth(this.typeOfT(v)) == w
             }
             case IrInstr.Itochar(d, v) -> {
                 return v == t && w == 64
@@ -2333,27 +2342,27 @@ class X64Emitter {
     /// Transfer one block's instructions over its entry alias sets. A slot
     /// store kills every alias of that slot; any other definition retires the
     /// temp's old alias but leaves the pin alone.
-    fn aliasTransfer(b: IrBlock, a: Map<int, int>, f: Map<int, int>) {
-        for (ins in b.instrs) {
-            match (ins) {
-                case IrInstr.LoadSlot(d, s) -> {
-                    a.remove(d)
-                    f.remove(d)
-                    if (this.plan.slotReg.has(s) && !isManaged(this.fun.slots[s])) {
-                        a[d] = s
-                    } else if (this.plan.floatSlotReg.has(s)) {
-                        f[d] = s
+    fn aliasTransfer(block: IrBlock, integerAliases: Map<int, int>, floatAliases: Map<int, int>) {
+        for (instruction in block.instrs) {
+            match (instruction) {
+                case IrInstr.LoadSlot(destination, slot) -> {
+                    integerAliases.remove(destination)
+                    floatAliases.remove(destination)
+                    if (this.plan.slotReg.has(slot) && !isManaged(this.fun.slots[slot])) {
+                        integerAliases[destination] = slot
+                    } else if (this.plan.floatSlotReg.has(slot)) {
+                        floatAliases[destination] = slot
                     }
                 }
-                case IrInstr.StoreSlot(s, v) -> {
-                    aliasKillSlot(a, s)
-                    aliasKillSlot(f, s)
+                case IrInstr.StoreSlot(slot, _) -> {
+                    aliasKillSlot(integerAliases, slot)
+                    aliasKillSlot(floatAliases, slot)
                 }
                 case _ -> {
-                    match (insTyDef(this.m, this.fun, this.plan.types, ins)) {
-                        case some(td) -> {
-                            a.remove(td.d)
-                            f.remove(td.d)
+                    match (instrTyDef(this.m, this.fun, this.plan.types, instruction)) {
+                        case some(definition) -> {
+                            integerAliases.remove(definition.temp)
+                            floatAliases.remove(definition.temp)
                         }
                         case none -> {}
                     }
@@ -2535,7 +2544,7 @@ class X64Emitter {
                 return this.plan.slotReg.has(s)
             }
             case IrInstr.Chartoi(d, v) -> {
-                return v == t && w == 32
+                return v == t && tyWidth(this.typeOfT(v)) == w
             }
             case IrInstr.Itochar(d, v) -> {
                 return v == t && w == 64
@@ -6849,7 +6858,7 @@ class X64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGet(dd, args[0], args[1])
@@ -6858,7 +6867,7 @@ class X64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get_int" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get_int" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGetScalar(dd, args[0], args[1], 64)
@@ -6867,7 +6876,7 @@ class X64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get_bool" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get_bool" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGetScalar(dd, args[0], args[1], 8)
@@ -6876,7 +6885,7 @@ class X64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get_char" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get_char" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGetScalar(dd, args[0], args[1], 32)
@@ -6885,23 +6894,23 @@ class X64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_set" && len(args) == 3) {
+        if (this.intrinsics.listSet && sum == "pickle_list_set" && len(args) == 3) {
             this.emitInlineListSet(args[0], args[1], args[2])
             return
         }
-        if (sum == "pickle_list_set_int" && len(args) == 3) {
+        if (this.intrinsics.listSet && sum == "pickle_list_set_int" && len(args) == 3) {
             this.emitInlineListSetInt(args[0], args[1], args[2])
             return
         }
-        if (sum == "pickle_list_set_bool" && len(args) == 3) {
+        if (this.intrinsics.listSet && sum == "pickle_list_set_bool" && len(args) == 3) {
             this.emitInlineListSetScalar(args[0], args[1], args[2], 8, "pickle_list_set_bool")
             return
         }
-        if (sum == "pickle_list_set_char" && len(args) == 3) {
+        if (this.intrinsics.listSet && sum == "pickle_list_set_char" && len(args) == 3) {
             this.emitInlineListSetScalar(args[0], args[1], args[2], 32, "pickle_list_set_char")
             return
         }
-        if (sum == "pickle_list_push" && len(args) == 2 && ret == IrTy.Unit) {
+        if (this.intrinsics.listPush && sum == "pickle_list_push" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPush(args[0], args[1])
@@ -6910,7 +6919,7 @@ class X64Emitter {
                 case some(_) -> {}
             }
         }
-        if (sum == "pickle_list_push_int" && len(args) == 2 && ret == IrTy.Unit) {
+        if (this.intrinsics.listPush && sum == "pickle_list_push_int" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPushInt(args[0], args[1])
@@ -6919,7 +6928,7 @@ class X64Emitter {
                 case some(_) -> {}
             }
         }
-        if (sum == "pickle_list_push_bool" && len(args) == 2 && ret == IrTy.Unit) {
+        if (this.intrinsics.listPush && sum == "pickle_list_push_bool" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPushScalar(args[0], args[1], 8, "pickle_list_push_bool")
@@ -6928,7 +6937,7 @@ class X64Emitter {
                 case some(_) -> {}
             }
         }
-        if (sum == "pickle_list_push_char" && len(args) == 2 && ret == IrTy.Unit) {
+        if (this.intrinsics.listPush && sum == "pickle_list_push_char" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPushScalar(args[0], args[1], 32, "pickle_list_push_char")
@@ -7326,7 +7335,15 @@ class X64Emitter {
             }
             case IrInstr.Ftoi(d, v) -> this.emitFtoi(d, v)
             case IrInstr.Chartoi(d, v) -> {
-                this.loadTmp(0, 32, v)
+                // Widening reads the source at its own width. A char occupies a
+                // full word, but a bool only owns its low byte, and a 32-bit
+                // read of a bool home would carry the neighbouring slots in its
+                // upper three bytes. `movzx` turns that byte into a clean word.
+                let sourceWidth = tyWidth(this.typeOfT(v))
+                this.loadTmp(0, sourceWidth, v)
+                if (sourceWidth == 8) {
+                    this.cb.movzx8(0, 0)
+                }
                 this.putRes(d, 64, this.kOfTemp(d))
             }
             case IrInstr.Itochar(d, v) -> {
@@ -7946,15 +7963,25 @@ fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: L
     // lowers every instruction literally, so removing the redundant ones here
     // is what keeps the generated code compact.
     let om = optimizeModule(m)
+    // Then move the hot list fast paths into the module itself, so both targets
+    // compile one shape. The switches are read once per module, not per call.
+    let intrinsics = readIntrinsicOptions()
+    expandIntrinsicCallsWith(om, intrinsics)
+    let mayGC = computeMayGC(om)
+    // The emitter consumes the optimized module, so that is the form the
+    // verifier has to accept. `PKL_VERIFY_MIR=0` skips the pass; everything
+    // else, including unset, verifies.
+    if (mirVerifyEnabled() && !verifyOrReport(om, diags, mayGC)) {
+        return none
+    }
     let abiBytes = abiByteParamIndices(exports)
     let abiExports = abiExportSymbols(exports)
     var funcs = List<ObjFunc>()
-    let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
     let spawnCapable = moduleCallsSpawn(om)
     var i = 0
     while (i < len(om.funcs)) {
-        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi)
+        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi, intrinsics)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }

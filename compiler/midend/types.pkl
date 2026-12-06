@@ -1,0 +1,202 @@
+module compiler.midend.types
+
+import { Callee, IrBinOp, IrConst, IrFunc, IrInstr, IrModule, IrTy, IrUnOp } from compiler.midend.ir
+
+// ---------------------------------------------------------------------------
+// Value types for PickleIR.
+//
+// PickleIR temps are single-assignment by construction: the front end allocates
+// a fresh id per definition. A temp's type is therefore fixed, and the whole
+// map can be rebuilt from the definitions alone. Slots carry their declared
+// type; argument slots are the first `len(params)` entries of `func.slots`.
+//
+// The fixed-point loop exists because a later pass may append a definition
+// (the loop-invariant pass appends preheaders at the end of the block list), so
+// a reader can be visited before the definition it depends on. Reading an
+// as-yet-untyped producer as a pointer would lower float math as integer math,
+// so inference repeats until nothing changes.
+// ---------------------------------------------------------------------------
+
+/// Type of a constant.
+fn constTy(constant: IrConst) -> IrTy {
+    match (constant) {
+        case IrConst.Int(_) -> IrTy.Int
+        case IrConst.Float(_) -> IrTy.Float
+        case IrConst.Bool(_) -> IrTy.Bool
+        case IrConst.Char(_) -> IrTy.Char
+        case IrConst.Null -> IrTy.Ptr
+        case IrConst.Str(_) -> IrTy.Str
+        case IrConst.StrAddr(_) -> IrTy.Int
+        case IrConst.FuncAddr(_) -> IrTy.Int
+    }
+}
+
+/// Declared return type of a direct callee.
+fn callRet(irModule: IrModule, callee: Callee) -> IrTy {
+    match (callee) {
+        case Callee.Func(functionId) -> irModule.funcs[functionId].ret
+        case Callee.Extern(externId) -> irModule.externs[externId].ret
+    }
+}
+
+/// Coarse representation class. `bool`, `char`, `int`, `string` and `ptr` are
+/// all one machine word to both emitters; `float` and `unit` are distinct. The
+/// verifier checks this class rather than the label because the front end
+/// deliberately types some string-producing expressions as word values (for
+/// example `str(bytes)`), and an `int` slot can hold the same word.
+fn tyClass(irType: IrTy) -> int {
+    match (irType) {
+        case IrTy.Float -> 2
+        case IrTy.Unit -> 3
+        case _ -> 1
+    }
+}
+
+fn compatibleTy(leftType: IrTy, rightType: IrTy) -> bool {
+    tyClass(leftType) == tyClass(rightType)
+}
+
+/// Type of a use site, or `Ptr` when the producer has not been typed yet. The
+/// fallback keeps the fixed point warm rather than rejecting forward
+/// references; the final pass reports a genuinely undefined temp.
+fn defTy(types: Map<int, IrTy>, value: int) -> IrTy {
+    if (types.has(value)) {
+        types[value]
+    } else {
+        IrTy.Ptr
+    }
+}
+
+class TyDef {
+    var temp: int
+    var irType: IrTy
+
+    constructor(temp: int, irType: IrTy) {
+        this.temp = temp
+        this.irType = irType
+    }
+}
+
+/// Comparison operators produce a bool; arithmetic operators preserve the
+/// operand type. Kept here so type inference does not depend on the backend.
+fn isCmpOp(operator: IrBinOp) -> bool {
+    match (operator) {
+        case IrBinOp.Eq -> true
+        case IrBinOp.Ne -> true
+        case IrBinOp.Lt -> true
+        case IrBinOp.Le -> true
+        case IrBinOp.Gt -> true
+        case IrBinOp.Ge -> true
+        case _ -> false
+    }
+}
+
+/// Result temp and type of one instruction, or `none` when it defines nothing.
+fn instrTyDef(irModule: IrModule, func: IrFunc, types: Map<int, IrTy>, instruction: IrInstr) -> TyDef? {
+    match (instruction) {
+        case IrInstr.Const(temp, constant) -> {
+            return TyDef(temp, constTy(constant))
+        }
+        case IrInstr.UnOp(temp, operator, value) -> {
+            if (operator == IrUnOp.Not) {
+                return TyDef(temp, IrTy.Bool)
+            }
+            return TyDef(temp, defTy(types, value))
+        }
+        case IrInstr.BinOp(temp, operator, left, _) -> {
+            if (isCmpOp(operator)) {
+                return TyDef(temp, IrTy.Bool)
+            }
+            return TyDef(temp, defTy(types, left))
+        }
+        case IrInstr.Copy(temp, value) -> {
+            return TyDef(temp, defTy(types, value))
+        }
+        case IrInstr.Itof(temp, _) -> {
+            return TyDef(temp, IrTy.Float)
+        }
+        case IrInstr.Ftoi(temp, _) -> {
+            return TyDef(temp, IrTy.Int)
+        }
+        case IrInstr.Chartoi(temp, _) -> {
+            return TyDef(temp, IrTy.Int)
+        }
+        case IrInstr.Itochar(temp, _) -> {
+            return TyDef(temp, IrTy.Char)
+        }
+        case IrInstr.LoadSlot(temp, slotIndex) -> {
+            if (slotIndex >= 0 && slotIndex < len(func.slots)) {
+                return TyDef(temp, func.slots[slotIndex])
+            }
+            return TyDef(temp, IrTy.Ptr)
+        }
+        case IrInstr.LocalAddr(temp, _) -> {
+            return TyDef(temp, IrTy.Int)
+        }
+        case IrInstr.GlobalAddr(temp, _) -> {
+            return TyDef(temp, IrTy.Int)
+        }
+        case IrInstr.LoadGlobal(temp, _, irType) -> {
+            return TyDef(temp, irType)
+        }
+        case IrInstr.LoadRaw(temp, _, irType) -> {
+            return TyDef(temp, irType)
+        }
+        case IrInstr.Call(destination, callee, _) -> {
+            match (destination) {
+                case some(temp) -> {
+                    match (callee) {
+                        case Callee.Func(functionId) -> {
+                            if (functionId >= 0 && functionId < len(irModule.funcs)) {
+                                return TyDef(temp, irModule.funcs[functionId].ret)
+                            }
+                        }
+                        case Callee.Extern(externId) -> {
+                            if (externId >= 0 && externId < len(irModule.externs)) {
+                                return TyDef(temp, irModule.externs[externId].ret)
+                            }
+                        }
+                    }
+                    return TyDef(temp, IrTy.Ptr)
+                }
+                case none -> {}
+            }
+            return none
+        }
+        case IrInstr.CallInd(destination, _, _, returnType, _) -> {
+            match (destination) {
+                case some(temp) -> {
+                    return TyDef(temp, returnType)
+                }
+                case none -> {}
+            }
+            return none
+        }
+        case _ -> {}
+    }
+    none
+}
+
+/// Infer every temp type to a fixed point. A single forward scan is not enough:
+/// see the module comment.
+fn inferTypes(irModule: IrModule, func: IrFunc) -> Map<int, IrTy> {
+    var types: Map<int, IrTy> = {0: IrTy.Unit}
+    types.remove(0)
+    var round = 0
+    var changed = true
+    while (changed && round < 256) {
+        changed = false
+        for (block in func.blocks) {
+            for (instruction in block.instrs) {
+                if (let some(definition) = instrTyDef(irModule, func, types, instruction)) {
+                    if (!types.has(definition.temp) || types[definition.temp] != definition.irType) {
+                        types[definition.temp] = definition.irType
+                        changed = true
+                    }
+                }
+            }
+        }
+        round = round + 1
+    }
+    types
+}

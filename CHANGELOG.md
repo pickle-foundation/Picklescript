@@ -5,14 +5,114 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-06
+
+### Added
+
+- Native library artifacts. `pklc build --dll` requires `--target win` and
+  writes a PE DLL; `pklc build --so` requires `--target linux` or
+  `--target linux-arm64` and writes an ELF shared object. The default output is
+  `<base>.dll` or `<base>.so`, and `-o` overrides it. The runtime is linked
+  into the artifact, so 0.3.0 libraries are self-contained.
+
+- `#[export]` and `#[export("name")]` on top-level, non-generic, non-async
+  functions whose signatures use the ABI boundary. Export names must be C
+  identifiers, and `pickle_init` and `pickle_free` are reserved.
+
+- A host-callable `pickle_init` export. It runs the runtime seed and the module
+  setup exactly once, is idempotent, and returns 0 on success. A throw that
+  escapes the setup or an exported body is fatal: the library writes
+  `uncaught exception: <message>` to stderr and exits 1. A host must not
+  continue after such a call.
+
+- C ABI version 2. The version 1 scalar mapping is unchanged: `int` crosses as
+  `int64_t`, `float` as `double`, `bool` and `byte` as `uint8_t`, `char` as
+  `uint32_t`, and a `void` return as `void`. Version 2 adds `string` and raw
+  pointers. A string parameter is a borrowed NUL-terminated UTF-8 `const char*`,
+  and NULL reads as the empty string. A string return is a library-allocated
+  `char*` that the host releases with `pickle_free`; `pickle_free(NULL)` is a
+  no-op and the export appears only when an export returns a string. A raw
+  pointer crosses as `void*`. Exported functions use the platform C calling
+  convention. This is the interoperability contract for DLL and shared-object
+  hosts, not a C toolchain dependency: building or using a library never
+  invokes a C compiler. A `byte` parameter is masked on entry, so a caller may
+  leave the upper bits of the argument register unspecified.
+
+- Generated `<artifact>.pki` and `<artifact>.h` beside every library. The
+  `.pki` manifest is the language-neutral interface. It has its own schema
+  version and carries the ABI version, artifact kind, target, and one record
+  per export. The header declares `PICKLE_ABI_VERSION`, then `pickle_init`,
+  then the exports in sorted order; it is a convenience for C and C++ hosts,
+  not a build requirement. A failed interface write leaves neither a new
+  header nor a partial manifest.
+
+- `#[extern("library")]` declarations call C functions from a system library.
+  The optional second string overrides the symbol name and the optional third
+  string names a narrow integer return ABI. Imports use the PE import table on
+  Windows and a PLT/GOT with `DT_NEEDED` on Linux; the runtime stays linked
+  into the artifact. The boundary matches C ABI version 2, including strings
+  and raw pointers. A string parameter is passed as a borrowed `const char*`.
+  A string return is copied from the returned `char*` into a managed Pickle
+  string, NULL becomes the empty string, and the foreign buffer stays owned by
+  the callee. `int` remains 64-bit, so a C function returning a 32-bit or
+  narrower integer names that width explicitly.
+
+- Position-independent code generation for x86-64 and AArch64. Shared objects
+  carry no absolute relocations in executable text. AArch64 materializes every
+  symbol address with an ADRP/ADD pair, and the linker checks the pairing and
+  the range before writing the image.
+
+- Windows DLLs export through a sorted `.edata` table with
+  `AddressOfEntryPoint` zero, so the loader runs no Pickle code under the
+  loader lock. ELF shared objects are `ET_DYN` with no entry point, separate
+  RX/R/RW segments, and a non-executable `PT_GNU_STACK`.
 
 ### Changed
+
+- Improved runtime performance on both backends. `int` and `byte` list
+  elements, class fields, and enum payloads now use tagged immediate storage
+  when the value fits, instead of allocating a box per value; values outside
+  the immediate window still fall back to boxed storage. A single-payload enum
+  variant travels as one immediate word, so construction, tag reads, equality,
+  and map keys skip the heap. Map growth tracks occupancy, class allocation
+  uses the managed arena, and class predicates no longer allocate a closure
+  per call. The x64 and AArch64 emitters inline constant-slot field reads and
+  writes, class and enum checks, scalar list access, and tagged stores, so the
+  common paths stay in the function body. Functions whose only potentially
+  collecting call is a fatal panic no longer push a shadow frame on entry.
+
+- The x64 and AArch64 emitters now lay out only reachable blocks and let a
+  branch fall through when its target is the next block, inverting the
+  condition when only the other arm is adjacent. Dead joins and redundant
+  jumps no longer take space in every function.
 
 - The backends now share argument classification, shadow-cell planning and
   stack-home placement. Both targets compute the same cell numbering and frame
   decision from one root plan, and the GC contract is documented in
   `runtime/gc/CONTRACT.md`. Generated code is unchanged.
+
+- The shared middle end now verifies the program between construction and
+  lowering. It rejects duplicate temp definitions, uses without a dominating
+  definition, missing branch targets, out-of-range slots, globals, strings and
+  functions, wrong call arity, and values whose representation does not match
+  their use. The same pass checks the call effect summaries that the frame plan
+  consumes: every direct callee has one, and a function with no calls is
+  neither collecting nor throwing. A failed check is reported as a compiler
+  error instead of producing a broken object. `PKL_VERIFY_MIR=0` disables the
+  pass. Generated code is unchanged.
+
+- List reads, writes and appends now lower through one shared fast path in the
+  middle end instead of a separate inline sequence in each backend. The fast
+  arm keeps the bounds and element-spelling checks the runtime body applies, and
+  every case it cannot prove stays a call to the same runtime entry point. Both
+  targets compile the same shape. `PKL_INTRINSIC_LIST_GET=0`,
+  `PKL_INTRINSIC_LIST_SET=0` and `PKL_INTRINSIC_LIST_PUSH=0` turn the shared
+  expansion off per operation and leave the call to the target's earlier inline
+  path, so a regression can be bisected without rebuilding the architecture.
+  `PKL_INTRINSIC_PUSH_MANAGED=0`, `PKL_INTRINSIC_PUSH_INT=0`,
+  `PKL_INTRINSIC_PUSH_BOOL=0` and `PKL_INTRINSIC_PUSH_CHAR=0` narrow the append
+  family to the kinds that remain enabled; an unset variant switch inherits the
+  family switch.
 
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,
@@ -114,6 +214,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- String values handed to C are now NUL-terminated even when their byte
+  length is a multiple of eight. Every managed allocation and static
+  descriptor reserves a terminator word, every append path clears it, and the
+  x64 inline append-two fast path includes it in its capacity check.
+
+- A single-threaded program no longer gets a safepoint poll in every loop. The
+  runtime prelude defines `pickle_thread_spawn` in every image, so the emitter
+  now emits a poll only when the image actually calls (or takes the address of)
+  that entry point. The test is module-wide on purpose: once one Pickle thread
+  exists, a worker can run any function while the collector waits, so every
+  loop still needs its safepoint. Images that never spawn, including the
+  self-host build driver, keep the original loop shape, which removes the
+  build regression the unconditional polls introduced.
+
+- The AArch64 `pickle_init` thunk now saves and restores `x30` around its
+  calls. Without it the first `bl` overwrote the link register and the thunk
+  returned into the middle of itself, hanging a real `dlopen` caller.
+
+- The source bundle pin now matches the library runtime tree. A release
+  compiler built with the old constant rejected its own embedded sources.
+
 - The runtime's small-integer box cache and bool singletons are no longer
   registered with the collector. Their tables are raw storage the tracer
   cannot follow, so a registered entry could be swept while the cache still
@@ -142,110 +263,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requested key are now folded, so `PKL_NO_AUTO_GC`, `PATH`, and other
   uppercase names match. Programs that disable automatic collection now
   actually run with collection disabled on Windows.
-
-## [0.3.0] - 2026-12-02
-
-### Added
-
-- Native library artifacts. `pklc build --dll` requires `--target win` and
-  writes a PE DLL; `pklc build --so` requires `--target linux` or
-  `--target linux-arm64` and writes an ELF shared object. The default output is
-  `<base>.dll` or `<base>.so`, and `-o` overrides it. The runtime is linked
-  into the artifact, so 0.3.0 libraries are self-contained.
-
-- `#[export]` and `#[export("name")]` on top-level, non-generic, non-async
-  functions whose signatures use the ABI boundary. Export names must be C
-  identifiers, and `pickle_init` and `pickle_free` are reserved.
-
-- A host-callable `pickle_init` export. It runs the runtime seed and the module
-  setup exactly once, is idempotent, and returns 0 on success. A throw that
-  escapes the setup or an exported body is fatal: the library writes
-  `uncaught exception: <message>` to stderr and exits 1. A host must not
-  continue after such a call.
-
-- C ABI version 2. The version 1 scalar mapping is unchanged: `int` crosses as
-  `int64_t`, `float` as `double`, `bool` and `byte` as `uint8_t`, `char` as
-  `uint32_t`, and a `void` return as `void`. Version 2 adds `string` and raw
-  pointers. A string parameter is a borrowed NUL-terminated UTF-8 `const char*`,
-  and NULL reads as the empty string. A string return is a library-allocated
-  `char*` that the host releases with `pickle_free`; `pickle_free(NULL)` is a
-  no-op and the export appears only when an export returns a string. A raw
-  pointer crosses as `void*`. Exported functions use the platform C calling
-  convention. This is the interoperability contract for DLL and shared-object
-  hosts, not a C toolchain dependency: building or using a library never
-  invokes a C compiler. A `byte` parameter is masked on entry, so a caller may
-  leave the upper bits of the argument register unspecified.
-
-- Generated `<artifact>.pki` and `<artifact>.h` beside every library. The
-  `.pki` manifest is the language-neutral interface. It has its own schema
-  version and carries the ABI version, artifact kind, target, and one record
-  per export. The header declares `PICKLE_ABI_VERSION`, then `pickle_init`,
-  then the exports in sorted order; it is a convenience for C and C++ hosts,
-  not a build requirement. A failed interface write leaves neither a new
-  header nor a partial manifest.
-
-- `#[extern("library")]` declarations call C functions from a system library.
-  The optional second string overrides the symbol name and the optional third
-  string names a narrow integer return ABI. Imports use the PE import table on
-  Windows and a PLT/GOT with `DT_NEEDED` on Linux; the runtime stays linked
-  into the artifact. The boundary matches C ABI version 2, including strings
-  and raw pointers. A string parameter is passed as a borrowed `const char*`.
-  A string return is copied from the returned `char*` into a managed Pickle
-  string, NULL becomes the empty string, and the foreign buffer stays owned by
-  the callee. `int` remains 64-bit, so a C function returning a 32-bit or
-  narrower integer names that width explicitly.
-
-- Position-independent code generation for x86-64 and AArch64. Shared objects
-  carry no absolute relocations in executable text. AArch64 materializes every
-  symbol address with an ADRP/ADD pair, and the linker checks the pairing and
-  the range before writing the image.
-
-- Windows DLLs export through a sorted `.edata` table with
-  `AddressOfEntryPoint` zero, so the loader runs no Pickle code under the
-  loader lock. ELF shared objects are `ET_DYN` with no entry point, separate
-  RX/R/RW segments, and a non-executable `PT_GNU_STACK`.
-
-### Changed
-
-- Improved runtime performance on both backends. `int` and `byte` list
-  elements, class fields, and enum payloads now use tagged immediate storage
-  when the value fits, instead of allocating a box per value; values outside
-  the immediate window still fall back to boxed storage. A single-payload enum
-  variant travels as one immediate word, so construction, tag reads, equality,
-  and map keys skip the heap. Map growth tracks occupancy, class allocation
-  uses the managed arena, and class predicates no longer allocate a closure
-  per call. The x64 and AArch64 emitters inline constant-slot field reads and
-  writes, class and enum checks, scalar list access, and tagged stores, so the
-  common paths stay in the function body. Functions whose only potentially
-  collecting call is a fatal panic no longer push a shadow frame on entry.
-
-- The x64 and AArch64 emitters now lay out only reachable blocks and let a
-  branch fall through when its target is the next block, inverting the
-  condition when only the other arm is adjacent. Dead joins and redundant
-  jumps no longer take space in every function.
-
-### Fixed
-
-- String values handed to C are now NUL-terminated even when their byte
-  length is a multiple of eight. Every managed allocation and static
-  descriptor reserves a terminator word, every append path clears it, and the
-  x64 inline append-two fast path includes it in its capacity check.
-
-- A single-threaded program no longer gets a safepoint poll in every loop. The
-  runtime prelude defines `pickle_thread_spawn` in every image, so the emitter
-  now emits a poll only when the image actually calls (or takes the address of)
-  that entry point. The test is module-wide on purpose: once one Pickle thread
-  exists, a worker can run any function while the collector waits, so every
-  loop still needs its safepoint. Images that never spawn, including the
-  self-host build driver, keep the original loop shape, which removes the
-  build regression the unconditional polls introduced.
-
-- The AArch64 `pickle_init` thunk now saves and restores `x30` around its
-  calls. Without it the first `bl` overwrote the link register and the thunk
-  returned into the middle of itself, hanging a real `dlopen` caller.
-
-- The source bundle pin now matches the library runtime tree. A release
-  compiler built with the old constant rejected its own embedded sources.
 
 ### Notes
 
