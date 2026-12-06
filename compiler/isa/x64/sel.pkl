@@ -5,8 +5,10 @@ import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrB
 import { optimizeModule } from compiler.midend.irop
 import { sliceRange } from std.text.format
 import { SMALL_BOX_CAP } from runtime.object.abi_box
-import { AbiDesc, ABI_SYSV, ENTRY_SYMBOL, EXC_UNCAUGHT, LIB_SETUP_SYMBOL, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, ObjFunc, ObjOut, Reloc, isManaged, isShadowApiFn, isFloatTy, tyWidth, tyBytes, isCmp, magicDivConst, alignK, funcSymbolOf, constTy, callRet, isDirectRuntimeCall, i64MinBits, f64ToBits, defTy, inferTypes, externMayCollect, computeMayGC, computePollFree, moduleCallsSpawn, needsShadowFrame, abiExportSymbols, abiByteParamIndices } from compiler.backend.arch
-import { ArgLocs, abiArgLocs, stackParamBase, intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt } from compiler.isa.x64.desc
+import { AbiDesc, ABI_SYSV, ENTRY_SYMBOL, EXC_UNCAUGHT, LIB_SETUP_SYMBOL, SHADOW_HEADER_BYTES, CELL_BYTES, ObjFunc, ObjOut, Reloc, isManaged, isFloatTy, tyWidth, tyBytes, isCmp, magicDivConst, alignK, funcSymbolOf, constTy, callRet, isDirectRuntimeCall, i64MinBits, f64ToBits, defTy, inferTypes, externMayCollect, computeMayGC, computePollFree, moduleCallsSpawn } from compiler.backend.arch
+import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
+import { abiArgLocs, stackParamBase, abiExportSymbols, abiByteParamIndices } from compiler.backend.abi
+import { intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt } from compiler.isa.x64.desc
 import { CB, HexBuf, hex2 } from compiler.isa.x64.enc
 
 /// Commutative integer operators: safe to swap operands so a constant lands on
@@ -869,11 +871,9 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
 /// the call and are rooted by the callee's own frame.
 fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> FnPlan {
     var slotCell: List<int> = []
-    var slotK: List<int> = []
     var i = 0
     while (i < len(fun.slots)) {
         slotCell.push(-1)
-        slotK.push(0)
         i = i + 1
     }
     var types = inferTypes(m, fun)
@@ -1030,9 +1030,6 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
         }
         bi = bi + 1
     }
-    var ncells = 0
-    var tempCell = {0: 0}
-    tempCell.remove(0)
     // Count reads after types are known: the fusion check below needs the
     // BranchIf operand's total use count, terminators included.
     for (blk in fun.blocks) {
@@ -1108,27 +1105,26 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
             pinRegs.push(rg)
         }
     }
-    i = 0
-    while (i < len(fun.slots)) {
-        if (isManaged(fun.slots[i]) && !slotReg.has(i)) {
-            slotCell[i] = ncells
-            ncells = ncells + 1
-        }
-        i = i + 1
+    // A managed slot pinned to a callee-saved register only happens when the
+    // function cannot collect, and a managed constant is rematerialized at
+    // every use, so neither owns a shadow cell. `planRoots` assigns the cells
+    // and decides whether the collector can see one across a collecting call.
+    var cellFreeSlots = {0: false}
+    cellFreeSlots.remove(0)
+    for (pinned in slotReg.keys()) {
+        cellFreeSlots[pinned] = true
     }
-    for (t in allTemps) {
-        if (!constVals.has(t) && isManaged(types[t])) {
-            tempCell[t] = ncells
-            ncells = ncells + 1
-        }
+    var cellFreeTemps = {0: false}
+    cellFreeTemps.remove(0)
+    for (constant in constVals.keys()) {
+        cellFreeTemps[constant] = true
     }
-    let shadowBytes = SHADOW_HEADER_BYTES + CELL_BYTES * ncells
-    // A frame is needed only when a collection can see a live managed home.
-    // The allocation helpers and scalar-only constructors have none: their only
-    // managed value is the object the collecting call just returned, and the
-    // register path pins that object for the cycle it triggers.
-    let shadowed = ncells > 0 && mayGC.has(fun.symbol) && !isShadowApiFn(fun.name, fun.symbol)
-        && needsShadowFrame(m, fun, mayGC, tempCell, slotCell)
+    let roots = planRoots(m, fun, mayGC, types, allTemps, cellFreeSlots, cellFreeTemps)
+    slotCell = roots.slotCell
+    let tempCell = roots.tempCell
+    let ncells = roots.ncells
+    let shadowBytes = roots.shadowBytes
+    let shadowed = roots.shadowed
     // Float pins: a pinned local's home stays in its XMM register and is only
     // flushed around calls, where every volatile XMM is clobbered. The hot
     // arithmetic loops read and write nothing but float locals, and keeping
@@ -1173,40 +1169,30 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
             fpins = fpins + 1
         }
     }
-    // The shadow frame occupies K in [0, shadowBytes]: `prev` sits at exactly
-    // shadowBytes, so unmanaged slots/temps must start strictly past it. Starting
-    // at shadowBytes would let an alloc whose K is already a multiple of its
-    // alignment (e.g. tyBytes(Int) == 8) land on `prev`, which pickle_shadow_push
-    // then overwrites.
-    //
-    // A home's displacement K is its *deepest* byte: an access of width W bytes
-    // at [rbp-K] physically consumes offsets [K-W+1, K]. `used` tracks the
-    // deepest K reserved so far, and each new home of width W must satisfy
-    // K >= used + W so [K-W+1, K] clears the previous home instead of
-    // overlapping a small home parked directly beneath an aligned big one.
-    var used = shadowBytes + CELL_BYTES
-    var firstK = true
+    // A pinned integer slot lives in a nonvolatile register and needs no home.
+    // A managed slot needs no ordinary home either: its shadow cell is the
+    // home. Float-pinned slots still keep a stack home as their spill target,
+    // because a call clobbers every volatile XMM register.
+    var skipSlots = {0: false}
+    skipSlots.remove(0)
     i = 0
     while (i < len(fun.slots)) {
-        // Float-pinned slots keep a stack home as their spill target: a call
-        // clobbers every volatile XMM register. Integer pins live in
-        // nonvolatile registers and survive calls, so they need no home.
-        if (!isManaged(fun.slots[i]) && !slotReg.has(i)) {
-            let k = alignK(used + (if (firstK) { 0 } else { tyBytes(fun.slots[i]) }), tyBytes(fun.slots[i]))
-            slotK[i] = k
-            used = k
-            firstK = false
+        if (isManaged(fun.slots[i]) || slotReg.has(i)) {
+            skipSlots[i] = true
         }
         i = i + 1
     }
+    var skipTemps = {0: false}
+    skipTemps.remove(0)
     for (t in allTemps) {
-        if (!constVals.has(t) && !isManaged(types[t])) {
-            let k = alignK(used + (if (firstK) { 0 } else { tyBytes(types[t]) }), tyBytes(types[t]))
-            tempK[t] = k
-            used = k
-            firstK = false
+        if (constVals.has(t) || isManaged(types[t])) {
+            skipTemps[t] = true
         }
     }
+    let homes = assignHomes(fun.slots, types, allTemps, shadowBytes, skipSlots, skipTemps, true)
+    let slotK = homes.slotK
+    let tempK = homes.tempK
+    var used = homes.used
     // Save area for the pinned registers, at the bottom of the frame. Each save
     // slot is a full 8 bytes, and the lowest one has to clear the last home, so
     // the reservation starts one slot deeper than `used`.
@@ -3115,7 +3101,7 @@ class X64Emitter {
                 let k = this.plan.shadowBytes - SHADOW_HEADER_BYTES - CELL_BYTES * c
                 this.cb.stImm(0, 64, k, 0)
             }
-            let packed = (SHADOW_FRAME_TAG << SHADOW_TAG_SHIFT) | (this.plan.totalK << 32) | this.plan.ncells
+            let packed = shadowHeader(this.plan.totalK, this.plan.ncells)
             this.cb.stImm(0, 64, this.plan.shadowBytes - 8, packed)
         }
     }

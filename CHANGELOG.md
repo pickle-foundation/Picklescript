@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The backends now share argument classification, shadow-cell planning and
+  stack-home placement. Both targets compute the same cell numbering and frame
+  decision from one root plan, and the GC contract is documented in
+  `runtime/gc/CONTRACT.md`. Generated code is unchanged.
+
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,
   writes, appends, fills, sorting, hashing, equality, and the collection

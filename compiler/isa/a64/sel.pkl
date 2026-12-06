@@ -3,8 +3,10 @@ module compiler.isa.a64.sel
 import { Diagnostic, DiagnosticSink, Span } from compiler.support.diag
 import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.midend.ir
 import { optimizeModule } from compiler.midend.irop
-import { ObjFunc, ObjOut, Reloc, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, inferTypes, isShadowApiFn, needsShadowFrame, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, magicDivConst } from compiler.backend.arch
-import { A64Locs, a64ArgLocs, a64AlignUp } from compiler.isa.a64.desc
+import { ObjFunc, ObjOut, Reloc, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, inferTypes, SHADOW_HEADER_BYTES, CELL_BYTES, f64ToBits, alignK, magicDivConst } from compiler.backend.arch
+import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
+import { abiByteParamIndices, abiExportSymbols } from compiler.backend.abi
+import { a64ArgLocs, a64AlignUp } from compiler.isa.a64.desc
 import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE, COND_HI } from compiler.isa.a64.enc
 
 /// The ARM64 backend.
@@ -21,17 +23,18 @@ import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, 
 ///
 /// ABI. AAPCS64: the first eight integer arguments in x0..x7, the first eight
 /// float arguments in d0..d7, the rest on the stack in argument order. The
-/// frame keeps x29 as the frame pointer, so stack arguments are at x29+16 and
-/// every local home is `[x29 - k]`. x16/x17 are scratch: they are the
-/// intra-procedure-call registers, never argument registers and never
-/// callee-saved, so the emitter can use them without saving them.
+/// frame keeps x29 as the frame pointer; the prologue saves x29/x30 and x28 in
+/// 32 bytes, so incoming stack arguments are at x29+32 and every local home is
+/// `[x29 - k]`. x16/x17 are scratch: they are the intra-procedure-call
+/// registers, never argument registers and never callee-saved, so the emitter
+/// can use them without saving them.
 ///
 /// SHADOW FRAMES. The layout is the one `runtime/abi_shadow.pkl` reads: word 0
 /// is the previous-frame link written by `pickle_shadow_push`, word 1 is
 /// `(TAG << 56) | (totalK << 32) | ncells`, and the cells follow. The frame
-/// base is `x29 - shadowBytes`. All managed slots and temps get a cell; every
-/// other home sits below the frame so the collector's conservative scan of
-/// `totalK` cannot mistake a raw word for a cell header.
+/// base is `x29 - totalK + shadowBytes`. All managed slots and temps get a
+/// cell; every other home sits below the frame, outside the cells the
+/// collector scans.
 /// The frame plan for one function. Unlike `x64.FnPlan` this has no pinned
 /// registers: every value has exactly one home, so `slotHome`/`tempHome` never
 /// have to consult a register map.
@@ -199,55 +202,41 @@ fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>) -> A64Plan {
         }
     }
 
-    var ncells = 0
-    var slotCell: List<int> = []
-    var slotK: List<int> = []
+    // ARM64 has no managed pins, so every managed slot and every managed
+    // non-constant temporary owns a cell. `planRoots` numbers them and decides
+    // whether a collection can see one across a collecting call.
+    var cellFreeSlots = {0: false}
+    cellFreeSlots.remove(0)
+    var cellFreeTemps = {0: false}
+    cellFreeTemps.remove(0)
+    let roots = planRoots(m, fun, mayGC, types, allTemps, cellFreeSlots, cellFreeTemps)
+    let slotCell = roots.slotCell
+    let tempCell = roots.tempCell
+    let ncells = roots.ncells
+    let shadowBytes = roots.shadowBytes
+    // Every ARM64 home is one eight-byte cell and managed homes live in the
+    // shadow cells, so only unmanaged slots and temps reserve stack space.
+    var skipSlots = {0: false}
+    skipSlots.remove(0)
     var i = 0
     while (i < len(fun.slots)) {
-        slotCell.push(0 - 1)
-        slotK.push(0)
-        i = i + 1
-    }
-    i = 0
-    while (i < len(fun.slots)) {
         if (isManaged(fun.slots[i])) {
-            slotCell[i] = ncells
-            ncells = ncells + 1
+            skipSlots[i] = true
         }
         i = i + 1
     }
-    var tempCell = {0: 0}
-    tempCell.remove(0)
+    var skipTemps = {0: false}
+    skipTemps.remove(0)
     for (t in allTemps) {
-        if (!tempCell.has(t) && isManaged(types[t])) {
-            tempCell[t] = ncells
-            ncells = ncells + 1
+        if (isManaged(types[t])) {
+            skipTemps[t] = true
         }
     }
-    let shadowBytes = SHADOW_HEADER_BYTES + CELL_BYTES * ncells
-    // The first home has to clear the shadow frame's last byte, and starting
-    // one cell deeper leaves the same eight-byte guard x64 uses. `used` is the
-    // deepest K allocated so far; each new home is eight bytes below it.
-    var used = shadowBytes + CELL_BYTES
-    i = 0
-    while (i < len(fun.slots)) {
-        if (!isManaged(fun.slots[i])) {
-            used = used + CELL_BYTES
-            slotK[i] = used
-        }
-        i = i + 1
-    }
-    var tempK = {0: 0}
-    tempK.remove(0)
-    for (t in allTemps) {
-        if (!isManaged(types[t]) && !tempK.has(t)) {
-            used = used + CELL_BYTES
-            tempK[t] = used
-        }
-    }
-    let totalK = a64AlignUp(used, 16)
-    let shadowed = ncells > 0 && mayGC.has(fun.symbol) && !isShadowApiFn(fun.name, fun.symbol)
-        && needsShadowFrame(m, fun, mayGC, tempCell, slotCell)
+    let homes = assignHomes(fun.slots, types, allTemps, shadowBytes, skipSlots, skipTemps, false)
+    let slotK = homes.slotK
+    let tempK = homes.tempK
+    let totalK = a64AlignUp(homes.used, 16)
+    let shadowed = roots.shadowed
     A64Plan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals)
 }
 
@@ -700,7 +689,7 @@ class A64Emitter {
         this.frameBase()
         if (this.plan.shadowed) {
             this.frameAddr(16, this.plan.shadowBytes)
-            let packed = (SHADOW_FRAME_TAG << SHADOW_TAG_SHIFT) | (this.plan.totalK << 32) | this.plan.ncells
+            let packed = shadowHeader(this.plan.totalK, this.plan.ncells)
             this.b.movImm(17, packed)
             this.b.strX(17, 16, 8)
             this.b.addImm(16, 16, 16)
