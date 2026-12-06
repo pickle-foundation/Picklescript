@@ -1,180 +1,13 @@
-module compiler.backend.x64
+module compiler.isa.x64.sel
 
 import { Diagnostic, DiagnosticSink, Span } from compiler.support.diag
 import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.midend.ir
 import { optimizeModule } from compiler.midend.irop
 import { sliceRange } from std.text.format
 import { SMALL_BOX_CAP } from runtime.object.abi_box
-
-const SHADOW_HEADER_BYTES: int = 16
-const CELL_BYTES: int = 8
-const CALL_SHADOW_BYTES: int = 32
-
-/// The tag the emitter stamps into the high byte of a shadow frame's word 1,
-/// next to the masked `ncells`: `(SHADOW_FRAME_TAG << 56) | (totalK << 32) |
-/// ncells`. The collector reads `totalK` back to conservatively scan the frame's
-/// unmanaged local area, which the cell walk alone cannot see. Keep in step with
-/// `abi_gcengine.pkl`'s copies.
-const SHADOW_FRAME_TAG: int = 90
-const SHADOW_TAG_SHIFT: int = 56
-
-/// The linked module's entry point. Every path out of this function is a place a
-/// throw can escape the program, so each one is where the backend reports it.
-const ENTRY_SYMBOL: string = "pickle_main"
-
-/// The synthesized module-setup entry point of a library. It is called by the
-/// host-callable `pickle_init` thunk, so an escaped throw has the same fate as
-/// one escaping an export: the process reports it and exits.
-const LIB_SETUP_SYMBOL: string = "pkl_library_setup"
-
-/// ABI: report a throw that escaped the program, and exit 1. A no-op when
-/// nothing escaped, so a program that threw nothing only pays a flag read.
-const EXC_UNCAUGHT: string = "pickle_exc_uncaught"
-
-fn isManaged(t: IrTy) -> bool {
-    match (t) {
-        case IrTy.Str -> true
-        case IrTy.Ptr -> true
-        case IrTy.Int -> false
-        case IrTy.Bool -> false
-        case IrTy.Char -> false
-        case IrTy.Float -> false
-        case IrTy.Unit -> false
-    }
-}
-
-/// The shadow-frame API is the one place the emitter must NOT instrument. Every
-/// other function that owns a managed home gets a shadow frame, but a frame is
-/// built by CALLING `pickle_shadow_push`, so an instrumented `pickle_shadow_push`
-/// would re-enter itself until the stack died - the exact failure `abi_shadow`'s
-/// module doc records. `abiShadowHead` is the reader side of the same protocol:
-/// instrumented, its own prologue would push a frame and it would hand the
-/// collector THAT frame instead of the caller's chain head.
-fn isShadowApiFn(name: string, symbol: string) -> bool {
-    if (symbol == "pickle_shadow_push") {
-        return true
-    }
-    if (symbol == "pickle_shadow_pop") {
-        return true
-    }
-    if (name == "abiShadowHead") {
-        return true
-    }
-    false
-}
-
-fn isFloatTy(t: IrTy) -> bool {
-    match (t) {
-        case IrTy.Float -> true
-        case _ -> false
-    }
-}
-
-fn tyWidth(t: IrTy) -> int {
-    match (t) {
-        case IrTy.Bool -> 8
-        case IrTy.Char -> 32
-        case IrTy.Int -> 64
-        case IrTy.Float -> 64
-        case IrTy.Str -> 64
-        case IrTy.Unit -> 64
-        case IrTy.Ptr -> 64
-    }
-}
-
-fn tyBytes(t: IrTy) -> int {
-    tyWidth(t) / 8
-}
-
-/// Where each argument goes under the selected ABI.
-///
-/// `reg[i]` is the register index within the argument's class - the integer
-/// register sequence for ints, the XMM sequence for floats - or -1 when the
-/// argument is passed on the stack. `stack[i]` is the 0-based stack slot in
-/// that case, or -1 for a register argument.
-///
-/// Win64 assigns both classes by argument position (arg i -> rcx/rdx/r8/r9 or
-/// xmm0..xmm3). SysV assigns each class independently and spills a class to
-/// the stack once its own register file is full, so the two counters move
-/// separately.
-class ArgLocs {
-    var reg: List<int>
-    var stack: List<int>
-
-    constructor(reg: List<int>, stack: List<int>) {
-        this.reg = reg
-        this.stack = stack
-    }
-}
-
-fn abiArgLocs(ptys: List<IrTy>, sysv: bool) -> ArgLocs {
-    var regs: List<int> = []
-    var stacks: List<int> = []
-    if (sysv) {
-        var ni = 0
-        var nf = 0
-        var ns = 0
-        for (t in ptys) {
-            if (isFloatTy(t)) {
-                if (nf < 8) {
-                    regs.push(nf)
-                    stacks.push(0 - 1)
-                    nf = nf + 1
-                } else {
-                    regs.push(0 - 1)
-                    stacks.push(ns)
-                    ns = ns + 1
-                }
-            } else {
-                if (ni < 6) {
-                    regs.push(ni)
-                    stacks.push(0 - 1)
-                    ni = ni + 1
-                } else {
-                    regs.push(0 - 1)
-                    stacks.push(ns)
-                    ns = ns + 1
-                }
-            }
-        }
-    } else {
-        var i = 0
-        while (i < len(ptys)) {
-            if (i < 4) {
-                regs.push(i)
-                stacks.push(0 - 1)
-            } else {
-                regs.push(0 - 1)
-                stacks.push(i - 4)
-            }
-            i = i + 1
-        }
-    }
-    ArgLocs(regs, stacks)
-}
-
-/// First stack argument's displacement above `rbp` in the callee. Win64 puts
-/// the caller's 32-byte shadow area between the return address and the first
-/// stack argument; SysV starts the stack arguments immediately after it.
-fn stackParamBase(sysv: bool) -> int {
-    if (sysv) {
-        16
-    } else {
-        48
-    }
-}
-
-fn isCmp(op: IrBinOp) -> bool {
-    match (op) {
-        case IrBinOp.Eq -> true
-        case IrBinOp.Ne -> true
-        case IrBinOp.Lt -> true
-        case IrBinOp.Le -> true
-        case IrBinOp.Gt -> true
-        case IrBinOp.Ge -> true
-        case _ -> false
-    }
-}
+import { AbiDesc, ABI_SYSV, ENTRY_SYMBOL, EXC_UNCAUGHT, LIB_SETUP_SYMBOL, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, ObjFunc, ObjOut, Reloc, isManaged, isShadowApiFn, isFloatTy, tyWidth, tyBytes, isCmp, magicDivConst, alignK, funcSymbolOf, constTy, callRet, isDirectRuntimeCall, i64MinBits, f64ToBits, defTy, inferTypes, externMayCollect, computeMayGC, computePollFree, moduleCallsSpawn, needsShadowFrame, abiExportSymbols, abiByteParamIndices } from compiler.backend.arch
+import { ArgLocs, abiArgLocs, stackParamBase, intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt } from compiler.isa.x64.desc
+import { CB, HexBuf, hex2 } from compiler.isa.x64.enc
 
 /// Commutative integer operators: safe to swap operands so a constant lands on
 /// the right-hand side and folds into the immediate field.
@@ -191,54 +24,6 @@ fn binOpCommutes(op: IrBinOp) -> bool {
     }
 }
 
-/// Signed strength reduction for `x / c` and `x % c` when `c` is a positive
-/// non-power-of-two divisor in `(1, 2^31)`. Returns `[M, s]`, or `none`.
-///
-/// `M = floor(2^(64+s)/c) + 1` with the smallest `s` whose error
-/// `e = M*c - 2^(64+s)` satisfies `0 < e < 2^(s+1)`. For `u = |x|` (which is
-/// `2^63` at `INT64_MIN`) that strict bound makes `floor(u*M / 2^(64+s))`
-/// equal `floor(u/c)`; allowing `e == 2^(s+1)` is off by one at exactly
-/// `u == 2^63`. `0 < e` is also required: the `+ 1` overshoots when `c`
-/// divides `2^(64+s)`.
-///
-/// The loop is long division over the single set bit of `2^(64+s)`: `r` stays
-/// below `c <= 2^31`, so `r*2` cannot overflow, and quotient bits at or above
-/// 64 are rejected instead of silently wrapping. The emitted quotient is
-/// `mulhi(u, M) >> s`; `M*c` wraps mod 2^64 to `e` because `s <= 30`.
-fn magicDivConst(c: int) -> List<int>? {
-    var s = 0
-    while (s <= 30) {
-        var q = 0
-        var r = 0
-        var wide = false
-        var i = 64 + s
-        while (i >= 0) {
-            r = r * 2
-            if (i == 64 + s) {
-                r = r + 1
-            }
-            if (r >= c) {
-                r = r - c
-                if (i >= 64) {
-                    wide = true
-                } else {
-                    q = q | (1 << i)
-                }
-            }
-            i = i - 1
-        }
-        if (!wide) {
-            let m = q + 1
-            let e = m * c
-            if (e > 0 && e < (1 << (s + 1))) {
-                return [m, s]
-            }
-        }
-        s = s + 1
-    }
-    none
-}
-
 /// Opcode of the `rAX, imm32` form of an integer ALU op:
 /// `add 05`, `sub 2D`, `and 25`, `or 0D`, `xor 35`.
 fn immGroupOpcode(op: IrBinOp) -> int {
@@ -249,54 +34,6 @@ fn immGroupOpcode(op: IrBinOp) -> int {
         case IrBinOp.BitOr -> 0x0D
         case IrBinOp.BitXor -> 0x35
         case _ -> 0x05
-    }
-}
-
-fn alignK(k: int, a: int) -> int {
-    let r = k % a
-    if (r != 0) {
-        k + a - r
-    } else {
-        k
-    }
-}
-
-fn intArgReg(i: int) -> int {
-    match (i) {
-        case 0 -> 1
-        case 1 -> 2
-        case 2 -> 8
-        case 3 -> 9
-        case _ -> 0
-    }
-}
-
-fn funcSymbolOf(m: IrModule, id: int) -> string {
-    let f = m.funcs[id]
-    if (f.symbol != "") {
-        f.symbol
-    } else {
-        f.name
-    }
-}
-
-fn constTy(c: IrConst) -> IrTy {
-    match (c) {
-        case IrConst.Int(_) -> IrTy.Int
-        case IrConst.Float(_) -> IrTy.Float
-        case IrConst.Bool(_) -> IrTy.Bool
-        case IrConst.Char(_) -> IrTy.Char
-        case IrConst.Null -> IrTy.Ptr
-        case IrConst.Str(_) -> IrTy.Str
-        case IrConst.StrAddr(_) -> IrTy.Int
-        case IrConst.FuncAddr(_) -> IrTy.Int
-    }
-}
-
-fn callRet(m: IrModule, callee: Callee) -> IrTy {
-    match (callee) {
-        case Callee.Func(id) -> m.funcs[id].ret
-        case Callee.Extern(id) -> m.externs[id].ret
     }
 }
 
@@ -332,35 +69,6 @@ fn isImpSlotCall(sym: string) -> bool {
     return !isCrtThunkImp(sliceRange(sym, 6, len(sym)))
 }
 
-/// Runtime ABI symbols are resolved from the static runtime sources and merged
-/// into the final executable's `.text`, so an extern call to one has the same
-/// REL32 contract as a call to a function in the current IR module. Imports,
-/// CRT calls, and indirect function-pointer calls do not qualify: they either
-/// resolve through the IAT/thunk machinery or have no link-time target.
-fn isDirectRuntimeCall(sym: string) -> bool {
-    if (len(sym) >= 7 && sliceRange(sym, 0, 7) == "pickle_") {
-        return true
-    }
-    if (len(sym) >= 4 && sliceRange(sym, 0, 4) == "pkl_") {
-        return true
-    }
-    false
-}
-
-class Reloc {
-    var off: int
-    var sym: string
-    /// COFF relocation kind: ADDR64 (1) for absolute addresses, REL32 (4)
-    /// for direct internal calls.
-    var type: int
-
-    constructor(off: int, sym: string, type: int) {
-        this.off = off
-        this.sym = sym
-        this.type = type
-    }
-}
-
 class BranchFix {
     var off: int
     var target: int
@@ -385,591 +93,6 @@ class ColdListBlock {
         this.label = l
         this.done = d
     }
-}
-
-class X64Func {
-    var symbol: string
-    var bytes: List<int>
-    var relocs: List<Reloc>
-    var ncells: int
-    var totalK: int
-
-    constructor(symbol: string, bytes: List<int>, relocs: List<Reloc>, ncells: int, totalK: int) {
-        this.symbol = symbol
-        this.bytes = bytes
-        this.relocs = relocs
-        this.ncells = ncells
-        this.totalK = totalK
-    }
-}
-
-class X64Out {
-    var funcs: List<X64Func>
-
-    constructor(funcs: List<X64Func>) {
-        this.funcs = funcs
-    }
-}
-
-class CB {
-    var bytes: List<int>
-    var relocs: List<Reloc>
-
-    constructor() {
-        this.bytes = [0]
-        this.bytes.pop()
-        this.relocs = List<Reloc>()
-    }
-
-    fn size() -> int {
-        len(this.bytes)
-    }
-
-    fn u8(b: int) {
-        this.bytes.push(b & 0xFF)
-    }
-
-    fn u32le(v: int) {
-        this.u8(v)
-        this.u8(v >> 8)
-        this.u8(v >> 16)
-        this.u8(v >> 24)
-    }
-
-    fn u64le(v: int) {
-        this.u32le(v & 0xFFFFFFFF)
-        this.u32le(v >> 32)
-    }
-
-    /// Emit a four-byte IMAGE_REL_AMD64_REL32 relocation. The linker resolves
-    /// it as `symbol - (field address + 4)`, exactly the displacement `E8`
-    /// needs. This is valid only for symbols emitted in the same image.
-    fn callRel32(sym: string) {
-        this.u8(0xE8)
-        let off = this.size()
-        this.u32le(0)
-        this.relocs.push(Reloc(off, sym, 4))
-    }
-
-    /// Emit a four-byte REL32 field for a RIP-relative memory operand. The
-    /// linker resolves it as `symbol + addend - (field address + 4)`. When the
-    /// field ends the instruction the addend is 0, exactly what a
-    /// `[rip+disp32]` operand needs. A field followed by immediate bytes needs
-    /// `-trailing`: the linker measures from the field end, the CPU from the
-    /// instruction end. The inline safepoint's `cmp [rip+disp32], imm8` has one
-    /// such byte.
-    fn rel32Data(sym: string, addend: int) {
-        let off = this.size()
-        this.u32le(addend)
-        this.relocs.push(Reloc(off, sym, 4))
-    }
-
-    fn rbpMem(reg: int, k: int) -> List<int> {
-        let d: List<int> = []
-        // `k` is positive for a home below rbp and negative for an incoming
-        // stack argument above it. The encoded displacement is always `-k`;
-        // disp8 is signed, so `+128` (a 15-argument Win64 callee or a
-        // 23-argument SysV callee) needs the disp32 form.
-        let disp = 0 - k
-        if (disp >= 0 - 128 && disp <= 127) {
-            d.push(0x45 | ((reg & 7) << 3))
-            d.push(disp & 0xFF)
-        } else {
-            d.push(0x85 | ((reg & 7) << 3))
-            let enc = disp & 0xFFFFFFFF
-            d.push(enc & 0xFF)
-            d.push((enc >> 8) & 0xFF)
-            d.push((enc >> 16) & 0xFF)
-            d.push((enc >> 24) & 0xFF)
-        }
-        d
-    }
-
-    fn rex(w: int, ext: int) {
-        var v = 0x40
-        if (w == 64) {
-            v = v | 0x08
-        }
-        if (ext != 0) {
-            v = v | 0x01
-        }
-        this.u8(v)
-    }
-
-    fn ld(reg: int, w: int, k: int) {
-        var ext = 0
-        var needRex = false
-        if (w == 64) {
-            ext = ext | 0x08
-            needRex = true
-        }
-        if (reg >= 8) {
-            ext = ext | 0x04
-            needRex = true
-        }
-        // An 8-bit access into r4..r7 needs a bare REX so the encoding picks
-        // SPL/BPL/SIL/DIL rather than AH/CH/DH/BH. Without it a SysV bool
-        // parameter in SIL reads DH.
-        if (w == 8 && (reg & 7) >= 4) {
-            needRex = true
-        }
-        if (needRex) {
-            this.u8(0x40 | ext)
-        }
-        if (w == 8) {
-            this.u8(0x8A)
-        } else {
-            this.u8(0x8B)
-        }
-        for (b in this.rbpMem(reg, k)) {
-            this.u8(b)
-        }
-    }
-
-    fn st(reg: int, w: int, k: int) {
-        var ext = 0
-        var needRex = false
-        if (w == 64) {
-            ext = ext | 0x08
-            needRex = true
-        }
-        if (reg >= 8) {
-            ext = ext | 0x04
-            needRex = true
-        }
-        // See `ld`: an 8-bit store from r4..r7 must name SIL/DIL/BPL/SPL,
-        // not the legacy high-byte registers.
-        if (w == 8 && (reg & 7) >= 4) {
-            needRex = true
-        }
-        if (needRex) {
-            this.u8(0x40 | ext)
-        }
-        if (w == 8) {
-            this.u8(0x88)
-        } else {
-            this.u8(0x89)
-        }
-        for (b in this.rbpMem(reg, k)) {
-            this.u8(b)
-        }
-    }
-
-    /// `mov <dstReg>, [r0]` - load a `w`-bit word at the address in r0.
-    /// Only r0..r7 are addressable here, which is all the callers need. A 64-bit
-    /// access needs REX.W; an 8-bit access into r4..r7 needs a bare REX so the
-    /// encoding picks SPL/BPL/SIL/DIL rather than AH/CH/DH/BH.
-    fn ldMemR0(dstReg: int, w: int) {
-        if (w == 64) {
-            this.u8(0x48)
-        } else if (w == 8 && (dstReg & 7) >= 4) {
-            this.u8(0x40)
-        }
-        this.u8(0x8B)
-        this.u8((dstReg & 7) << 3)
-    }
-
-    /// `mov [r0], <srcReg>` - store a `w`-bit word from srcReg to the address in r0.
-    /// ModRM is `(srcReg << 3) | 0` because r0 is the only base register used.
-    fn stMemR0(srcReg: int, w: int) {
-        if (w == 64) {
-            this.u8(0x48)
-        } else if (w == 8 && (srcReg & 7) >= 4) {
-            this.u8(0x40)
-        }
-        this.u8(0x89)
-        this.u8((srcReg & 7) << 3)
-    }
-
-    fn stImm(reg: int, w: int, k: int, imm: int) {
-        if (w == 8) {
-            this.u8(0xC6)
-            for (b in this.rbpMem(reg, k)) {
-                this.u8(b)
-            }
-            this.u8(imm)
-        } else if (w == 32) {
-            this.u8(0xC7)
-            for (b in this.rbpMem(reg, k)) {
-                this.u8(b)
-            }
-            this.u32le(imm)
-        } else {
-            this.movabsImm(0, imm)
-            this.st(0, 64, k)
-        }
-    }
-
-    fn ssePre(reg: int) {
-        this.u8(0xF2)
-        // XMM8-15 need REX.R; XMM4-7 are encodable without it. Setting REX.R
-        // for 4-7 silently renamed them to XMM12-15.
-        if (reg >= 8) {
-            this.u8(0x44)
-        }
-    }
-
-    fn ldsd(reg: int, k: int) {
-        this.ssePre(reg)
-        this.u8(0x0F)
-        this.u8(0x10)
-        for (b in this.rbpMem(reg, k)) {
-            this.u8(b)
-        }
-    }
-
-    fn stsd(reg: int, k: int) {
-        this.ssePre(reg)
-        this.u8(0x0F)
-        this.u8(0x11)
-        for (b in this.rbpMem(reg, k)) {
-            this.u8(b)
-        }
-    }
-
-    /// `movq xmm, r11`: load a 64-bit bit pattern from r11 into the low half of
-    /// `reg` (66 REX.W(+R/B) 0F 6E /r). r11 is scratch in every lowering, so a
-    /// rematerialised constant can reach an SSE operand without touching rax or
-    /// any argument register that has already been loaded.
-    fn movqXmmR11(reg: int) {
-        this.u8(0x66)
-        if (reg >= 8) {
-            this.u8(0x4D)
-        } else {
-            this.u8(0x49)
-        }
-        this.u8(0x0F)
-        this.u8(0x6E)
-        this.u8(0xC3 | ((reg & 7) << 3))
-    }
-
-    /// `movq xmm, rax`: load the 64-bit bit pattern already in rax into the low
-    /// half of `reg` (66 REX.W(+R) 0F 6E /r). `loadTmpFloat` uses this when a
-    /// float consumer reads a temp whose home write `putRes` deferred.
-    fn movqXmmRax(reg: int) {
-        this.u8(0x66)
-        if (reg >= 8) {
-            this.u8(0x4C)
-        } else {
-            this.u8(0x48)
-        }
-        this.u8(0x0F)
-        this.u8(0x6E)
-        this.u8(0xC0 | ((reg & 7) << 3))
-    }
-
-    /// `movsd dst, src` between two XMM registers (F2 0F 10 /r with mod=11).
-    /// Used to copy a pinned float slot or a tracked temp between scratch
-    /// registers without a memory round trip.
-    fn movsdRR(dst: int, src: int) {
-        this.u8(0xF2)
-        var rex = 0x40
-        if (dst >= 8) {
-            rex = rex | 0x04
-        }
-        if (src >= 8) {
-            rex = rex | 0x01
-        }
-        if (rex != 0x40) {
-            this.u8(rex)
-        }
-        this.u8(0x0F)
-        this.u8(0x10)
-        this.u8(0xC0 | ((dst & 7) << 3) | (src & 7))
-    }
-
-    /// `movq r64, xmm`: move the low 64 bits of an XMM register into a GPR
-    /// (66 REX.W 0F 7E /r). The exact inverse of `movqXmmR11`, needed when a
-    /// pinned float slot's bits are consumed as an integer (Copy, bitcast).
-    /// The ModRM reg field names the XMM source and rm names the GPR
-    /// destination, so REX.R extends `xr` and REX.B extends `reg`.
-    fn movqXmmToR(reg: int, xr: int) {
-        this.u8(0x66)
-        var rex = 0x48
-        if (xr >= 8) {
-            rex = rex | 0x04
-        }
-        if (reg >= 8) {
-            rex = rex | 0x01
-        }
-        this.u8(rex)
-        this.u8(0x0F)
-        this.u8(0x7E)
-        this.u8(0xC0 | ((xr & 7) << 3) | (reg & 7))
-    }
-
-    fn movabsImm(reg: int, imm: int) {
-        var ext = 0x08
-        if (reg >= 8) {
-            ext = ext | 0x01
-        }
-        this.u8(0x40 | ext)
-        this.u8(0xB8 + (reg & 7))
-        this.u64le(imm)
-    }
-
-    /// `mov dst, src` between two general-purpose registers. Used by slot
-    /// pinning, which keeps hot scalar locals in callee-saved registers instead
-    /// of re-reading them from their stack home at every use.
-    fn movRR(dst: int, src: int, w: int) {
-        var ext = 0
-        var needRex = false
-        if (w == 64) {
-            ext = ext | 0x08
-            needRex = true
-        }
-        if (src >= 8) {
-            ext = ext | 0x04
-            needRex = true
-        }
-        if (dst >= 8) {
-            ext = ext | 0x01
-            needRex = true
-        }
-        // An 8-bit move to or from r4..r7 needs a bare REX for SIL/DIL/BPL/SPL;
-        // without it the encoding names DH/BH/CH/AH. A SysV bool argument
-        // arrives in SIL, and copying it into a pinned slot without the prefix
-        // reads DH instead.
-        if (w == 8 && ((src & 7) >= 4 || (dst & 7) >= 4)) {
-            needRex = true
-        }
-        if (needRex) {
-            this.u8(0x40 | ext)
-        }
-        this.u8(0x89)
-        this.u8(0xC0 | ((src & 7) << 3) | (dst & 7))
-    }
-
-    /// `movzx dst32, src8`: zero-extend the low byte of `src` into the 32-bit
-    /// register named by `dst`. Writing the 32-bit destination also clears the
-    /// upper half of the 64-bit register, which is what makes a byte argument
-    /// safe: the C caller may leave anything in the rest of the argument
-    /// register. The 8-bit source field needs a bare REX for SPL/BPL/SIL/DIL,
-    /// exactly as `movRR` does.
-    fn movzx8(dst: int, src: int) {
-        var ext = 0
-        var needRex = false
-        if (dst >= 8) {
-            ext = ext | 0x04
-            needRex = true
-        }
-        if (src >= 8) {
-            ext = ext | 0x01
-            needRex = true
-        }
-        if ((src & 7) >= 4) {
-            needRex = true
-        }
-        if (needRex) {
-            this.u8(0x40 | ext)
-        }
-        this.u8(0x0F)
-        this.u8(0xB6)
-        this.u8(0xC0 | ((dst & 7) << 3) | (src & 7))
-    }
-
-    /// Load the address of `sym` into `reg`.
-    ///
-    /// This used to be a ten-byte `movabs` with an absolute-64 relocation.
-    /// Shared objects must not carry address relocations in executable text:
-    /// the loader would have to write to a read-only page. A PC-relative `lea`
-    /// is seven bytes, produces the same address, and resolves at link time
-    /// within one image, so it is valid at whatever base the loader picks.
-    fn movabsReloc(reg: int, sym: string) {
-        var ext = 0x08
-        if (reg >= 8) {
-            // LEA's destination is the ModRM.reg field, so the extension bit
-            // is REX.R, not the REX.B used by `mov r64, imm64`.
-            ext = ext | 0x04
-        }
-        this.u8(0x40 | ext)
-        this.u8(0x8D)
-        this.u8(0x05 | ((reg & 7) << 3))
-        this.rel32Data(sym, 0)
-    }
-
-    fn leaRbp(reg: int, k: int) {
-        var ext = 0x08
-        if (reg >= 8) {
-            ext = ext | 0x04
-        }
-        this.u8(0x40 | ext)
-        this.u8(0x8D)
-        for (b in this.rbpMem(reg, k)) {
-            this.u8(b)
-        }
-    }
-
-    fn subRsp(k: int) {
-        this.u8(0x48)
-        this.u8(0x81)
-        this.u8(0xEC)
-        this.u32le(k)
-    }
-
-    fn addRsp(k: int) {
-        this.u8(0x48)
-        this.u8(0x81)
-        this.u8(0xC4)
-        this.u32le(k)
-    }
-
-    fn stRsp(reg: int, w: int, disp: int) {
-        var ext = 0
-        var needRex = false
-        if (w == 64) {
-            ext = ext | 0x08
-            needRex = true
-        }
-        if (reg >= 8) {
-            ext = ext | 0x04
-            needRex = true
-        }
-        if (w == 8 && (reg & 7) >= 4) {
-            needRex = true
-        }
-        if (needRex) {
-            this.u8(0x40 | ext)
-        }
-        if (w == 8) {
-            this.u8(0x88)
-        } else {
-            this.u8(0x89)
-        }
-        if (disp <= 127) {
-            this.u8(0x44 | ((reg & 7) << 3))
-            this.u8(0x24)
-            this.u8(disp)
-        } else {
-            // disp8 is signed; slot 16 under SysV is +128 and must use disp32.
-            this.u8(0x84 | ((reg & 7) << 3))
-            this.u8(0x24)
-            this.u32le(disp)
-        }
-    }
-
-    fn stsdRsp(reg: int, disp: int) {
-        this.ssePre(reg)
-        this.u8(0x0F)
-        this.u8(0x11)
-        if (disp <= 127) {
-            this.u8(0x44 | ((reg & 7) << 3))
-            this.u8(0x24)
-            this.u8(disp)
-        } else {
-            this.u8(0x84 | ((reg & 7) << 3))
-            this.u8(0x24)
-            this.u32le(disp)
-        }
-    }
-
-    fn setcc(cc: int) {
-        this.u8(0x0F)
-        this.u8(0x90 + cc)
-        this.u8(0xC0)
-    }
-
-    /// `setcc` into CL. Float compares need two independent results - one from
-    /// the ordering flag (CF/ZF) and one from PF for the unordered case - and
-    /// `setcc` hardcodes ModRM 0xC0, which is always AL. Emitting both into AL
-    /// means the second one clobbers the first; the trailing `AND AL,CL` /
-    /// `OR AL,CL` then combines against an undefined CL, so the result depends
-    /// on whatever CL happened to hold.
-    fn setccCl(cc: int) {
-        this.u8(0x0F)
-        this.u8(0x90 + cc)
-        this.u8(0xC1)
-    }
-}
-
-fn f64ToBits(f: float) -> int {
-    var neg = false
-    var a = f
-    if (a < 0.0) {
-        neg = true
-        a = 0.0 - a
-    }
-    if (a != a) {
-        // NaN compares false against everything, so it slips past both the sign
-        // test and the `== 0.0` test. Rust lowers float constants with native
-        // `to_bits`, so emit the canonical quiet NaN instead of letting it fall
-        // through to the mantissa math below (where `nan as int` is garbage).
-        var nanBits = 0x7FF8000000000000
-        if (neg) {
-            nanBits = nanBits | i64MinBits()
-        }
-        return nanBits
-    }
-    if (a == 0.0) {
-        // `-0.0 < 0.0` is false under IEEE, so `neg` cannot have caught a
-        // negative zero above. `1.0 / a` is the reliable discriminator: it is
-        // `-inf` for `-0.0` and `+inf` for `+0.0`. Rust keeps the sign bit
-        // (`f64::to_bits` of `-0.0` is `i64::MIN`), so this must not flatten
-        // `-0.0` onto `+0.0`.
-        if (neg || (1.0 / a) < 0.0) {
-            return i64MinBits()
-        }
-        return 0
-    }
-    var e = 0
-    // Both normalization loops are bounded. A literal at or above the f64
-    // ceiling parses to +inf, and `inf / 2.0` is still `inf`, so the first
-    // loop would spin forever; symmetrically an underflowing value can reach
-    // 0.0 and then spin forever in the second (`0.0 * 2.0` is still `0.0`).
-    // Clamping `e` turns both into a detectable saturating case below.
-    while (a >= 2.0 && e < 1200) {
-        a = a / 2.0
-        e = e + 1
-    }
-    if (a >= 2.0) {
-        // Saturated upward: the magnitude overflowed to infinity. `a` is
-        // already non-negative here, so the sign bit is taken from `neg` alone -
-        // ORing `i64MinBits()` unconditionally would turn every `+inf`, which
-        // is what an overflowing positive literal such as `1.0e400` parses to,
-        // into `-inf`.
-        var infBits = 0x7FF0000000000000
-        if (neg) {
-            infBits = infBits | i64MinBits()
-        }
-        return infBits
-    }
-    while (a < 1.0 && e > 0 - 1200) {
-        a = a * 2.0
-        e = e - 1
-    }
-    if (a < 1.0 || e < 0 - 1074) {
-        // Saturated downward: the magnitude underflowed past the smallest
-        // subnormal, which really is zero.
-        return 0
-    }
-    var eField = e + 1023
-    var fracI = 0
-    if (eField <= 0) {
-        // Subnormal (e <= -1022): there is no implicit leading 1, so scale the
-        // whole value rather than `a - 1.0`. The mantissa field is
-        // `a * 2^(e + 1074)`, and `e >= -1074` above keeps the loop short.
-        // Note that e == -1022 with a == 1.0 is the smallest *normal*, 2^-1022,
-        // and must keep its exponent field of 1 - it is not zero.
-        var frac = a
-        var k = 0
-        while (k < e + 1074) {
-            frac = frac * 2.0
-            k = k + 1
-        }
-        fracI = frac as int
-        eField = 0
-    } else {
-        fracI = ((a - 1.0) * 4503599627370496.0) as int
-    }
-    var bits = (eField << 52) | fracI
-    if (neg) {
-        bits = bits | i64MinBits()
-    }
-    bits
-}
-
-fn i64MinBits() -> int {
-    (0 - 0x7FFFFFFFFFFFFFFF) - 1
 }
 
 fn negTwo63Bits() -> int {
@@ -1068,14 +191,6 @@ class FnPlan {
     }
 }
 
-fn defTy(types: Map<int, IrTy>, v: int) -> IrTy {
-    if (types.has(v)) {
-        types[v]
-    } else {
-        IrTy.Ptr
-    }
-}
-
 /// Copy a pin-alias map. The cross-block dataflow keeps one fresh map per
 /// block edge, so every transfer works on its own copy.
 fn aliasMapCopy(src: Map<int, int>) -> Map<int, int> {
@@ -1115,177 +230,6 @@ fn aliasKillSlot(m: Map<int, int>, s: int) {
     for (k in keys) {
         if (m.has(k) && m[k] == s) {
             m.remove(k)
-        }
-    }
-}
-
-class TyDef {
-    var d: int
-    var ty: IrTy
-
-    constructor(d: int, ty: IrTy) {
-        this.d = d
-        this.ty = ty
-    }
-}
-
-/// Result temp and type of one instruction, or `none` when it defines nothing.
-fn insTyDef(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, ins: IrInstr) -> TyDef? {
-    match (ins) {
-        case IrInstr.Const(d, cst) -> {
-            return TyDef(d, constTy(cst))
-        }
-        case IrInstr.UnOp(d, op, v) -> {
-            if (op == IrUnOp.Not) {
-                return TyDef(d, IrTy.Bool)
-            }
-            return TyDef(d, defTy(types, v))
-        }
-        case IrInstr.BinOp(d, op, a, _) -> {
-            if (isCmp(op)) {
-                return TyDef(d, IrTy.Bool)
-            }
-            return TyDef(d, defTy(types, a))
-        }
-        case IrInstr.Copy(d, v) -> {
-            return TyDef(d, defTy(types, v))
-        }
-        case IrInstr.Itof(d, _) -> {
-            return TyDef(d, IrTy.Float)
-        }
-        case IrInstr.Ftoi(d, _) -> {
-            return TyDef(d, IrTy.Int)
-        }
-        case IrInstr.Chartoi(d, _) -> {
-            return TyDef(d, IrTy.Int)
-        }
-        case IrInstr.Itochar(d, _) -> {
-            return TyDef(d, IrTy.Char)
-        }
-        case IrInstr.LoadSlot(d, s) -> {
-            return TyDef(d, fun.slots[s])
-        }
-        case IrInstr.LocalAddr(d, _) -> {
-            return TyDef(d, IrTy.Int)
-        }
-        case IrInstr.GlobalAddr(d, _) -> {
-            return TyDef(d, IrTy.Int)
-        }
-        case IrInstr.LoadGlobal(d, _, ty) -> {
-            return TyDef(d, ty)
-        }
-        case IrInstr.LoadRaw(d, _, ty) -> {
-            return TyDef(d, ty)
-        }
-        case IrInstr.Call(d, callee, _) -> {
-            match (d) {
-                case some(dd) -> {
-                    return TyDef(dd, callRet(m, callee))
-                }
-                case none -> {}
-            }
-            return none
-        }
-        case IrInstr.CallInd(d, _, _, ret, _) -> {
-            match (d) {
-                case some(dd) -> {
-                    return TyDef(dd, ret)
-                }
-                case none -> {}
-            }
-            return none
-        }
-        case _ -> {}
-    }
-    none
-}
-
-/// Infer every temp type to a fixed point. Instructions are normally in
-/// definition order, but the loop-invariant pass appends its preheaders at the
-/// end of the block list, so a hoisted float constant can be defined after the
-/// arithmetic that reads it. A single forward scan would type those readers as
-/// pointers and lower float math as integer math.
-fn inferTypes(m: IrModule, fun: IrFunc) -> Map<int, IrTy> {
-    var types: Map<int, IrTy> = {0: IrTy.Unit}
-    types.remove(0)
-    var pass = 0
-    var changed = true
-    while (changed && pass < 256) {
-        changed = false
-        for (blk in fun.blocks) {
-            for (ins in blk.instrs) {
-                if (let some(td) = insTyDef(m, fun, types, ins)) {
-                    if (!types.has(td.d) || types[td.d] != td.ty) {
-                        types[td.d] = td.ty
-                        changed = true
-                    }
-                }
-            }
-        }
-        pass = pass + 1
-    }
-    types
-}
-
-/// Registers eligible for slot pinning, in preference order. All of them are
-/// callee-saved under the Win64 ABI, so a pinned value survives every call the
-/// emitter emits (including into the runtime, which follows the same ABI). The
-/// emitter itself never touches these, so no allocator bookkeeping is needed.
-const PIN_REG_0: int = 3
-const PIN_REG_1: int = 6
-const PIN_REG_2: int = 7
-const PIN_REG_3: int = 12
-const PIN_REG_4: int = 13
-const PIN_REG_5: int = 14
-const PIN_REG_6: int = 15
-const MAX_PINS: int = 7
-/// Float pins use xmm6..xmm9 on Win64, where the ABI makes them nonvolatile:
-/// a pinned local survives every call without a spill. SysV x86-64 has no
-/// nonvolatile XMM registers, so it keeps the volatile xmm2..xmm5 pins and
-/// writes them to their homes around calls.
-const MAX_FLOAT_PINS: int = 6
-fn floatPinRegAt(j: int, sysv: bool) -> int {
-    if (sysv) {
-        return 2 + j
-    }
-    6 + j
-}
-/// A slot has to be touched at least this many times before the prologue save
-/// and the one-instruction restore at the return are worth the register. Two
-/// uses already break even, but three keeps short leaf helpers untouched.
-const PIN_MIN_USES: int = 3
-/// Pinning a managed pointer keeps its only copy in a callee-saved register.
-/// This is sound in a frame-free function for the same reason its managed
-/// stack homes are: no collection can walk this frame, so a live object must
-/// already be reachable from a caller that has a registered frame. The pin is
-/// callee-saved, so a non-collecting call preserves it. Functions that can
-/// collect never take this path, and their managed slots keep shadow cells.
-const PIN_MANAGED_LEAF: bool = true
-
-fn pinRegAt(j: int, sysv: bool) -> int {
-    if (sysv) {
-        // RSI/RDI are caller-saved under SysV and double as argument
-        // registers, so they cannot hold a slot across a call. RBX and
-        // R12-R15 are the five nonvolatile registers the frame pointer
-        // leaves free.
-        match (j) {
-            case 0 -> 3
-            case 1 -> 12
-            case 2 -> 13
-            case 3 -> 14
-            case 4 -> 15
-            case _ -> 15
-        }
-    } else {
-        match (j) {
-            case 0 -> PIN_REG_0
-            case 1 -> PIN_REG_1
-            case 2 -> PIN_REG_2
-            case 3 -> PIN_REG_3
-            case 4 -> PIN_REG_4
-            case 5 -> PIN_REG_5
-            case 6 -> PIN_REG_6
-            case _ -> 15
         }
     }
 }
@@ -1523,302 +467,6 @@ fn instrDefinesTmp(ins: IrInstr, t: int) -> bool {
         case _ -> {}
     }
     hit
-}
-
-// ---------------------------------------------------------------------------
-// Which functions can actually trigger a collection?
-//
-// A shadow frame only exists to keep a function's managed homes visible while a
-// collection can run, and a collection only ever runs under `abiEngineRegister`
-// (the auto-collect trigger; `abiEngineCollect` is reached from there). A
-// function whose body cannot reach that trigger - directly or through the call
-// graph - can never observe a collection, so its homes need no frame at all.
-//
-// Gating the frame on this keeps hot runtime helpers (list get/push, map
-// lookup, string slicing) frame-free: they carry managed `*int` homes now, but
-// none of them can collect. Every frame that genuinely sits on the dynamic
-// chain above a collection is still emitted, because a caller of a collecting
-// function is itself marked collecting (the reachability is transitive).
-//
-// Conservatism: an indirect call (`CallInd`) is treated as collecting, since
-// the target is unknown, and an extern whose symbol names the engine trigger is
-// treated the same way.
-/// Whether a call to this extern symbol can reach a collection. The compiler
-/// emits `pickle_*` calls for every runtime operation, and only the allocating
-/// ones can collect. Whitelisting the read-only/arithmetic entry points is what
-/// lets hot lookups (`pickle_map_get`, `pickle_list_get`, `pickle_unbox_i64`, ...)
-/// drop their shadow frame entirely, in user programs as well as the runtime.
-/// Everything not listed stays conservative: a wrong "cannot collect" would
-/// leave live locals invisible while the GC runs.
-fn externMayCollect(sym: string) -> bool {
-    if (sym == "pickle_map_get" || sym == "pickle_map_get_boxed"
-        || sym == "pickle_map_has" || sym == "pickle_map_len"
-        || sym == "pickle_list_get" || sym == "pickle_list_len"
-        || sym == "pickle_str_len" || sym == "pickle_str_cmp"
-        || sym == "pickle_str_get" || sym == "pickle_str_contains"
-        || sym == "pickle_str_starts_with" || sym == "pickle_str_ends_with"
-        || sym == "pickle_str_index_of" || sym == "pickle_str_last_index_of"
-        || sym == "pickle_str_count"
-        || sym == "pickle_unbox_i64" || sym == "pickle_unbox_char"
-        || sym == "pickle_unbox_bool" || sym == "pickle_unbox_f64"
-        || sym == "pickle_fmod"
-        || sym == "pickle_obj_slot_get" || sym == "pickle_obj_slot_set"
-        || sym == "pickle_tuple_field"
-        || sym == "pickle_enum_tag" || sym == "pickle_enum_field"
-        || sym == "pickle_enum_set_field"
-        || sym == "pickle_enum_eq" || sym == "pickle_union_eq"
-        || sym == "pickle_class_is" || sym == "pickle_class_is_exact"
-        || sym == "pickle_iface_method" || sym == "pickle_iface_cast"
-        || sym == "pickle_int_pow"
-        // Fatal panic paths never return to the caller: they write stderr and
-        // exit the process. A function whose only collecting-looking call is a
-        // panic therefore has no live root to protect across it, and the cold
-        // arm should not force a shadow frame onto every call of the hot body.
-        // This is why an exhaustive `match` helper used to push a frame even
-        // though its only calls were tag/field reads.
-        || sym == "pickle_panic_no_match"
-        || sym == "pickle_panic_none_unwrap"
-        || sym == "pickle_panic_none_expect"
-        || sym == "pickle_panic_no_iface_method"
-        || sym == "pickle_panic_arity_diff"
-        || sym == "pickle_panic_abstract"
-        // Win32/CRT primitives: the heap, TLS, memory-copy and process-exit
-        // entry points are OS calls; they can never re-enter PickleScript code,
-        // so they cannot reach the collection trigger. `__imp_ExitProcess` is
-        // listed because the allocator's failure path calls it: leaving it out
-        // made every allocating helper transitively may-GC, which put a shadow
-        // push/pop around every string/map/list operation. The same applies to
-        // `memcpy`/`memset`, which every string builder calls.
-        || sym == "__imp_HeapAlloc" || sym == "__imp_HeapFree"
-        || sym == "__imp_GetProcessHeap" || sym == "__imp_ExitProcess"
-        || sym == "__imp_TlsAlloc" || sym == "__imp_TlsGetValue"
-        || sym == "__imp_TlsSetValue"
-        // Freestanding Linux primitives. `pkl_syscall` is one `syscall`
-        // instruction, `pkl_cas` one `lock cmpxchg`, and `pkl_thread_spawn`
-        // returns in the parent after `clone`; none of them can run
-        // PickleScript code on the calling thread. Leaving `pkl_syscall` out
-        // marked the raw heap may-GC, which put a shadow frame on
-        // `sysHeapAlloc`; that prologue re-entered `tlsInit` through
-        // `sysTlsGet` while `tlsInit` already held its own lock, so the first
-        // TLS use deadlocked before `--version` printed anything. `pkl_cas`
-        // matters for the same reason: every futex lock is built on it.
-        || sym == "__imp_pkl_syscall" || sym == "__imp_pkl_cas"
-        || sym == "__imp_pkl_thread_spawn"
-        // Console writes. `abi_panic`/`abi_expect`/the fatal channel write to
-        // stderr through these, and any diagnostic built on them is a leaf: a
-        // WriteFile cannot re-enter PickleScript code, so it cannot reach the
-        // collection trigger.
-        || sym == "__imp_GetStdHandle"
-        || sym == "__imp_WriteFile"
-        // Win32 synchronization primitives. An SRW lock / condition variable
-        // call is a kernel transition; it can never run PickleScript code, so a
-        // function whose only "allocating" call is one of these cannot reach
-        // the collection trigger. They are listed deliberately: the collector's
-        // sweep takes the chunk lock through `abiManagedRelease`, and leaving
-        // the SRW imports unlisted marked the whole sweep may-GC. That put a
-        // shadow frame on `geSweepBlock`, whose prologue then re-entered the
-        // non-recursive registry lock the sweep already holds (self-deadlock).
-        || sym == "__imp_AcquireSRWLockExclusive"
-        || sym == "__imp_TryAcquireSRWLockExclusive"
-        || sym == "__imp_ReleaseSRWLockExclusive"
-        || sym == "__imp_SleepConditionVariableSRW"
-        || sym == "__imp_WakeConditionVariable"
-        || sym == "__imp_WakeAllConditionVariable"
-        || sym == "__imp_memcpy" || sym == "__imp_memmove"
-        || sym == "__imp_memset" || sym == "__imp_memcmp"
-        // Raw heap allocation/free: `pickle_raw_alloc` is the `alloc(int, n)`
-        // builtin's HeapAlloc wrapper (with `pickle_raw_free` its HeapFree
-        // pair). Neither registers a managed object nor reaches
-        // `abiEngineRegister`, so a caller holding only its own homes across
-        // one can never observe a collection. Leaving these out marked every
-        // function that touches `alloc` may-GC - including `str(int)`'s
-        // intern-table init, which put a 17-cell shadow frame on the hottest
-        // string helper in the benchmark.
-        || sym == "pickle_raw_alloc" || sym == "pickle_raw_free"
-        // Pure string -> string builders. `abi_string`'s newStr/builders
-        // deliberately do NOT register their blocks (see that module's header):
-        // strings allocate from the managed arena and never enter the
-        // sweepability registry, so no path below reaches the collection
-        // trigger. Only string-to-string entries are listed; the split/chars
-        // family creates lists through `abiListNew`, which does register, and
-        // stays conservative.
-        || sym == "pickle_str_concat" || sym == "pickle_str_append_owned"
-        || sym == "pickle_str_from_i64" || sym == "pickle_str_from_bytes"
-        || sym == "pickle_str_from_cstr" || sym == "pickle_str_to_cstr"
-        || sym == "pickle_str_data"
-        || sym == "pickle_str_from_bool" || sym == "pickle_str_from_byte"
-        || sym == "pickle_str_from_char" || sym == "pickle_str_substring"
-        || sym == "pickle_str_set" || sym == "pickle_str_repeat"
-        || sym == "pickle_str_replace" || sym == "pickle_str_replace_first"
-        || sym == "pickle_str_to_lower" || sym == "pickle_str_to_upper"
-        || sym == "pickle_str_trim" || sym == "pickle_str_trim_start"
-        || sym == "pickle_str_trim_end"
-        || sym == "pickle_str_pad_start" || sym == "pickle_str_pad_end"
-        || sym == "pickle_str_strip_prefix" || sym == "pickle_str_strip_suffix") {
-        return false
-        }
-    true
-}
-
-fn computeMayGC(m: IrModule) -> Map<string, bool> {
-    var mgc: Map<string, bool> = {"": false}
-    mgc.remove("")
-    var i = 0
-    while (i < len(m.funcs)) {
-        let f = m.funcs[i]
-        if (f.symbol == "pkl_abiEngineRegister") {
-            mgc[f.symbol] = true
-        }
-        for (b in f.blocks) {
-            for (ins in b.instrs) {
-                match (ins) {
-                    case IrInstr.Call(d, callee, args) -> {
-                        match (callee) {
-                            case Callee.Func(id) -> {}
-                            case Callee.Extern(id) -> {
-                                // Only allocating runtime entry points can
-                                // collect. OS/CRT calls cannot re-enter the
-                                // runtime, and the read-only pickle_* helpers
-                                // are listed in `externMayCollect`.
-                                if (externMayCollect(m.externs[id].symbol)) {
-                                    mgc[f.symbol] = true
-                                }
-                            }
-                        }
-                    }
-                    case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
-                        mgc[f.symbol] = true
-                    }
-                    case _ -> {}
-                }
-            }
-        }
-        i = i + 1
-    }
-    var changed = true
-    while (changed) {
-        changed = false
-        var a = 0
-        while (a < len(m.funcs)) {
-            let f = m.funcs[a]
-            if (!mgc.has(f.symbol)) {
-                for (b in f.blocks) {
-                    for (ins in b.instrs) {
-                        match (ins) {
-                            case IrInstr.Call(d, callee, args) -> {
-                                match (callee) {
-                                    case Callee.Func(id) -> {
-                                        if (mgc.has(m.funcs[id].symbol)) {
-                                            mgc[f.symbol] = true
-                                            changed = true
-                                        }
-                                    }
-                                    case Callee.Extern(id) -> {}
-                                }
-                            }
-                            case _ -> {}
-                        }
-                    }
-                }
-            }
-            a = a + 1
-        }
-    }
-    mgc
-}
-
-/// Symbols of every function reachable from `pickle_gc_poll` by a direct call.
-/// The poll protocol runs inside them, so none of their loop headers may carry
-/// a safepoint: `abiGcPoll` parks through `rawParkOn`, which reacquires its
-/// lock through `sysLockWord`, and the TLS read that precedes the park walks
-/// the TLS table. A poll in any of those loops re-enters the poll while it is
-/// already parking, and the re-entry recurses through the same loops until the
-/// stack is exhausted. This is a forward closure: a callee is poll-free when a
-/// poll-free function calls it.
-fn computePollFree(m: IrModule) -> Map<string, bool> {
-    var pf: Map<string, bool> = {"": false}
-    pf.remove("")
-    var i = 0
-    while (i < len(m.funcs)) {
-        if (m.funcs[i].symbol == "pickle_gc_poll") {
-            pf[m.funcs[i].symbol] = true
-        }
-        i = i + 1
-    }
-    var changed = true
-    while (changed) {
-        changed = false
-        var a = 0
-        while (a < len(m.funcs)) {
-            let f = m.funcs[a]
-            if (pf.has(f.symbol)) {
-                for (b in f.blocks) {
-                    for (ins in b.instrs) {
-                        match (ins) {
-                            case IrInstr.Call(d, callee, args) -> {
-                                match (callee) {
-                                    case Callee.Func(id) -> {
-                                        if (!pf.has(m.funcs[id].symbol)) {
-                                            pf[m.funcs[id].symbol] = true
-                                            changed = true
-                                        }
-                                    }
-                                    case Callee.Extern(id) -> {}
-                                }
-                            }
-                            case _ -> {}
-                        }
-                    }
-                }
-            }
-            a = a + 1
-        }
-    }
-    pf
-}
-
-/// True when the lowered module can create a second Pickle thread: some
-/// function calls `pickle_thread_spawn`, or takes its address so an indirect
-/// call can reach it. The runtime prelude defines the entry point in every
-/// image, so a definition proves nothing. The answer is module-wide on
-/// purpose: once one Pickle thread exists, any function can run beside the
-/// collector on that worker, so every loop in the image needs its safepoint.
-/// Gating per caller of `spawn` would leave worker closures unparked, and a
-/// collection would then wait forever for a peer that never reaches a poll.
-fn moduleCallsSpawn(m: IrModule) -> bool {
-    var i = 0
-    while (i < len(m.funcs)) {
-        let f = m.funcs[i]
-        for (b in f.blocks) {
-            for (ins in b.instrs) {
-                match (ins) {
-                    case IrInstr.Call(_, Callee.Func(id), _) -> {
-                        if (m.funcs[id].symbol == "pickle_thread_spawn") {
-                            return true
-                        }
-                    }
-                    case IrInstr.Call(_, Callee.Extern(id), _) -> {
-                        if (m.externs[id].symbol == "pickle_thread_spawn") {
-                            return true
-                        }
-                    }
-                    case IrInstr.Const(_, c) -> {
-                        match (c) {
-                            case IrConst.FuncAddr(id) -> {
-                                if (m.funcs[id].symbol == "pickle_thread_spawn") {
-                                    return true
-                                }
-                            }
-                            case _ -> {}
-                        }
-                    }
-                    case _ -> {}
-                }
-            }
-        }
-        i = i + 1
-    }
-    false
 }
 
 /// True when the callee is the global `pickle_str_concat` entry point. Runtime
@@ -2219,243 +867,7 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
 /// slots and temps that own cells. A call defines its result, so the live-across
 /// set is the live set with that cell removed; argument temps are consumed by
 /// the call and are rooted by the callee's own frame.
-fn needsShadowFrame(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, tempCell: Map<int, int>, slotCell: List<int>) -> bool {
-    var n = len(fun.blocks)
-    var succ: List<List<int>> = []
-    var z = 0
-    while (z < n) {
-        succ.push(List<int>())
-        z = z + 1
-    }
-    var addressTaken = Map<int, bool>()
-    for (b in fun.blocks) {
-        match (b.term) {
-            case IrTerm.Branch(t) -> succ[b.id].push(t)
-            case IrTerm.BranchIf(c, t, e) -> {
-                succ[b.id].push(t)
-                succ[b.id].push(e)
-            }
-            case _ -> {}
-        }
-        for (ins in b.instrs) {
-            match (ins) {
-                case IrInstr.LocalAddr(_, s) -> {
-                    if (s >= 0 && s < len(slotCell) && slotCell[s] >= 0) {
-                        addressTaken[s] = true
-                    }
-                }
-                case _ -> {}
-            }
-        }
-    }
-    var liveIn: List<Map<int, bool>> = []
-    z = 0
-    while (z < n) {
-        liveIn.push(Map<int, bool>())
-        z = z + 1
-    }
-    var changed = true
-    var rounds = 0
-    while (changed) {
-        rounds = rounds + 1
-        if (rounds > 256) {
-            return true
-        }
-        changed = false
-        var bi = n - 1
-        while (bi >= 0) {
-            let b = fun.blocks[bi]
-            var live = Map<int, bool>()
-            for (s in succ[b.id]) {
-                shUnion(live, liveIn[s])
-            }
-            // The terminator is the last "use" of the block: a value returned
-            // or tested by the branch is live before the final instruction.
-            // Seeding it after the backward walk would hide exactly the value
-            // a collecting call at the end of the block must keep rooted.
-            match (b.term) {
-                case IrTerm.BranchIf(c, _, _) -> shAddTemp(live, c, tempCell)
-                case IrTerm.Return(v) -> {
-                    match (v) {
-                        case some(tv) -> shAddTemp(live, tv, tempCell)
-                        case none -> {}
-                    }
-                }
-                case _ -> {}
-            }
-            var ii = len(b.instrs) - 1
-            while (ii >= 0) {
-                let ins = b.instrs[ii]
-                if (shCollecting(m, ins, mayGC)) {
-                    let dc = shDefCell(ins, tempCell, slotCell)
-                    var anyLive = false
-                    for (c in live.keys()) {
-                        if (c != dc) {
-                            anyLive = true
-                        }
-                    }
-                    if (anyLive) {
-                        return true
-                    }
-                }
-                shTransfer(ins, live, tempCell, slotCell)
-                ii = ii - 1
-            }
-            if (!shSame(live, liveIn[b.id])) {
-                liveIn[b.id] = live
-                changed = true
-            }
-            bi = bi - 1
-        }
-    }
-    // An address-taken managed slot can be written through the pointer at any
-    // call, so its value cannot be proven dead. Keep the frame when one exists
-    // and any collecting call is present.
-    if (len(addressTaken.keys()) > 0) {
-        for (b in fun.blocks) {
-            for (ins in b.instrs) {
-                if (shCollecting(m, ins, mayGC)) {
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
-fn shCollecting(m: IrModule, ins: IrInstr, mayGC: Map<string, bool>) -> bool {
-    match (ins) {
-        case IrInstr.Call(_, callee, _) -> {
-            match (callee) {
-                case Callee.Extern(id) -> externMayCollect(m.externs[id].symbol)
-                case Callee.Func(id) -> mayGC.has(m.funcs[id].symbol)
-            }
-        }
-        case IrInstr.CallInd(_, _, _, _, _) -> true
-        case _ -> false
-    }
-}
-
-fn shTempCell(tempCell: Map<int, int>, t: int) -> int {
-    if (tempCell.has(t)) {
-        return tempCell[t]
-    }
-    0 - 1
-}
-
-fn shSlotCell(slotCell: List<int>, s: int) -> int {
-    if (s >= 0 && s < len(slotCell)) {
-        return slotCell[s]
-    }
-    0 - 1
-}
-
-fn shDefCell(ins: IrInstr, tempCell: Map<int, int>, slotCell: List<int>) -> int {
-    match (ins) {
-        case IrInstr.Const(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.UnOp(d, _, _) -> shTempCell(tempCell, d)
-        case IrInstr.BinOp(d, _, _, _) -> shTempCell(tempCell, d)
-        case IrInstr.Copy(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.Itof(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.Ftoi(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.Chartoi(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.Itochar(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.LoadSlot(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.StoreSlot(s, _) -> shSlotCell(slotCell, s)
-        case IrInstr.LocalAddr(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.GlobalAddr(d, _) -> shTempCell(tempCell, d)
-        case IrInstr.LoadGlobal(d, _, _) -> shTempCell(tempCell, d)
-        case IrInstr.LoadRaw(d, _, _) -> shTempCell(tempCell, d)
-        case IrInstr.Call(d, _, _) -> {
-            match (d) {
-                case some(dd) -> shTempCell(tempCell, dd)
-                case none -> 0 - 1
-            }
-        }
-        case IrInstr.CallInd(d, _, _, _, _) -> {
-            match (d) {
-                case some(dd) -> shTempCell(tempCell, dd)
-                case none -> 0 - 1
-            }
-        }
-        case _ -> 0 - 1
-    }
-}
-
-fn shAddTemp(live: Map<int, bool>, t: int, tempCell: Map<int, int>) {
-    if (tempCell.has(t)) {
-        live[tempCell[t]] = true
-    }
-}
-
-fn shAddSlot(live: Map<int, bool>, s: int, slotCell: List<int>) {
-    let c = shSlotCell(slotCell, s)
-    if (c >= 0) {
-        live[c] = true
-    }
-}
-
-fn shTransfer(ins: IrInstr, live: Map<int, bool>, tempCell: Map<int, int>, slotCell: List<int>) {
-    let dc = shDefCell(ins, tempCell, slotCell)
-    if (dc >= 0) {
-        live.remove(dc)
-    }
-    match (ins) {
-        case IrInstr.Const(_, _) -> {}
-        case IrInstr.UnOp(_, _, v) -> shAddTemp(live, v, tempCell)
-        case IrInstr.BinOp(_, _, a, b) -> {
-            shAddTemp(live, a, tempCell)
-            shAddTemp(live, b, tempCell)
-        }
-        case IrInstr.Copy(_, v) -> shAddTemp(live, v, tempCell)
-        case IrInstr.Itof(_, v) -> shAddTemp(live, v, tempCell)
-        case IrInstr.Ftoi(_, v) -> shAddTemp(live, v, tempCell)
-        case IrInstr.Chartoi(_, v) -> shAddTemp(live, v, tempCell)
-        case IrInstr.Itochar(_, v) -> shAddTemp(live, v, tempCell)
-        case IrInstr.LoadSlot(_, s) -> shAddSlot(live, s, slotCell)
-        case IrInstr.StoreSlot(_, v) -> shAddTemp(live, v, tempCell)
-        case IrInstr.LocalAddr(_, s) -> shAddSlot(live, s, slotCell)
-        case IrInstr.GlobalAddr(_, _) -> {}
-        case IrInstr.LoadGlobal(_, _, _) -> {}
-        case IrInstr.StoreGlobal(_, v, _) -> shAddTemp(live, v, tempCell)
-        case IrInstr.LoadRaw(_, addr, _) -> shAddTemp(live, addr, tempCell)
-        case IrInstr.StoreRaw(addr, v, _) -> {
-            shAddTemp(live, addr, tempCell)
-            shAddTemp(live, v, tempCell)
-        }
-        case IrInstr.Call(_, _, args) -> {
-            for (a in args) {
-                shAddTemp(live, a, tempCell)
-            }
-        }
-        case IrInstr.CallInd(_, fnAddr, _, _, args) -> {
-            shAddTemp(live, fnAddr, tempCell)
-            for (a in args) {
-                shAddTemp(live, a, tempCell)
-            }
-        }
-    }
-}
-
-fn shUnion(dst: Map<int, bool>, src: Map<int, bool>) {
-    for (k in src.keys()) {
-        dst[k] = true
-    }
-}
-
-fn shSame(a: Map<int, bool>, b: Map<int, bool>) -> bool {
-    if (len(a.keys()) != len(b.keys())) {
-        return false
-    }
-    for (k in a.keys()) {
-        if (!b.has(k)) {
-            return false
-        }
-    }
-    true
-}
-
-fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> FnPlan {
+fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> FnPlan {
     var slotCell: List<int> = []
     var slotK: List<int> = []
     var i = 0
@@ -2672,7 +1084,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
         i = i + 1
     }
     var picking = true
-    let maxPins = if (sysv) { 5 } else { MAX_PINS }
+    let maxPins = len(abi.calleeSaved)
     while (picking && len(pinRegs) < maxPins) {
         var best = 0 - 1
         var bestUses = 0
@@ -2691,7 +1103,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
             picking = false
         } else {
             pinSet[best] = true
-            let rg = pinRegAt(len(pinRegs), sysv)
+            let rg = pinRegAt(len(pinRegs), abi)
             slotReg[cand[best]] = rg
             pinRegs.push(rg)
         }
@@ -2757,7 +1169,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
             fpicking = false
         } else {
             fpinSet[fbest] = true
-            floatSlotReg[fcand[fbest]] = floatPinRegAt(fpins, sysv)
+            floatSlotReg[fcand[fbest]] = floatPinRegAt(fpins, abi)
             fpins = fpins + 1
         }
     }
@@ -2809,7 +1221,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
     // slot's ordinary home, which is already reserved above.
     var floatPinSave = {0: 0}
     floatPinSave.remove(0)
-    let floatSaveBytes = if (sysv) { 0 } else { 8 * len(floatSlotReg) }
+    let floatSaveBytes = if (abi.kind == ABI_SYSV) { 0 } else { 8 * len(floatSlotReg) }
     if (floatSaveBytes > 0) {
         used = used + floatSaveBytes + 8
     }
@@ -2836,10 +1248,8 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, sysv: bool) -> Fn
 
 class X64Emitter {
     var m: IrModule
-    /// True when the module is lowered for the SysV x86-64 ABI (ELF) rather
-    /// than Win64 (PE/COFF). Only the argument registers and the shadow-frame
-    /// pointer differ; the instruction selection and frame layout are shared.
-    var sysv: bool
+    /// The calling convention this module is lowered for.
+    var abi: AbiDesc
     var diags: DiagnosticSink
     var fun: IrFunc
     /// Parameter indices whose C ABI type is `uint8_t` while the IR type is the
@@ -2975,9 +1385,9 @@ class X64Emitter {
     /// `pickle_str_append_two` call with both pieces.
     var appendFuse: Map<int, List<int>>
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, sysv: bool) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc) {
         this.m = m
-        this.sysv = sysv
+        this.abi = abi
         this.fun = fun
         this.diags = diags
         this.failed = false
@@ -2987,7 +1397,7 @@ class X64Emitter {
         this.mayGC = mayGC
         this.pollFree = pollFree
         this.spawnCapable = spawnCapable
-        this.plan = analyze(m, fun, mayGC, sysv)
+        this.plan = analyze(m, fun, mayGC, abi)
         let ap = analyzeAppendOwned(m, fun, this.plan.types, this.plan.tempUses)
         this.appendOwned = ap.owned
         this.appendFuse = ap.fuse
@@ -3644,7 +2054,7 @@ class X64Emitter {
     /// the state the register file must be in before the `call` encoding.
     fn callBarrierBefore() {
         this.dropFx()
-        if (this.sysv) {
+        if (this.abi.kind == ABI_SYSV) {
             this.spillFloatPins()
         }
     }
@@ -3654,7 +2064,7 @@ class X64Emitter {
     /// were refreshed by `callBarrierBefore`.
     fn callBarrierAfter() {
         this.clearFxCache()
-        if (this.sysv) {
+        if (this.abi.kind == ABI_SYSV) {
             this.reloadFloatPins()
         }
     }
@@ -4651,14 +3061,14 @@ class X64Emitter {
         this.cb.u8(0x89)
         this.cb.u8(0xE5)
         var frameK = this.plan.totalK
-        if (this.makesCalls() && !this.sysv) {
+        if (this.makesCalls() && this.abi.kind != ABI_SYSV) {
             // Win64 reserves 32 bytes below every call for the callee's spill
             // area. Calls with at most four arguments emit no per-call `sub
             // rsp`, so the frame itself has to provide that scratch space;
             // otherwise the callee writes over the bottom of the caller's
             // frame - exactly where the pin saves live. `totalK` is 16-byte
             // aligned, so adding 32 keeps the call sites 16-byte aligned.
-            frameK = frameK + CALL_SHADOW_BYTES
+            frameK = frameK + this.abi.shadowSpace
         }
         if (frameK > 0) {
             this.cb.subRsp(frameK)
@@ -4670,7 +3080,7 @@ class X64Emitter {
             this.cb.st(this.plan.pinRegs[p], 64, this.plan.pinK[p])
             p = p + 1
         }
-        if (!this.sysv) {
+        if (this.abi.kind != ABI_SYSV) {
             let fs = this.plan.floatPinSave.keys()
             for (s in fs) {
                 this.cb.stsd(this.plan.floatSlotReg[s], this.plan.floatPinSave[s])
@@ -4715,19 +3125,7 @@ class X64Emitter {
     /// only seeds the first four in registers today, so both mappings agree on
     /// the stack layout for anything beyond that.
     fn argReg(i: int) -> int {
-        if (this.sysv) {
-            match (i) {
-                case 0 -> 7
-                case 1 -> 6
-                case 2 -> 2
-                case 3 -> 1
-                case 4 -> 8
-                case 5 -> 9
-                case _ -> 0
-            }
-        } else {
-            intArgReg(i)
-        }
+        intArgReg(this.abi, i)
     }
 
     /// Move up to three operands from the Win64 argument registers into the
@@ -4740,7 +3138,7 @@ class X64Emitter {
     /// The order matters: rsi is filled from rdx before rdx is overwritten
     /// with r8, and rdi/rcx are not destinations of an earlier move.
     fn sysvArgShuffle(n: int) {
-        if (!this.sysv) {
+        if (this.abi.kind != ABI_SYSV) {
             return
         }
         if (n >= 2) {
@@ -4820,8 +3218,8 @@ class X64Emitter {
         for (p in this.fun.params) {
             ptys.push(p.ty)
         }
-        let locs = abiArgLocs(ptys, this.sysv)
-        let base = stackParamBase(this.sysv)
+        let locs = abiArgLocs(ptys, this.abi)
+        let base = stackParamBase(this.abi)
         var i = 0
         while (i < len(this.fun.params)) {
             let t = this.fun.params[i].ty
@@ -8785,7 +7183,7 @@ class X64Emitter {
         // argument moves start writing xmm0..xmm3.
         this.callBarrierBefore()
         let n = len(args)
-        let locs = abiArgLocs(ptys, this.sysv)
+        let locs = abiArgLocs(ptys, this.abi)
         var i = 0
         while (i < n) {
             let r = locs.reg[i]
@@ -8809,7 +7207,7 @@ class X64Emitter {
         }
         var R = 0
         if (ns > 0) {
-            let shadow = if (this.sysv) { 0 } else { CALL_SHADOW_BYTES }
+            let shadow = this.abi.shadowSpace
             R = shadow + 8 * ns + 8 * (ns % 2)
             this.cb.subRsp(R)
             i = 0
@@ -8823,7 +7221,7 @@ class X64Emitter {
                         // registers: XMM15 under SysV (XMM0-7 are args) and
                         // XMM5 under Win64 (XMM0-3 are args, XMM4-5 volatile;
                         // float pins never live across a call).
-                        let scratch = if (this.sysv) { 15 } else { 5 }
+                        let scratch = if (this.abi.kind == ABI_SYSV) { 15 } else { 5 }
                         this.loadTmpFloat(scratch, args[i])
                         this.cb.stsdRsp(scratch, disp)
                     } else {
@@ -8843,7 +7241,7 @@ class X64Emitter {
         // SysV/ELF has no IAT. Every symbol - an internal function, an archive
         // member, or a libc import - is resolved by the link editor from a
         // direct `E8` + PC32 relocation, so the indirect path is Win64-only.
-        if (direct || this.sysv) {
+        if (direct || (this.abi.kind == ABI_SYSV)) {
             this.cb.callRel32(sum)
         } else {
             this.cb.movabsReloc(10, sum)
@@ -9045,7 +7443,7 @@ class X64Emitter {
                 // argument move can overwrite a pin register.
                 this.callBarrierBefore()
                 let n = len(args)
-                let locs = abiArgLocs(ptys, this.sysv)
+                let locs = abiArgLocs(ptys, this.abi)
                 var i = 0
                 while (i < n) {
                     let r = locs.reg[i]
@@ -9069,7 +7467,7 @@ class X64Emitter {
                 }
                 var R = 0
                 if (ns > 0) {
-                    let shadow = if (this.sysv) { 0 } else { CALL_SHADOW_BYTES }
+                    let shadow = this.abi.shadowSpace
                     R = shadow + 8 * ns + 8 * (ns % 2)
                     this.cb.subRsp(R)
                     i = 0
@@ -9080,7 +7478,7 @@ class X64Emitter {
                             let disp = shadow + 8 * s
                             if (isFloatTy(t)) {
                                 // Same per-ABI scratch rule as the direct path.
-                                let scratch = if (this.sysv) { 15 } else { 5 }
+                                let scratch = if (this.abi.kind == ABI_SYSV) { 15 } else { 5 }
                                 this.loadTmpFloat(scratch, args[i])
                                 this.cb.stsdRsp(scratch, disp)
                             } else {
@@ -9338,7 +7736,7 @@ class X64Emitter {
                     this.cb.ld(this.plan.pinRegs[p], 64, this.plan.pinK[p])
                     p = p + 1
                 }
-                if (!this.sysv) {
+                if (this.abi.kind != ABI_SYSV) {
                     let fs = this.plan.floatPinSave.keys()
                     for (s in fs) {
                         this.cb.ldsd(this.plan.floatSlotReg[s], this.plan.floatPinSave[s])
@@ -9372,7 +7770,7 @@ class X64Emitter {
         }
     }
 
-    fn emitFunc() -> X64Func? {
+    fn emitFunc() -> ObjFunc? {
         this.computeAliasFlow()
         this.prologue()
         this.seedParams()
@@ -9501,7 +7899,7 @@ class X64Emitter {
         if (this.failed) {
             return none
         }
-        X64Func(this.fun.symbol, this.cb.bytes, this.cb.relocs, this.plan.ncells, this.plan.totalK)
+        ObjFunc(this.fun.symbol, this.cb.bytes, this.cb.relocs, this.plan.ncells, this.plan.totalK)
     }
 
     /// Decide whether `last` is a comparison used only by the `BranchIf` term.
@@ -9554,52 +7952,23 @@ class X64Emitter {
     }
 }
 
-/// The set of internal symbols the linker exposes to a host.
-fn abiExportSymbols(exports: List<IrExport>) -> Map<string, bool> {
-    var out = Map<string, bool>()
-    for (e in exports) {
-        out[e.symbol] = true
-    }
-    out
-}
-
-/// Parameter indices per exported symbol whose C ABI type is `uint8_t`.
-/// `bool` and `byte` both record as `IrTy.Bool`; the prologue mask only acts
-/// on the parameters the IR actually widened to `Int`, so listing real bools
-/// here is harmless and keeps the record's shape simple.
-fn abiByteParamIndices(exports: List<IrExport>) -> Map<string, Map<int, bool>> {
-    var out = Map<string, Map<int, bool>>()
-    for (e in exports) {
-        var ps = Map<int, bool>()
-        var i = 0
-        while (i < len(e.params)) {
-            if (e.params[i] == IrTy.Bool) {
-                ps[i] = true
-            }
-            i = i + 1
-        }
-        out[e.symbol] = ps
-    }
-    out
-}
-
 /// Lower a module that may become a shared library. `exports` is the ABI view
 /// of the `#[export]` functions; it makes the prologue mask `byte` parameters
 /// to their C width. An executable lowering passes an empty list.
-fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, sysv: bool, exports: List<IrExport>) -> X64Out? {
+fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: List<IrExport>) -> ObjOut? {
     // Constant folding, load CSE, copy propagation and DCE first: the emitter
     // lowers every instruction literally, so removing the redundant ones here
     // is what keeps the generated code compact.
     let om = optimizeModule(m)
     let abiBytes = abiByteParamIndices(exports)
     let abiExports = abiExportSymbols(exports)
-    var funcs = List<X64Func>()
+    var funcs = List<ObjFunc>()
     let mayGC = computeMayGC(om)
     let pollFree = computePollFree(om)
     let spawnCapable = moduleCallsSpawn(om)
     var i = 0
     while (i < len(om.funcs)) {
-        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, sysv)
+        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }
@@ -9617,38 +7986,14 @@ fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, sysv: bool, exports: Lis
         }
         i = i + 1
     }
-    X64Out(funcs)
+    ObjOut(funcs)
 }
 
-fn x64LowerModule(m: IrModule, diags: DiagnosticSink, sysv: bool) -> X64Out? {
-    x64LowerModuleEx(m, diags, sysv, List<IrExport>())
+fn x64LowerModule(m: IrModule, diags: DiagnosticSink, abi: AbiDesc) -> ObjOut? {
+    x64LowerModuleEx(m, diags, abi, List<IrExport>())
 }
 
-class HexBuf {
-    var acc: string
-
-    constructor() {
-        this.acc = ""
-    }
-
-    fn put(s: string) {
-        this.acc = this.acc + s
-    }
-
-    fn text() -> string {
-        this.acc
-    }
-}
-
-fn hex2(b: int) -> string {
-    var h = "0123456789abcdef"
-    let hb = bytes(h)
-    let hi = (b >> 4) & 0xF
-    let lo = b & 0xF
-    "{hb[hi] as char}" + "{hb[lo] as char}"
-}
-
-fn x64Dump(out: X64Out) -> string {
+fn x64Dump(out: ObjOut) -> string {
     let w = HexBuf()
     for (f in out.funcs) {
         w.put("func " + f.symbol + " ncells=" + str(f.ncells) + " frame=" + str(f.totalK) + "\n")
