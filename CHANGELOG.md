@@ -130,6 +130,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expansion replaces the call outright; both selectors stop emitting their own
   copy. `PKL_INTRINSIC_UNBOX=0` keeps the call and the earlier inline path.
 
+- The small-int box cache now has a shared fast path too. A live table with a
+  value in `0..8192` probes one slot: a hit returns the canonical box, a miss
+  allocates 32 bytes from the bump arena, stamps the four words, and publishes
+  the box into the slot without registering it, matching the runtime body's
+  cache contract. A cold table, a value outside the cache, or a parallel-mode
+  program keeps `pickle_box_i64`, which owns table construction and the
+  per-thread table. `PKL_INTRINSIC_BOX=0` keeps the call and the x64 inline
+  path.
+
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,
   writes, appends, fills, sorting, hashing, equality, and the collection

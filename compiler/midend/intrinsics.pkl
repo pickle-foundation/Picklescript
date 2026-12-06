@@ -40,6 +40,13 @@ const LIST_CAP_MASK: int = 0x0FFFFFFFFFFFFFFF
 const MANAGED_MAX_BUMP: int = 262144
 /// Byte offset of an int, char or bool box payload (`PAYLOAD_WORD` 3).
 const BOX_PAYLOAD_OFFSET: int = 24
+/// `SMALL_BOX_CAP` in runtime/object/abi_box.pkl: slot `v` holds the canonical
+/// box for `v` in `0..SMALL_BOX_CAP`.
+const SMALL_BOX_CAP: int = 8192
+/// `PICKLE_CLASS_BOX_INT` in runtime/object/object.pkl, and the four-word box
+/// header plus payload from `BOX_WORDS`.
+const BOX_INT_CLASS: int = 3
+const BOX_BYTES: int = 32
 
 /// The three cells `abiManagedAlloc`'s bump path reads and writes.
 class AllocGlobals {
@@ -63,6 +70,48 @@ fn findGlobal(irModule: IrModule, symbol: string) -> int {
         index = index + 1
     }
     -1
+}
+
+fn findFunction(irModule: IrModule, symbol: string) -> int {
+    var index = 0
+    while (index < len(irModule.funcs)) {
+        if (irModule.funcs[index].symbol == symbol) {
+            return index
+        }
+        index = index + 1
+    }
+    -1
+}
+
+fn findExtern(irModule: IrModule, symbol: string) -> int {
+    var index = 0
+    while (index < len(irModule.externs)) {
+        if (irModule.externs[index].symbol == symbol) {
+            return index
+        }
+        index = index + 1
+    }
+    -1
+}
+
+/// A call target by symbol, whichever side of the module it lives on.
+fn findCallee(irModule: IrModule, symbol: string) -> Callee? {
+    let functionId = findFunction(irModule, symbol)
+    if (functionId >= 0) {
+        return Callee.Func(functionId)
+    }
+    let externId = findExtern(irModule, symbol)
+    if (externId >= 0) {
+        return Callee.Extern(externId)
+    }
+    none
+}
+
+fn hasCallee(irModule: IrModule, symbol: string) -> bool {
+    match (findCallee(irModule, symbol)) {
+        case some(_) -> true
+        case none -> false
+    }
 }
 
 /// The runtime prelude defines these in every object that can reach the
@@ -89,15 +138,17 @@ class IntrinsicOptions {
     var listPush: bool
     var managedAlloc: bool
     var unbox: bool
+    var box: bool
     /// Bit 1 managed, bit 2 int, bit 4 bool, bit 8 char.
     var pushMask: int = 15
 
-    constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool, unbox: bool) {
+    constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool, unbox: bool, box: bool) {
         this.listGet = listGet
         this.listSet = listSet
         this.listPush = listPush
         this.managedAlloc = managedAlloc
         this.unbox = unbox
+        this.box = box
     }
 }
 
@@ -136,7 +187,8 @@ fn readIntrinsicOptions() -> IntrinsicOptions {
         intrinsicEnabled("LIST_SET"),
         intrinsicEnabled("LIST_PUSH"),
         intrinsicEnabled("MANAGED_ALLOC"),
-        intrinsicEnabled("UNBOX"))
+        intrinsicEnabled("UNBOX"),
+        intrinsicEnabled("BOX"))
     if (options.listPush) {
         options.pushMask = pushVariantMask()
     } else {
@@ -269,6 +321,12 @@ fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptio
             if (len(arguments) == 1 && options.unbox && callHasResult(destination)
                     && (symbol == "pickle_unbox_i64" || symbol == "pickle_unbox_char")) {
                 return IntrinsicSite("unbox", "word", callee, destination, arguments)
+            }
+            if (len(arguments) == 1 && options.box && callHasResult(destination) && canExpandAlloc
+                    && symbol == "pickle_box_i64" && findGlobal(irModule, "pkl_global_smallBoxTab") >= 0
+                    && findGlobal(irModule, "pkl_global_parallelMode") >= 0
+                    && hasCallee(irModule, "pkl_abiManagedAlloc")) {
+                return IntrinsicSite("box", "int", callee, destination, arguments)
             }
             if (len(arguments) == 1 && options.managedAlloc && canExpandAlloc && symbol == "pkl_abiManagedAlloc") {
                 return IntrinsicSite("alloc", "managed", callee, destination, arguments)
@@ -1153,6 +1211,159 @@ fn expandUnboxWord(func: IrFunc, block: IrBlock, instructionIndex: int, site: In
     joinBlock
 }
 
+/// `pickle_box_i64(v)`: the runtime keeps one canonical box per value in
+/// `0..SMALL_BOX_CAP`. A non-zero cache slot is that box. A miss allocates 32
+/// bytes from the bump arena and stamps the same four words the runtime body
+/// writes; the entry is deliberately not registered, because a registered
+/// cache entry would look dead once the caller's local dies, be swept, and be
+/// handed out again while the table still returns it. Parallel mode keeps the
+/// call, because the runtime owns a private table per thread there and a shared
+/// probe would contend on one slot. A cold table or a value outside the cache
+/// keeps the call too, so building and zeroing the table, the free-list reuse
+/// and the per-thread table stay in the runtime body.
+fn expandBoxInt(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, globals: AllocGlobals, cacheGlobal: int, parallelGlobal: int, allocCallee: Callee, state: ExpansionState) -> IrBlock {
+    let split = splitBlock(block, instructionIndex)
+    let value = site.arguments[0]
+    let resultSlot = allocateResultSlot(func, site.destination, IrTy.Ptr)
+
+    let probeBlockId = state.blockId()
+    let missCheckId = state.blockId()
+    let allocHitId = state.blockId()
+    let allocSlowId = state.blockId()
+    let stampBlockId = state.blockId()
+    let hitBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    // Entry: only a live table, a non-parallel process and a non-negative
+    // in-range value can hit the cache. Each check is a 0/1 word, so bitwise
+    // ors combine them into one exit test.
+    let zero = state.tempId()
+    let cacheLimit = state.tempId()
+    let cacheTable = state.tempId()
+    let negative = state.tempId()
+    let tooBig = state.tempId()
+    let outOfRange = state.tempId()
+    let cold = state.tempId()
+    let notShared = state.tempId()
+    let parallel = state.tempId()
+    let parallelOn = state.tempId()
+    let leaveCache = state.tempId()
+    block.instrs = split.prefix
+    block.instrs.push(IrInstr.Const(zero, IrConst.Int(0)))
+    block.instrs.push(IrInstr.Const(cacheLimit, IrConst.Int(SMALL_BOX_CAP)))
+    block.instrs.push(IrInstr.LoadGlobal(cacheTable, cacheGlobal, IrTy.Int))
+    block.instrs.push(IrInstr.BinOp(negative, IrBinOp.Lt, value, zero))
+    block.instrs.push(IrInstr.BinOp(tooBig, IrBinOp.Le, cacheLimit, value))
+    block.instrs.push(IrInstr.BinOp(outOfRange, IrBinOp.BitOr, negative, tooBig))
+    block.instrs.push(IrInstr.BinOp(cold, IrBinOp.Eq, cacheTable, zero))
+    block.instrs.push(IrInstr.BinOp(notShared, IrBinOp.BitOr, outOfRange, cold))
+    block.instrs.push(IrInstr.LoadGlobal(parallel, parallelGlobal, IrTy.Int))
+    block.instrs.push(IrInstr.BinOp(parallelOn, IrBinOp.Ne, parallel, zero))
+    block.instrs.push(IrInstr.BinOp(leaveCache, IrBinOp.BitOr, notShared, parallelOn))
+    block.term = IrTerm.BranchIf(leaveCache, slowBlockId, probeBlockId)
+
+    // Probe: a non-zero slot is the canonical box; zero is a miss.
+    let shift = state.tempId()
+    let scaled = state.tempId()
+    let address = state.tempId()
+    let hit = state.tempId()
+    let miss = state.tempId()
+    var probeInstrs = List<IrInstr>()
+    probeInstrs.push(IrInstr.Const(shift, IrConst.Int(3)))
+    probeInstrs.push(IrInstr.BinOp(scaled, IrBinOp.Shl, value, shift))
+    probeInstrs.push(IrInstr.BinOp(address, IrBinOp.Add, cacheTable, scaled))
+    probeInstrs.push(IrInstr.LoadRaw(hit, address, IrTy.Ptr))
+    probeInstrs.push(IrInstr.BinOp(miss, IrBinOp.Eq, hit, zero))
+    let probeBlock = IrBlock(probeBlockId, probeInstrs, IrTerm.BranchIf(miss, missCheckId, hitBlockId))
+
+    var hitInstrs = List<IrInstr>()
+    hitInstrs.push(IrInstr.StoreSlot(resultSlot, hit))
+    let hitBlock = IrBlock(hitBlockId, hitInstrs, IrTerm.Branch(joinBlockId))
+
+    // Miss: the same room check the allocator fast path uses, for a constant
+    // 32-byte request.
+    let size = state.tempId()
+    let used = state.tempId()
+    let capacity = state.tempId()
+    let nextUsed = state.tempId()
+    let overflows = state.tempId()
+    var missCheckInstrs = List<IrInstr>()
+    missCheckInstrs.push(IrInstr.Const(size, IrConst.Int(BOX_BYTES)))
+    missCheckInstrs.push(IrInstr.LoadGlobal(used, globals.used, IrTy.Int))
+    missCheckInstrs.push(IrInstr.LoadGlobal(capacity, globals.capacity, IrTy.Int))
+    missCheckInstrs.push(IrInstr.BinOp(nextUsed, IrBinOp.Add, used, size))
+    missCheckInstrs.push(IrInstr.BinOp(overflows, IrBinOp.Lt, capacity, nextUsed))
+    let missCheckBlock = IrBlock(missCheckId, missCheckInstrs, IrTerm.BranchIf(overflows, allocSlowId, allocHitId))
+
+    let base = state.tempId()
+    let fresh = state.tempId()
+    var allocHitInstrs = List<IrInstr>()
+    allocHitInstrs.push(IrInstr.LoadGlobal(base, globals.base, IrTy.Int))
+    allocHitInstrs.push(IrInstr.BinOp(fresh, IrBinOp.Add, base, used))
+    allocHitInstrs.push(IrInstr.StoreGlobal(globals.used, nextUsed, IrTy.Int))
+    allocHitInstrs.push(IrInstr.StoreSlot(resultSlot, fresh))
+    let allocHitBlock = IrBlock(allocHitId, allocHitInstrs, IrTerm.Branch(stampBlockId))
+
+    let freshSlow = state.tempId()
+    var allocSlowInstrs = List<IrInstr>()
+    allocSlowInstrs.push(IrInstr.Call(freshSlow, allocCallee, [size]))
+    allocSlowInstrs.push(IrInstr.StoreSlot(resultSlot, freshSlow))
+    let allocSlowBlock = IrBlock(allocSlowId, allocSlowInstrs, IrTerm.Branch(stampBlockId))
+
+    // Stamp `next`, class, byte size and payload, then publish the box into
+    // the slot that just produced it.
+    let box = state.tempId()
+    let classValue = state.tempId()
+    let classOffset = state.tempId()
+    let classAddress = state.tempId()
+    let sizeOffset = state.tempId()
+    let sizeAddress = state.tempId()
+    let payloadOffset = state.tempId()
+    let payloadAddress = state.tempId()
+    var stampInstrs = List<IrInstr>()
+    stampInstrs.push(IrInstr.LoadSlot(box, resultSlot))
+    stampInstrs.push(IrInstr.StoreRaw(box, zero, IrTy.Int))
+    stampInstrs.push(IrInstr.Const(classValue, IrConst.Int(BOX_INT_CLASS)))
+    stampInstrs.push(IrInstr.Const(classOffset, IrConst.Int(WORD_BYTES)))
+    stampInstrs.push(IrInstr.BinOp(classAddress, IrBinOp.Add, box, classOffset))
+    stampInstrs.push(IrInstr.StoreRaw(classAddress, classValue, IrTy.Int))
+    stampInstrs.push(IrInstr.Const(sizeOffset, IrConst.Int(2 * WORD_BYTES)))
+    stampInstrs.push(IrInstr.BinOp(sizeAddress, IrBinOp.Add, box, sizeOffset))
+    stampInstrs.push(IrInstr.StoreRaw(sizeAddress, size, IrTy.Int))
+    stampInstrs.push(IrInstr.Const(payloadOffset, IrConst.Int(BOX_PAYLOAD_OFFSET)))
+    stampInstrs.push(IrInstr.BinOp(payloadAddress, IrBinOp.Add, box, payloadOffset))
+    stampInstrs.push(IrInstr.StoreRaw(payloadAddress, value, IrTy.Int))
+    stampInstrs.push(IrInstr.StoreRaw(address, box, IrTy.Ptr))
+    let stampBlock = IrBlock(stampBlockId, stampInstrs, IrTerm.Branch(joinBlockId))
+
+    let slowResult = state.tempId()
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(slowResult, site.callee, site.arguments))
+    slowInstrs.push(IrInstr.StoreSlot(resultSlot, slowResult))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+
+    var joinInstrs = List<IrInstr>()
+    match (site.destination) {
+        case some(callDestination) -> joinInstrs.push(IrInstr.LoadSlot(callDestination, resultSlot))
+        case none -> {}
+    }
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+
+    state.appended.push(probeBlock)
+    state.appended.push(hitBlock)
+    state.appended.push(missCheckBlock)
+    state.appended.push(allocHitBlock)
+    state.appended.push(allocSlowBlock)
+    state.appended.push(stampBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
 /// Expand every eligible call in one block. The continuation is rescanned so a
 /// block with two intrinsic calls expands both.
 fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: IntrinsicOptions, allocGlobals: AllocGlobals?, state: ExpansionState) -> bool {
@@ -1161,25 +1372,50 @@ fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: Intrin
         case some(_) -> canExpandAlloc = true
         case none -> {}
     }
+    let cacheGlobal = findGlobal(irModule, "pkl_global_smallBoxTab")
+    let parallelGlobal = findGlobal(irModule, "pkl_global_parallelMode")
     var changed = false
     var tail = block
     var instructionIndex = 0
     while (instructionIndex < len(tail.instrs)) {
+        var didExpand = false
         if (let some(site) = intrinsicAt(irModule, tail.instrs[instructionIndex], options, canExpandAlloc)) {
             if (site.kind == "get") {
                 tail = expandListGet(func, tail, instructionIndex, site, state)
+                didExpand = true
             } else if (site.kind == "set") {
                 tail = expandListSet(func, tail, instructionIndex, site, state)
+                didExpand = true
             } else if (site.kind == "alloc") {
                 match (allocGlobals) {
-                    case some(globals) -> tail = expandManagedAlloc(func, tail, instructionIndex, site, globals, state)
+                    case some(globals) -> {
+                        tail = expandManagedAlloc(func, tail, instructionIndex, site, globals, state)
+                        didExpand = true
+                    }
                     case none -> {}
                 }
             } else if (site.kind == "unbox") {
                 tail = expandUnboxWord(func, tail, instructionIndex, site, state)
+                didExpand = true
+            } else if (site.kind == "box") {
+                match (findCallee(irModule, "pkl_abiManagedAlloc")) {
+                    case some(allocCallee) -> {
+                        match (allocGlobals) {
+                            case some(globals) -> {
+                                tail = expandBoxInt(func, tail, instructionIndex, site, globals, cacheGlobal, parallelGlobal, allocCallee, state)
+                                didExpand = true
+                            }
+                            case none -> {}
+                        }
+                    }
+                    case none -> {}
+                }
             } else {
                 tail = expandListPush(func, tail, instructionIndex, site, state)
+                didExpand = true
             }
+        }
+        if (didExpand) {
             changed = true
             instructionIndex = 0
         } else {
@@ -1212,7 +1448,7 @@ fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions, alloc
 /// not densely numbered is left untouched; its calls still work, just without
 /// the fast path.
 fn expandIntrinsicCallsWith(irModule: IrModule, options: IntrinsicOptions) -> IrModule {
-    if (!options.listGet && !options.listSet && !options.listPush && !options.managedAlloc && !options.unbox) {
+    if (!options.listGet && !options.listSet && !options.listPush && !options.managedAlloc && !options.unbox && !options.box) {
         return irModule
     }
     let allocGlobals = managedAllocGlobals(irModule)
