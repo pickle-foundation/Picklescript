@@ -35,6 +35,45 @@ const LIST_DATA_WORD: int = 5
 const WORD_BYTES: int = 8
 /// Capacity word bits above the count: raw flag plus scalar kind.
 const LIST_CAP_MASK: int = 0x0FFFFFFFFFFFFFFF
+/// `MANAGED_MAX_BUMP` in runtime/gc/abi_raw.pkl: a larger request goes to the
+/// heap instead of the bump arena.
+const MANAGED_MAX_BUMP: int = 262144
+
+/// The three cells `abiManagedAlloc`'s bump path reads and writes.
+class AllocGlobals {
+    var used: int
+    var capacity: int
+    var base: int
+
+    constructor(used: int, capacity: int, base: int) {
+        this.used = used
+        this.capacity = capacity
+        this.base = base
+    }
+}
+
+fn findGlobal(irModule: IrModule, symbol: string) -> int {
+    var index = 0
+    while (index < len(irModule.globals)) {
+        if (irModule.globals[index].symbol == symbol) {
+            return index
+        }
+        index = index + 1
+    }
+    -1
+}
+
+/// The runtime prelude defines these in every object that can reach the
+/// allocator. A module without all three keeps the call.
+fn managedAllocGlobals(irModule: IrModule) -> AllocGlobals? {
+    let used = findGlobal(irModule, "pkl_global_managedArenaUsed")
+    let capacity = findGlobal(irModule, "pkl_global_managedArenaCap")
+    let base = findGlobal(irModule, "pkl_global_managedArenaBase")
+    if (used < 0 || capacity < 0 || base < 0) {
+        return none
+    }
+    AllocGlobals(used, capacity, base)
+}
 
 /// One switch per intrinsic. New entries are added here before their expansion
 /// lands so a selector can consult the same decision the mid-end made.
@@ -46,13 +85,15 @@ class IntrinsicOptions {
     var listGet: bool
     var listSet: bool
     var listPush: bool
+    var managedAlloc: bool
     /// Bit 1 managed, bit 2 int, bit 4 bool, bit 8 char.
     var pushMask: int = 15
 
-    constructor(listGet: bool, listSet: bool, listPush: bool) {
+    constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool) {
         this.listGet = listGet
         this.listSet = listSet
         this.listPush = listPush
+        this.managedAlloc = managedAlloc
     }
 }
 
@@ -89,7 +130,8 @@ fn readIntrinsicOptions() -> IntrinsicOptions {
     let options = IntrinsicOptions(
         intrinsicEnabled("LIST_GET"),
         intrinsicEnabled("LIST_SET"),
-        intrinsicEnabled("LIST_PUSH"))
+        intrinsicEnabled("LIST_PUSH"),
+        intrinsicEnabled("MANAGED_ALLOC"))
     if (options.listPush) {
         options.pushMask = pushVariantMask()
     } else {
@@ -194,7 +236,7 @@ fn variantOfScalarSymbol(symbol: string) -> string {
 
 /// Which expansion, if any, applies to this instruction. `none` means leave it
 /// as an ordinary call.
-fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptions) -> IntrinsicSite? {
+fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptions, canExpandAlloc: bool) -> IntrinsicSite? {
     match (instruction) {
         case IrInstr.Call(destination, callee, arguments) -> {
             var symbol = ""
@@ -209,6 +251,9 @@ fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptio
                         symbol = irModule.funcs[functionId].symbol
                     }
                 }
+            }
+            if (len(arguments) == 1 && options.managedAlloc && canExpandAlloc && symbol == "pkl_abiManagedAlloc") {
+                return IntrinsicSite("alloc", "managed", callee, destination, arguments)
             }
             if (len(arguments) == 2) {
                 if (options.listGet) {
@@ -921,18 +966,137 @@ fn expandListPush(func: IrFunc, block: IrBlock, instructionIndex: int, site: Int
     }
 }
 
+/// `abiManagedAlloc(size)`'s bump path: clamp to 8 bytes, round up, reject a
+/// request over `MANAGED_MAX_BUMP`, then take the next slice of the current
+/// chunk when it fits. Everything else stays the call, which also owns the
+/// free-list reuse and the fresh-chunk path. The globals are the ones the
+/// runtime body reads, so the two spellings cannot disagree about the arena.
+fn expandManagedAlloc(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, globals: AllocGlobals, state: ExpansionState) -> IrBlock {
+    let split = splitBlock(block, instructionIndex)
+    let sizeValue = site.arguments[0]
+    let resultSlot = allocateResultSlot(func, site.destination, IrTy.Int)
+    let sizeSlot = len(func.slots)
+    func.slots.push(IrTy.Int)
+
+    let clampBlockId = state.blockId()
+    let roundBlockId = state.blockId()
+    let sizeJoinId = state.blockId()
+    let arenaBlockId = state.blockId()
+    let bumpBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    let seven = state.tempId()
+    let bumped = state.tempId()
+    let alignMask = state.tempId()
+    let rounded = state.tempId()
+    let eight = state.tempId()
+    let small = state.tempId()
+    block.instrs = split.prefix
+    block.instrs.push(IrInstr.Const(seven, IrConst.Int(7)))
+    block.instrs.push(IrInstr.BinOp(bumped, IrBinOp.Add, sizeValue, seven))
+    block.instrs.push(IrInstr.Const(alignMask, IrConst.Int(0 - 8)))
+    block.instrs.push(IrInstr.BinOp(rounded, IrBinOp.BitAnd, bumped, alignMask))
+    block.instrs.push(IrInstr.Const(eight, IrConst.Int(8)))
+    block.instrs.push(IrInstr.BinOp(small, IrBinOp.Lt, sizeValue, eight))
+    block.term = IrTerm.BranchIf(small, clampBlockId, roundBlockId)
+
+    var clampInstrs = List<IrInstr>()
+    clampInstrs.push(IrInstr.StoreSlot(sizeSlot, eight))
+    let clampBlock = IrBlock(clampBlockId, clampInstrs, IrTerm.Branch(sizeJoinId))
+
+    var roundInstrs = List<IrInstr>()
+    roundInstrs.push(IrInstr.StoreSlot(sizeSlot, rounded))
+    let roundBlock = IrBlock(roundBlockId, roundInstrs, IrTerm.Branch(sizeJoinId))
+
+    let size = state.tempId()
+    let maxBump = state.tempId()
+    let tooBig = state.tempId()
+    var sizeJoinInstrs = List<IrInstr>()
+    sizeJoinInstrs.push(IrInstr.LoadSlot(size, sizeSlot))
+    sizeJoinInstrs.push(IrInstr.Const(maxBump, IrConst.Int(MANAGED_MAX_BUMP)))
+    sizeJoinInstrs.push(IrInstr.BinOp(tooBig, IrBinOp.Lt, maxBump, size))
+    let sizeJoinBlock = IrBlock(sizeJoinId, sizeJoinInstrs, IrTerm.BranchIf(tooBig, slowBlockId, arenaBlockId))
+
+    let used = state.tempId()
+    let capacity = state.tempId()
+    let nextUsed = state.tempId()
+    let overflows = state.tempId()
+    var arenaInstrs = List<IrInstr>()
+    arenaInstrs.push(IrInstr.LoadGlobal(used, globals.used, IrTy.Int))
+    arenaInstrs.push(IrInstr.LoadGlobal(capacity, globals.capacity, IrTy.Int))
+    arenaInstrs.push(IrInstr.BinOp(nextUsed, IrBinOp.Add, used, size))
+    arenaInstrs.push(IrInstr.BinOp(overflows, IrBinOp.Lt, capacity, nextUsed))
+    let arenaBlock = IrBlock(arenaBlockId, arenaInstrs, IrTerm.BranchIf(overflows, slowBlockId, bumpBlockId))
+
+    let base = state.tempId()
+    let address = state.tempId()
+    var bumpInstrs = List<IrInstr>()
+    bumpInstrs.push(IrInstr.LoadGlobal(base, globals.base, IrTy.Int))
+    bumpInstrs.push(IrInstr.BinOp(address, IrBinOp.Add, base, used))
+    bumpInstrs.push(IrInstr.StoreGlobal(globals.used, nextUsed, IrTy.Int))
+    if (resultSlot >= 0) {
+        bumpInstrs.push(IrInstr.StoreSlot(resultSlot, address))
+    }
+    let bumpBlock = IrBlock(bumpBlockId, bumpInstrs, IrTerm.Branch(joinBlockId))
+
+    var slowInstrs = List<IrInstr>()
+    match (site.destination) {
+        case some(_) -> {
+            let slowResult = state.tempId()
+            slowInstrs.push(IrInstr.Call(slowResult, site.callee, site.arguments))
+            slowInstrs.push(IrInstr.StoreSlot(resultSlot, slowResult))
+        }
+        case none -> {
+            slowInstrs.push(IrInstr.Call(none, site.callee, site.arguments))
+        }
+    }
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+
+    var joinInstrs = List<IrInstr>()
+    match (site.destination) {
+        case some(callDestination) -> {
+            joinInstrs.push(IrInstr.LoadSlot(callDestination, resultSlot))
+        }
+        case none -> {}
+    }
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+
+    state.appended.push(clampBlock)
+    state.appended.push(roundBlock)
+    state.appended.push(sizeJoinBlock)
+    state.appended.push(arenaBlock)
+    state.appended.push(bumpBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
 /// Expand every eligible call in one block. The continuation is rescanned so a
 /// block with two intrinsic calls expands both.
-fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: IntrinsicOptions, state: ExpansionState) -> bool {
+fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: IntrinsicOptions, allocGlobals: AllocGlobals?, state: ExpansionState) -> bool {
+    var canExpandAlloc = false
+    match (allocGlobals) {
+        case some(_) -> canExpandAlloc = true
+        case none -> {}
+    }
     var changed = false
     var tail = block
     var instructionIndex = 0
     while (instructionIndex < len(tail.instrs)) {
-        if (let some(site) = intrinsicAt(irModule, tail.instrs[instructionIndex], options)) {
+        if (let some(site) = intrinsicAt(irModule, tail.instrs[instructionIndex], options, canExpandAlloc)) {
             if (site.kind == "get") {
                 tail = expandListGet(func, tail, instructionIndex, site, state)
             } else if (site.kind == "set") {
                 tail = expandListSet(func, tail, instructionIndex, site, state)
+            } else if (site.kind == "alloc") {
+                match (allocGlobals) {
+                    case some(globals) -> tail = expandManagedAlloc(func, tail, instructionIndex, site, globals, state)
+                    case none -> {}
+                }
             } else {
                 tail = expandListPush(func, tail, instructionIndex, site, state)
             }
@@ -945,7 +1109,7 @@ fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: Intrin
     changed
 }
 
-fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions) -> bool {
+fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions, allocGlobals: AllocGlobals?) -> bool {
     if (!blocksAreDense(func)) {
         return false
     }
@@ -953,7 +1117,7 @@ fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions) -> bo
     var changed = false
     var blockIndex = 0
     while (blockIndex < len(func.blocks)) {
-        if (expandBlock(irModule, func, func.blocks[blockIndex], options, state)) {
+        if (expandBlock(irModule, func, func.blocks[blockIndex], options, allocGlobals, state)) {
             changed = true
         }
         blockIndex = blockIndex + 1
@@ -968,11 +1132,12 @@ fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions) -> bo
 /// not densely numbered is left untouched; its calls still work, just without
 /// the fast path.
 fn expandIntrinsicCallsWith(irModule: IrModule, options: IntrinsicOptions) -> IrModule {
-    if (!options.listGet && !options.listSet && !options.listPush) {
+    if (!options.listGet && !options.listSet && !options.listPush && !options.managedAlloc) {
         return irModule
     }
+    let allocGlobals = managedAllocGlobals(irModule)
     for (func in irModule.funcs) {
-        expandFunc(irModule, func, options)
+        expandFunc(irModule, func, options, allocGlobals)
     }
     irModule
 }

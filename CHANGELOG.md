@@ -114,6 +114,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   family to the kinds that remain enabled; an unset variant switch inherits the
   family switch.
 
+- Managed allocation now has the same shared fast path. A call to
+  `abiManagedAlloc` whose module defines the arena cells becomes the bump
+  sequence directly in MIR: clamp the request to 8 bytes, round it up, send
+  anything over 256 KiB or anything that does not fit the current chunk to the
+  runtime entry point, and otherwise return `base + used` after advancing
+  `used`. The slow arm is the same call, so free-list reuse, fresh chunks and
+  the per-thread arena of a parallel program are unchanged.
+  `PKL_INTRINSIC_MANAGED_ALLOC=0` keeps the call and restores the target's
+  earlier inline path.
+
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,
   writes, appends, fills, sorting, hashing, equality, and the collection
