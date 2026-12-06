@@ -148,6 +148,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its call too, so the existing in-place append proof still recognizes the
   chain. `PKL_INTRINSIC_STR_CONCAT=0` keeps every call.
 
+- The compiler now has shared value liveness and a target-parameterized
+  linear-scan register allocator for the backends. Liveness follows CFG block
+  flow, including loop back edges, and records which values cross a call,
+  which cross a collecting call, and which loop-header polls can collect. The
+  allocator honors fixed registers and hints, keeps a managed value that is
+  live across a collection in its root cell, uses callee-saved registers for
+  values that cross calls, and numbers spills deterministically. An allocation
+  verifier checks register overlap, fixed constraints, call clobbers, saved
+  registers and spill density. Generated code is unchanged: the ARM64 selector
+  adopts the allocator in the next change, behind a switch.
+
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,
   writes, appends, fills, sorting, hashing, equality, and the collection
