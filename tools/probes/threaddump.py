@@ -1,6 +1,6 @@
 """Dump RIP and raw stack words of every thread in a running process.
 
-Usage: python tools/threaddump.py <exe> [seconds]
+Usage: python tools/probes/threaddump.py <exe> [seconds]
 """
 import ctypes
 import ctypes.wintypes as wt

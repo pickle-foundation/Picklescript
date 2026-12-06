@@ -1,7 +1,7 @@
-# Freeze the Rust compiler's BEHAVIOUR outputs so tools/battery_full.ps1 can
+# Freeze the Rust compiler's BEHAVIOUR outputs so tools/battery/battery_full.ps1 can
 # compare the port against them without a Rust toolchain present.
 #
-# tools/battery_prep.ps1 already freezes the Rust IR/IRX/lex ORACLES (compile-time
+# tools/battery/battery_prep.ps1 already freezes the Rust IR/IRX/lex ORACLES (compile-time
 # artifacts). This script freezes the rest of the reference behaviour:
 #
 #   * run/<main>.{out,exit}   - `run tests\\pickle/<main>.pkl` stdout+exit
@@ -18,17 +18,17 @@
 # caller must pass the same spelling the battery will - this script uses the
 # battery's spellings (repo-relative with backslashes).
 #
-# The result ships as one compressed bundle (tools\diff\golden.zip); the
+# The result ships as one compressed bundle (tools\goldens\golden.zip); the
 # extracted dir stays gitignored scratch. Re-run only when the reference
 # behaviour itself changes (i.e. the sources the goldens are taken from).
 #
-# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tools\capture_goldens.ps1
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tools\parity\capture_goldens.ps1
 
 $ErrorActionPreference = "Stop"
-. (Join-Path $PSScriptRoot "battery_common.ps1")
+. (Join-Path $PSScriptRoot "..\battery\battery_common.ps1")
 $repoAbs = (Resolve-Path ".").Path
 $goldenDir = "tools\diff\golden"
-$goldenZip = "tools\diff\golden.zip"
+$goldenZip = "tools\goldens\golden.zip"
 
 if (-not (Test-Path -LiteralPath $batteryCommonCli)) {
     throw "CAPTURE FAILED: no Rust cli at $batteryCommonCli to capture goldens from"

@@ -32,9 +32,9 @@ $ErrorActionPreference = "Stop"
 # automatic collector is safe under heavy compile workloads. (PKL_NO_AUTO_GC
 # remains available for debugging.)
 Remove-Item Env:PKL_NO_AUTO_GC -ErrorAction SilentlyContinue
-$Root = Split-Path -Parent $PSScriptRoot
+$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location -LiteralPath $Root
-. (Join-Path $PSScriptRoot "battery_common.ps1")
+. (Join-Path $PSScriptRoot "..\battery\battery_common.ps1")
 $sl = "cli\selflink.pkl"
 $rt = (Resolve-Path "runtime").Path
 
@@ -42,7 +42,7 @@ $rt = (Resolve-Path "runtime").Path
 # trees (pickle_common's Get-DriverHash), so the build+run path never shells
 # through `pickle-cli run` (the Rust JIT) — the Rust binary is used only to
 # bootstrap this one driver and to freeze the oracle below.
-$slDriver = Join-Path $PSScriptRoot "diff\port\pklc_selflink.exe"
+$slDriver = Join-Path $Root "tools\diff\port\pklc_selflink.exe"
 if (-not (Invoke-BuildDriver $sl "tools\diff\port\pklc_selflink.exe")) {
     Write-Output "SOVEREIGN BUILDRUN: selflink driver build failed"
     exit 1

@@ -12,7 +12,7 @@
 # have already quoted.
 #
 # Usage:
-#   . tools\raw_capture.ps1
+#   . tools\parity\raw_capture.ps1
 #   $r = Invoke-RawCapture -Exe $exe -Arguments "$src `"$lib`""
 #   $r.ExitCode   # [int]
 #   $r.StdOut     # [byte[]]

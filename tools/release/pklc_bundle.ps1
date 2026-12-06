@@ -8,16 +8,16 @@
 #
 # Usage:
 #   # print the bundle hash
-#   powershell -NoProfile -File tools\pklc_bundle.ps1
+#   powershell -NoProfile -File tools\release\pklc_bundle.ps1
 #
 #   # rewrite the compiled-in constant in the drivers
-#   powershell -NoProfile -File tools\pklc_bundle.ps1 -UpdateSource cli\pklc.pkl,cli\main.pkl
+#   powershell -NoProfile -File tools\release\pklc_bundle.ps1 -UpdateSource cli\pklc.pkl,cli\main.pkl
 #
 #   # append the blob to a built executable
-#   powershell -NoProfile -File tools\pklc_bundle.ps1 -Mode append -Exe dist\pklc.exe -Out out\pklc.exe
+#   powershell -NoProfile -File tools\release\pklc_bundle.ps1 -Mode append -Exe dist\pklc.exe -Out out\pklc.exe
 #
 #   # check an executable's footer against the tree
-#   powershell -NoProfile -File tools\pklc_bundle.ps1 -Mode verify -Exe out\pklc.exe
+#   powershell -NoProfile -File tools\release\pklc_bundle.ps1 -Mode verify -Exe out\pklc.exe
 
 param(
     [ValidateSet("hash", "append", "verify")]
@@ -29,7 +29,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent $PSScriptRoot
+$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 # `powershell -File` passes `a,b` as one literal argument rather than an array.
 $UpdateSource = @($UpdateSource | ForEach-Object { $_ -split "," } | Where-Object { $_ -ne "" })

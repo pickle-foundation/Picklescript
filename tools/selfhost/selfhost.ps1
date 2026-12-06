@@ -1,4 +1,4 @@
-# tools/selfhost.ps1 - pickle-only toolchain bootstrap.
+# tools/selfhost/selfhost.ps1 - pickle-only toolchain bootstrap.
 #
 # Closes the self-hosting loop so Rust is needed only to produce a seed, never to
 # build the toolchain. Model:
@@ -16,16 +16,16 @@
 # driver rebuilds itself byte-identically.
 #
 # Genesis is only needed once. On a tree that already ships a seed (a committed
-# tools\diff\selfhost\seed.exe, or the output of a previous run), pass
+# tools\selfhost\seed.exe, or the output of a previous run), pass
 # -Seed <path> and no Rust tool is required at all.
 #
 # A seed that is used is checked against the SHA-256 in `<seed>.sha256` when that
 # pin exists. Rebuilding a seed changes its bytes, so after reviewing the new
-# binary run `tools\selfhost.ps1 -SeedOnly -PinSeed` (or `-PinSeed` with the same
+# binary run `tools\selfhost\selfhost.ps1 -SeedOnly -PinSeed` (or `-PinSeed` with the same
 # arguments) to update the pin, and commit both files together.
 
 param(
-    [string]$Seed,
+    [string]$Seed = "tools\selfhost\seed.exe",
     # Historical name for the build driver's ignored middle argument. It stays
     # as an alias so existing -SeedLib invocations keep working.
     [Alias("SeedLib")]
@@ -199,7 +199,7 @@ if ($allPresent -and (Test-Path -LiteralPath $stamp) -and ((Get-Content -Literal
     $pids = @()
     for ($i = 0; $i -lt $workers; $i++) {
         Remove-Item "$resBase.r$i", "$resBase.o$i", "$resBase.e$i" -ErrorAction SilentlyContinue
-        $p = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $PSScriptRoot "battery_shard.ps1"), "-SpecFile", $specAbs, "-Results", "$resBase.r$i", "-Shard", $i, "-Stride", $workers) -WorkingDirectory $Root -PassThru -WindowStyle Hidden -RedirectStandardOutput "$resBase.o$i" -RedirectStandardError "$resBase.e$i"
+        $p = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $PSScriptRoot "..\battery\battery_shard.ps1"), "-SpecFile", $specAbs, "-Results", "$resBase.r$i", "-Shard", $i, "-Stride", $workers) -WorkingDirectory $Root -PassThru -WindowStyle Hidden -RedirectStandardOutput "$resBase.o$i" -RedirectStandardError "$resBase.e$i"
         if ($null -ne $p) { $pids += $p.Id }
     }
     Wait-Process -Id $pids -Timeout 7200 -ErrorAction SilentlyContinue

@@ -1,4 +1,4 @@
-# Shared helpers for tools/battery_full.ps1 and tools/battery_prep.ps1.
+# Shared helpers for tools/battery/battery_full.ps1 and tools/battery/battery_prep.ps1.
 #
 # Fast byte-equality via SHA256, content-hash stamps for incremental driver
 # rebuilds and oracle regeneration, and the reseeding logic both scripts use.
@@ -14,9 +14,9 @@ if (Test-Path -LiteralPath $batteryCommonCli) { $batteryCommonCli = (Resolve-Pat
 # already carries its whole import closure, including the runtime prelude, so
 # there is no runtime archive to build or link. When the seed exists, every AOT
 # driver below is built by the seed instead of the Rust cli, so Rust leaves the
-# driver loop. Create the seed once with `tools\selfhost.ps1` (genesis); delete
+# driver loop. Create the seed once with `tools\selfhost\selfhost.ps1` (genesis); delete
 # it to fall back to the Rust cli. Absence of the seed keeps the old behaviour.
-$selfhostSeed = "tools\diff\selfhost\seed.exe"
+$selfhostSeed = "tools\selfhost\seed.exe"
 # The seed is a checked-in executable that the battery runs. A swapped seed would
 # silently become the compiler for every driver, so its SHA-256 is pinned in a
 # tracked file beside it and checked before the first use. `PKL_STRICT_TRUST=1`
@@ -43,7 +43,7 @@ function Test-PinnedInput([string]$path, [string]$pin, [string]$label) {
             Write-Host "FAIL trust: no pin for $label ($pin); strict mode refuses unpinned executables"
             return $false
         }
-        Write-Host "WARN trust: no pin for $label; run tools\selfhost.ps1 -PinSeed to record one"
+        Write-Host "WARN trust: no pin for $label; run tools\selfhost\selfhost.ps1 -PinSeed to record one"
         return $true
     }
     $want = ((Get-Content -LiteralPath $pin -Raw) -replace '\s', '').ToLowerInvariant()
@@ -147,7 +147,7 @@ function ByteEq([string]$a, [string]$b) {
 # Gates that check `-V` build their expected bytes from it instead of pinning a
 # second copy of the version in PowerShell.
 function Get-PickleVersion {
-    $path = Join-Path (Split-Path -Parent $PSScriptRoot) "compiler\version.pkl"
+    $path = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "compiler\version.pkl"
     $src = Get-Content -LiteralPath $path -Raw
     if ($src -notmatch 'const\s+VERSION:\s*string\s*=\s*"([^"]+)"') {
         throw "cannot read VERSION from $path"
@@ -187,7 +187,7 @@ function Get-TreeHash([string[]]$dirs) {
     [BitConverter]::ToString($hasher.Hash).Replace("-", "").ToLowerInvariant()
 }
 
-# Content hash that gates oracle regeneration in tools/battery_prep.ps1: every
+# Content hash that gates oracle regeneration in tools/battery/battery_prep.ps1: every
 # input the oracles are derived from (the self trees, the battery, the stdlib the
 # ported drivers import, and the Rust compiler binary that produces the oracles).
 $batteryPrepDirs = @("compiler", "cli", "runtime", "stdlib", "tests\pickle")
@@ -208,13 +208,13 @@ $batteryOracleDirs = @("compiler", "cli", "runtime", "tests\pickle")
 
 function Get-OracleHash { Get-TreeHash $batteryOracleDirs }
 
-# Frozen BEHAVIOUR goldens (run/test/irx/cli) committed as tools\diff\golden.zip and
-# captured by tools\capture_goldens.ps1. They are keyed by the sources they are taken
+# Frozen BEHAVIOUR goldens (run/test/irx/cli) committed as tools\goldens\golden.zip and
+# captured by tools\parity\capture_goldens.ps1. They are keyed by the sources they are taken
 # from (the battery mains and the stdlib test suite), NOT by the Rust cli: once frozen
 # they let the battery compare port behaviour without a Rust toolchain.
 $batteryGoldenDirs = @("tests\pickle", "stdlib", "tests\stdlib", "tests\uncaught")
 $goldenDir = "tools\diff\golden"
-$goldenZip = "tools\diff\golden.zip"
+$goldenZip = "tools\goldens\golden.zip"
 
 function Get-GoldenHash { Get-TreeHash $batteryGoldenDirs }
 

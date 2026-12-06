@@ -1,4 +1,4 @@
-# tools/battery_lite.ps1 - the behavior lane.
+# tools/battery/battery_lite.ps1 - the behavior lane.
 #
 # User policy 2026-10-19: byte parity against the Rust oracle is demoted. The
 # bar is "the port's JIT + AOT return correct data" - assert suites passing +

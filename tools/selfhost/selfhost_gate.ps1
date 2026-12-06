@@ -1,4 +1,4 @@
-# tools/selfhost_gate.ps1 - battery gate: the pickle toolchain self-hosts.
+# tools/selfhost/selfhost_gate.ps1 - battery gate: the pickle toolchain self-hosts.
 #
 # Proves the property that makes Rust a seed-only dependency: FIXED POINT, the
 # pickle seed (a `build` driver on the pickle runtime) rebuilds cli\build.pkl
@@ -16,10 +16,10 @@ $ErrorActionPreference = "Continue"
 $env:PKL_STRICT_TRUST = "1"
 # UNPINNED: the port's shadow frames make the automatic collector safe here.
 Remove-Item Env:PKL_NO_AUTO_GC -ErrorAction SilentlyContinue
-. (Join-Path $PSScriptRoot "battery_common.ps1")
+. (Join-Path $PSScriptRoot "..\battery\battery_common.ps1")
 
 if (-not (Test-SelfHostSeed)) {
-    Write-Output "FAIL selfhost: no pickle seed (run tools\selfhost.ps1 -SeedOnly and pin it with -PinSeed)"
+    Write-Output "FAIL selfhost: no pickle seed (run tools\selfhost\selfhost.ps1 -SeedOnly and pin it with -PinSeed)"
     exit 1
 }
 

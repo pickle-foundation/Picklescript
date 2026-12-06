@@ -4,7 +4,7 @@ Checks the fatal `pickle_panic_*` / `fatalMsg` paths on a self-host linked
 executable, byte-comparing against the JIT oracle when one is available.
 
 .DESCRIPTION
-`tools/selfhost_probe.ps1` requires a program to succeed; `tools/
+`tools/selfhost/selfhost_probe.ps1` requires a program to succeed; `tools/
 uncaught_parity.ps1` handles uncaught `throw`. This harness is the third
 shape: a program that is SUPPOSED to die with `fatal: pickle: ...` on stderr
 and exit 1.
@@ -95,9 +95,9 @@ if (-not (Test-Path -LiteralPath $placeholder)) {
 }
 
 $builder = "$Root\tools\diff\port\pklc_build.exe"
-if (-not (Test-Path -LiteralPath $builder)) { $builder = "$Root\tools\diff\selfhost\seed.exe" }
+if (-not (Test-Path -LiteralPath $builder)) { $builder = "$Root\tools\selfhost\seed.exe" }
 if (-not (Test-Path -LiteralPath $builder)) {
-    Write-Output "BUILD DRIVER NOT FOUND: $builder (run tools\selfhost.ps1, or use the committed seed)"
+    Write-Output "BUILD DRIVER NOT FOUND: $builder (run tools\selfhost\selfhost.ps1, or use the committed seed)"
     exit 1
 }
 

@@ -4,7 +4,7 @@ Checks how an uncaught `throw` is reported by a self-host compiled executable
 against frozen reference goldens (or the Rust JIT with -RustLink).
 
 .DESCRIPTION
-`tools/selfhost_probe.ps1` covers the case where a program succeeds: it runs
+`tools/selfhost/selfhost_probe.ps1` covers the case where a program succeeds: it runs
 the oracle under the JIT, throws away stderr, and requires exit 0. That is
 exactly the wrong shape for an escape, because an escape is *supposed* to fail.
 So this harness is the mirror image: it captures stdout, stderr and the exit
@@ -31,7 +31,7 @@ the battery path and it runs with NO Rust cli: the selfhost linker
 (cli/selflink.pkl, AOT-built by the pickle seed) compiles+links each fixture,
 and the reference behaviour is read from FROZEN goldens
 (tools\diff\golden\uncaught\<stem>.{out,err,exit}, captured by
-tools\capture_goldens.ps1 from `pickle-cli run`). No cargo, no combined.lib, no
+tools\parity\capture_goldens.ps1 from `pickle-cli run`). No cargo, no combined.lib, no
 Rust oracle in the loop.
 
 .PARAMETER RustLink
@@ -63,7 +63,7 @@ $Work = Join-Path $Temp "work"
 
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 Set-Location -LiteralPath $Root
-. (Join-Path $Root "tools\battery_common.ps1")
+. (Join-Path $Root "tools\battery\battery_common.ps1")
 
 # Run a program, capturing all three channels separately and byte-exactly.
 # Start-Process redirection is used rather than PowerShell's own, which would
@@ -120,7 +120,7 @@ if ($SelfhostLink) {
     }
     $rtdir = (Resolve-Path "runtime").Path
     if (-not (Test-Path -LiteralPath "$goldenDir\uncaught")) {
-        Write-Output "UNCAUGHT GOLDENS MISSING: $goldenDir\uncaught (run tools\capture_goldens.ps1)"
+        Write-Output "UNCAUGHT GOLDENS MISSING: $goldenDir\uncaught (run tools\parity\capture_goldens.ps1)"
         exit 1
     }
 } else {
@@ -216,7 +216,7 @@ foreach ($f in $fixtures) {
         $nat = Invoke-Captured -Exe $Cli -ExeArgs @("run", $f.FullName) -WorkingDir $Root -Tag "nat_$stem"
 
         # ---- self-host: source -> IR -> x64 -> COFF ----
-        $drv = & $Cli run cli\x64_real_run.pkl -- $f.FullName $probe 2>&1
+        $drv = & $Cli run cli\commands\x64_real_run.pkl -- $f.FullName $probe 2>&1
         if ($LASTEXITCODE -ne 0 -or (($drv -join "`n") -notmatch "X64REAL OK")) {
             Write-Output "FAIL $stem : lowering failed"
             Write-Output ($drv -join "`n")

@@ -1,7 +1,7 @@
 # build.ps1 - build the self-hosted PickleScript CLI from the committed seed.
 #
 # The toolchain is self-hosted: there is no cargo build here. This script asks
-# the committed seed build driver (tools\diff\selfhost\seed.exe) to compile
+# the committed seed build driver (tools\selfhost\seed.exe) to compile
 # cli\pklc.pkl and its imports into a Windows x86-64 CLI at dist\pklc.exe. The
 # seed's middle argument is a historical placeholder and is ignored: the
 # compiler lowers the whole import closure into one image, so there is no
@@ -15,7 +15,7 @@
 
 param(
     [string]$OutDir = "dist",
-    [string]$Seed = "tools\diff\selfhost\seed.exe",
+    [string]$Seed = "tools\selfhost\seed.exe",
     [string]$Source = "cli\pklc.pkl",
     [switch]$NoVerify,
     [switch]$SkipPin
@@ -23,7 +23,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 # Compiling the compiler does not need the automatic collector, and running it
-# here spends most of the build in mark/sweep. Match tools\selfhost.ps1 so the
+# here spends most of the build in mark/sweep. Match tools\selfhost\selfhost.ps1 so the
 # normal build path and the self-host path measure the same compiler work.
 $env:PKL_NO_AUTO_GC = "1"
 Remove-Item Env:AUTO_GC -ErrorAction SilentlyContinue

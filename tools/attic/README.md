@@ -12,7 +12,7 @@ Each file is a standalone `main` that was compiled ad hoc with the self-host
 seed:
 
 ```
-tools\diff\selfhost\seed.exe tools\attic\cli\<name>.pkl picklescript.toml <out.exe>
+tools\selfhost\seed.exe tools\attic\cli\<name>.pkl picklescript.toml <out.exe>
 ```
 
 | file | module | what it did |
@@ -28,7 +28,8 @@ tools\diff\selfhost\seed.exe tools\attic\cli\<name>.pkl picklescript.toml <out.e
 | `run_one_oracle.pkl` | `cli.runoneoracle` | Frontend + `emitIr`, writes IR and IRX (oracle capture). |
 | `run_self.pkl` | `cli.runself` | Frontend + `emitIr`, writes IR and IRX. |
 
-`cli/run_one.pkl` deliberately stayed in `cli/`: it declares `module cli.runone`
+Live drivers keep their file names but the declared module ids do not always
+match the basename: `cli/commands/run_one.pkl` declares `module cli.commands.runone`
 and `cli/run_one_self.pkl` (a live battery-prep driver) imports it.
 
 ## Reviving one

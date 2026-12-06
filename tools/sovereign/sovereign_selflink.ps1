@@ -24,9 +24,9 @@ $ErrorActionPreference = "Stop"
 # automatic collector is safe under heavy compile workloads. (PKL_NO_AUTO_GC
 # remains available for debugging.)
 Remove-Item Env:PKL_NO_AUTO_GC -ErrorAction SilentlyContinue
-$Root = Split-Path -Parent $PSScriptRoot
+$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location -LiteralPath $Root
-. (Join-Path $PSScriptRoot "battery_common.ps1")
+. (Join-Path $PSScriptRoot "..\battery\battery_common.ps1")
 $slprog = "cli\selflink.pkl"
 $target = "cli\main.pkl"
 $work = "tests\tmp\sovereign_selflink"

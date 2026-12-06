@@ -1,5 +1,5 @@
 # Run a probe executable headless with a timeout, capturing exit code and output.
-# Usage: .\tools\runprobe.ps1 -Exe <path> [-TimeoutSec 10] [-Args a,b,c]
+# Usage: .\tools\probes\runprobe.ps1 -Exe <path> [-TimeoutSec 10] [-Args a,b,c]
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [int]$TimeoutSec = 10,

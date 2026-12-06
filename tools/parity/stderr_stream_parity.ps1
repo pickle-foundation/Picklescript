@@ -20,7 +20,7 @@
 # only oracle, and it still catches the fold this script exists for.
 #
 # Usage:
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\stderr_stream_parity.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\parity\stderr_stream_parity.ps1
 #   ... -SelfhostLink    link the fixture with cli\selflink.pkl instead
 #
 # No Rust toolchain is required: the builder is the ported pklc_build (or the
@@ -36,7 +36,7 @@ param(
 
 $ErrorActionPreference = "Continue"
 $Root = "."
-. "$Root\tools\raw_capture.ps1"
+. "$Root\tools\parity\raw_capture.ps1"
 
 $fixture = "$Root\tests\stderrstream\stderrstream_main.pkl"
 if (-not (Test-Path -LiteralPath $fixture)) {
@@ -70,7 +70,7 @@ $fail = 0
 # ---- ported AOT build ----------------------------------------------------------
 #
 # Builders are chosen in Rust-free order:
-#   default       - tools\diff\port\pklc_build.exe (built by tools\selfhost.ps1),
+#   default       - tools\diff\port\pklc_build.exe (built by tools\selfhost\selfhost.ps1),
 #                   else the committed seed, whose `<src> <placeholder> <out>`
 #                   contract is exactly build.pkl's. The middle argument is
 #                   ignored: the compiler lowers the whole import closure.
@@ -78,7 +78,7 @@ $fail = 0
 #                   cli\selflink.pkl. It links against runtime/*.pkl through
 #                   compiler\linker.pkl.
 $portedExe = Join-Path $work "ported.exe"
-$seed = "$Root\tools\diff\selfhost\seed.exe"
+$seed = "$Root\tools\selfhost\seed.exe"
 $placeholder = "$Root\picklescript.toml"
 $builder = $null
 $buildArgs = $null

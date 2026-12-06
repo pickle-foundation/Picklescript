@@ -20,24 +20,24 @@
 #
 # The IRX generator is the legacy Rust cli when it exists, otherwise the seed-built
 # cli/main driver (refreshed through Invoke-BuildDriver), so this audit runs on a
-# Rust-free checkout too - the same fallback tools/battery_prep.ps1 uses.
+# Rust-free checkout too - the same fallback tools/battery/battery_prep.ps1 uses.
 #
-# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tools\extern_surface.ps1
-#        powershell ... -File tools\extern_surface.ps1 -Shapes runtime
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tools\parity\extern_surface.ps1
+#        powershell ... -File tools\parity\extern_surface.ps1 -Shapes runtime
 #
 # Exit code 0 when every referenced symbol is ported, 1 when any is missing.
 
 param([ValidateSet("all", "battery", "examples", "runtime", "self")][string]$Shapes = "all")
 
 $ErrorActionPreference = "Stop"
-. (Join-Path $PSScriptRoot "battery_common.ps1")
+. (Join-Path $PSScriptRoot "..\battery\battery_common.ps1")
 $repoAbs = (Resolve-Path ".").Path
 
 # ---- IRX generator -----------------------------------------------------------
 # Prefer the legacy Rust cli (the historical oracle) when it is present; otherwise
 # use the seed-built cli/main driver. Invoke-BuildDriver refreshes that driver when
 # the tracked compiler sources or the seed change, so the audit never reads a stale
-# pklc_cli.exe. This is the same provider split as tools/battery_prep.ps1.
+# pklc_cli.exe. This is the same provider split as tools/battery/battery_prep.ps1.
 $irxGen = $batteryCommonCli
 if (Test-Path -LiteralPath $irxGen) {
     $irxGen = (Resolve-Path -LiteralPath $irxGen).Path
@@ -45,7 +45,7 @@ if (Test-Path -LiteralPath $irxGen) {
 } else {
     $pickled = "tools\diff\port\pklc_cli.exe"
     if (-not (Invoke-BuildDriver "cli\main.pkl" $pickled)) {
-        throw "SURFACE FAILED: no irx generator: no Rust cli at $batteryCommonCli and no pickled cli at $pickled. Run tools\selfhost.ps1 -SeedOnly, or build the Rust cli."
+        throw "SURFACE FAILED: no irx generator: no Rust cli at $batteryCommonCli and no pickled cli at $pickled. Run tools\selfhost\selfhost.ps1 -SeedOnly, or build the Rust cli."
     }
     $irxGen = (Resolve-Path -LiteralPath $pickled).Path
     Write-Output "SURFACE irx generator = PICKLED CLI ($irxGen)"

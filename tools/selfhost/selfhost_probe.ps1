@@ -3,7 +3,7 @@
 Builds one PickleScript target with the ported AOT driver and runs it.
 
 .DESCRIPTION
-This is the single-target counterpart to `tools/uncaught_parity.ps1`: it
+This is the single-target counterpart to `tools/parity/uncaught_parity.ps1`: it
 builds `$Target`, runs the produced native executable, and - when a Rust JIT
 oracle happens to exist at `target\debug\pickle-cli.exe` - byte-compares
 stdout, stderr, and exit code against `pickle-cli run $Target`.
@@ -26,7 +26,7 @@ param(
 
 $ErrorActionPreference = "Continue"
 $Root = "."
-. "$Root\tools\raw_capture.ps1"
+. "$Root\tools\parity\raw_capture.ps1"
 
 $Cli   = "$Root\target\debug\pickle-cli.exe"
 $Stem  = [System.IO.Path]::GetFileNameWithoutExtension($Target)
@@ -42,7 +42,7 @@ if (-not (Test-Path -LiteralPath $placeholder)) {
 
 # ---- builder: ported pklc_build first, committed seed second ----
 $builder = "$Root\tools\diff\port\pklc_build.exe"
-if (-not (Test-Path -LiteralPath $builder)) { $builder = "$Root\tools\diff\selfhost\seed.exe" }
+if (-not (Test-Path -LiteralPath $builder)) { $builder = "$Root\tools\selfhost\seed.exe" }
 if (-not (Test-Path -LiteralPath $builder)) {
     Write-Output "BUILD DRIVER NOT FOUND: expected $Root\tools\diff\port\pklc_build.exe or the committed seed"
     exit 1

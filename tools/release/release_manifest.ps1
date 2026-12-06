@@ -1,4 +1,4 @@
-# tools/release_manifest.ps1 - checksum + provenance manifest for a release tree.
+# tools/release/release_manifest.ps1 - checksum + provenance manifest for a release tree.
 #
 # A release directory is only distributable if every byte is covered by a
 # checksum and the checksum file is signed and tied to the full commit it was
@@ -12,8 +12,8 @@
 # signature. The manifest and the signature are the only files not listed.
 #
 # Usage:
-#   tools\release_manifest.ps1 -Dir dist\picklescript-0.1.0-win64 -SignKey release-key.pem
-#   tools\release_manifest.ps1 -Dir dist\picklescript-0.1.0-win64 -Verify -PublicKey release-key.pub -Strict
+#   tools\release\release_manifest.ps1 -Dir dist\picklescript-0.1.0-win64 -SignKey release-key.pem
+#   tools\release\release_manifest.ps1 -Dir dist\picklescript-0.1.0-win64 -Verify -PublicKey release-key.pub -Strict
 #
 # Strict mode fails closed: a dirty tracked tree, a missing/short commit, an
 # unsigned manifest, an unpinned seed, a hash mismatch, or a file the manifest
@@ -35,7 +35,7 @@ $provenanceName = "PROVENANCE.txt"
 $signatureName = "$manifestName.sig"
 # Git state, the version file, and the seed pin all live in the repository that
 # contains this script, not in whatever directory the release is built from.
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 
 function Fail([string]$msg) {
     Write-Output "FAIL release: $msg"
@@ -104,7 +104,7 @@ function Test-FullCommit([string]$commit) {
 
 # The seed is the compiler that produced the release. A release that cannot name
 # a pinned seed is not reproducible from a reviewed bootstrap.
-$seedRel = "tools\diff\selfhost\seed.exe"
+$seedRel = "tools\selfhost\seed.exe"
 $seedPath = Join-Path $repoRoot $seedRel
 $seedPin = [System.IO.Path]::ChangeExtension($seedPath, ".sha256")
 $seedHash = ""

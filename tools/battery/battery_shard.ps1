@@ -1,4 +1,4 @@
-# tools/battery_shard.ps1 - parallel shard worker for battery_full.ps1.
+# tools/battery/battery_shard.ps1 - parallel shard worker for battery_full.ps1.
 #
 # Replaces the per-module serial loops inside the heavy gates (GATE7/9/10/11/12/12b
 # and the selfhost driver builds) with K independent worker processes. The parent

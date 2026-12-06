@@ -24,15 +24,15 @@ To cut a release:
 1. Move the `Unreleased` entries into a new version section with the release
    date.
 2. Set `VERSION` in `compiler/version.pkl` to the release version.
-3. Run the qualification battery (`tools\battery_lite.ps1`, and the full
+3. Run the qualification battery (`tools\battery\battery_lite.ps1`, and the full
    battery for a release). The full battery fails closed on an unpinned
    self-host seed.
 4. Build the distribution and run
-   `tools\release_manifest.ps1 -Dir <dist> -Strict -SignKey <ed25519-key.pem>`.
+   `tools\release\release_manifest.ps1 -Dir <dist> -Strict -SignKey <ed25519-key.pem>`.
    This writes `PROVENANCE.txt` (full commit SHA, platform, seed pin),
    `SHA256SUMS.txt` over every file, and an OpenSSL Ed25519 signature. A dirty
    tracked tree, an unpinned seed, or a missing key is refused. Verify a
-   downloaded tree with `tools\release_manifest.ps1 -Dir <dist> -Verify
+   downloaded tree with `tools\release\release_manifest.ps1 -Dir <dist> -Verify
    -PublicKey <ed25519-key.pub> -Strict`.
 5. Commit as `chore(release): v<version>`, create the annotated tag
    `v<version>`, and push the commit and tag. Publish `SHA256SUMS.txt` and
