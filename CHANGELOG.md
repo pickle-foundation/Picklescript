@@ -139,6 +139,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-thread table. `PKL_INTRINSIC_BOX=0` keeps the call and the x64 inline
   path.
 
+- String concatenation has a shared fast path for results that fit one payload
+  word. The ordinary packing case allocates 40 or 48 bytes from the bump arena,
+  stamps the four header words, packs both payloads into one word and, at eight
+  bytes, clears the terminator. Results longer than one word, empty operands and
+  the generated-name shape keep `pickle_str_concat`, which owns the wide copy
+  and the short-name intern table. A result that feeds a string builder keeps
+  its call too, so the existing in-place append proof still recognizes the
+  chain. `PKL_INTRINSIC_STR_CONCAT=0` keeps every call.
+
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,
   writes, appends, fills, sorting, hashing, equality, and the collection

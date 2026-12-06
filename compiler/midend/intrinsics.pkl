@@ -7,19 +7,18 @@ import { sysEnvFlag } from runtime.system.abi_sys
 // ---------------------------------------------------------------------------
 // Shared intrinsic expansion.
 //
-// The hot list fast paths used to live in each ISA selector. This pass rewrites
-// a call to a runtime entry point into the target-independent fast path plus a
-// slow call, so both backends compile one shape.
+// The hot intrinsic fast paths used to live in each ISA selector. This pass
+// rewrites a call to a runtime entry point into the target-independent fast
+// path plus a slow call, so both backends compile one shape.
 //
 // PickleIR has no phi and no block parameters, so a value-producing expansion
 // communicates through a result slot: the fast arms store, the continuation
 // loads once into the call's original destination temp. That keeps every temp
 // single-assignment, which the MIR verifier enforces.
 //
-// The fast arms only cover what the old inline sequences could prove: an
-// in-bounds read and the element spelling the list was built with. Anything
-// else goes to the runtime body, so the two paths cannot disagree about an
-// edge case.
+// Every fast arm covers only the common case its runtime body already
+// handles; anything else goes to that body, so the two paths cannot disagree
+// about an edge case.
 //
 // Each intrinsic has its own switch, `PKL_INTRINSIC_<NAME>`. The default is on;
 // `=0` turns the shared expansion off and leaves the call to the selector's old
@@ -47,6 +46,19 @@ const SMALL_BOX_CAP: int = 8192
 /// header plus payload from `BOX_WORDS`.
 const BOX_INT_CLASS: int = 3
 const BOX_BYTES: int = 32
+/// String layout, from runtime/object/abi_string.pkl. Words 0 and 1 are the
+/// object header, word 2 holds the byte size in the high bits and the flags in
+/// the low three bits, word 3 the length, and word 4 starts the payload.
+const STR_SIZE_WORD: int = 2
+const STR_LEN_WORD: int = 3
+const STR_BYTES_WORD: int = 4
+const STR_FLAG_HEAP: int = 1
+const STR_FLAG_SHARED: int = 4
+/// A short string is the header plus one payload word, and an eight-byte result
+/// also needs the terminator word.
+const STR_SHORT_BYTES: int = 40
+const STR_SHORT_TERM_BYTES: int = 48
+const STR_SHORT_LIMIT: int = 8
 
 /// The three cells `abiManagedAlloc`'s bump path reads and writes.
 class AllocGlobals {
@@ -139,16 +151,18 @@ class IntrinsicOptions {
     var managedAlloc: bool
     var unbox: bool
     var box: bool
+    var strConcat: bool
     /// Bit 1 managed, bit 2 int, bit 4 bool, bit 8 char.
     var pushMask: int = 15
 
-    constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool, unbox: bool, box: bool) {
+    constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool, unbox: bool, box: bool, strConcat: bool) {
         this.listGet = listGet
         this.listSet = listSet
         this.listPush = listPush
         this.managedAlloc = managedAlloc
         this.unbox = unbox
         this.box = box
+        this.strConcat = strConcat
     }
 }
 
@@ -188,7 +202,8 @@ fn readIntrinsicOptions() -> IntrinsicOptions {
         intrinsicEnabled("LIST_PUSH"),
         intrinsicEnabled("MANAGED_ALLOC"),
         intrinsicEnabled("UNBOX"),
-        intrinsicEnabled("BOX"))
+        intrinsicEnabled("BOX"),
+        intrinsicEnabled("STR_CONCAT"))
     if (options.listPush) {
         options.pushMask = pushVariantMask()
     } else {
@@ -300,24 +315,88 @@ fn callHasResult(destination: int?) -> bool {
     }
 }
 
+/// The symbol behind a callee, or an empty name for an out-of-range id.
+fn calleeSymbol(irModule: IrModule, callee: Callee) -> string {
+    match (callee) {
+        case Callee.Extern(externId) -> {
+            if (externId >= 0 && externId < len(irModule.externs)) {
+                return irModule.externs[externId].symbol
+            }
+        }
+        case Callee.Func(functionId) -> {
+            if (functionId >= 0 && functionId < len(irModule.funcs)) {
+                return irModule.funcs[functionId].symbol
+            }
+        }
+    }
+    ""
+}
+
+fn isStrConcatCallee(irModule: IrModule, callee: Callee) -> bool {
+    calleeSymbol(irModule, callee) == "pickle_str_concat"
+}
+
+/// Whether a concat result feeds a string builder. The x64 selector proves
+/// such a chain safe for `pickle_str_append_owned`, which appends in place
+/// instead of allocating, and its proof runs on the expanded module. A diamond
+/// hides the result behind a result slot, so the proof no longer recognizes
+/// the chain. These sites keep the runtime call the proof understands. A slot
+/// read for a concat argument counts even when the read is on a different
+/// path, because the proof is whole-function for the same reason.
+fn concatFeedsAppend(irModule: IrModule, func: IrFunc, destination: int) -> bool {
+    var concatFirsts = {0: false}
+    concatFirsts.remove(0)
+    var slotOf = {0: 0}
+    slotOf.remove(0)
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            match (instruction) {
+                case IrInstr.LoadSlot(loadDestination, slot) -> {
+                    slotOf[loadDestination] = slot
+                }
+                case IrInstr.Call(_, callee, arguments) -> {
+                    if (len(arguments) == 2 && isStrConcatCallee(irModule, callee)) {
+                        concatFirsts[arguments[0]] = true
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    if (concatFirsts.has(destination)) {
+        return true
+    }
+    var builderSlots = {0: false}
+    builderSlots.remove(0)
+    for (firstArgument in concatFirsts.keys()) {
+        if (slotOf.has(firstArgument)) {
+            builderSlots[slotOf[firstArgument]] = true
+        }
+    }
+    if (len(builderSlots) == 0) {
+        return false
+    }
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            match (instruction) {
+                case IrInstr.StoreSlot(slot, value) -> {
+                    if (value == destination && builderSlots.has(slot)) {
+                        return true
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    false
+}
+
 /// Which expansion, if any, applies to this instruction. `none` means leave it
 /// as an ordinary call.
 fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptions, canExpandAlloc: bool) -> IntrinsicSite? {
     match (instruction) {
         case IrInstr.Call(destination, callee, arguments) -> {
-            var symbol = ""
-            match (callee) {
-                case Callee.Extern(externId) -> {
-                    if (externId >= 0 && externId < len(irModule.externs)) {
-                        symbol = irModule.externs[externId].symbol
-                    }
-                }
-                case Callee.Func(functionId) -> {
-                    if (functionId >= 0 && functionId < len(irModule.funcs)) {
-                        symbol = irModule.funcs[functionId].symbol
-                    }
-                }
-            }
+            let symbol = calleeSymbol(irModule, callee)
             if (len(arguments) == 1 && options.unbox && callHasResult(destination)
                     && (symbol == "pickle_unbox_i64" || symbol == "pickle_unbox_char")) {
                 return IntrinsicSite("unbox", "word", callee, destination, arguments)
@@ -327,6 +406,10 @@ fn intrinsicAt(irModule: IrModule, instruction: IrInstr, options: IntrinsicOptio
                     && findGlobal(irModule, "pkl_global_parallelMode") >= 0
                     && hasCallee(irModule, "pkl_abiManagedAlloc")) {
                 return IntrinsicSite("box", "int", callee, destination, arguments)
+            }
+            if (len(arguments) == 2 && options.strConcat && callHasResult(destination) && canExpandAlloc
+                    && symbol == "pickle_str_concat") {
+                return IntrinsicSite("concat", "short", callee, destination, arguments)
             }
             if (len(arguments) == 1 && options.managedAlloc && canExpandAlloc && symbol == "pkl_abiManagedAlloc") {
                 return IntrinsicSite("alloc", "managed", callee, destination, arguments)
@@ -1364,6 +1447,227 @@ fn expandBoxInt(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intri
     joinBlock
 }
 
+/// `pickle_str_concat(a, b)` for a result that fits one payload word. The
+/// runtime body packs and allocates the same shape; the expansion saves the
+/// call for the ordinary packing case. Three shapes keep the call: a result
+/// longer than one word, an empty operand, and the generated-name shape (a
+/// one-byte prefix plus a short shared tail), which the runtime interns so a
+/// split field can be matched against it by pointer identity. The wide copy
+/// and the intern table stay in the runtime body.
+fn expandStrConcat(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, globals: AllocGlobals, state: ExpansionState) -> IrBlock {
+    let split = splitBlock(block, instructionIndex)
+    let left = site.arguments[0]
+    let right = site.arguments[1]
+    let resultSlot = allocateResultSlot(func, site.destination, IrTy.Ptr)
+    let bytesSlot = len(func.slots)
+    func.slots.push(IrTy.Int)
+
+    let sizeChoiceBlockId = state.blockId()
+    let shortBytesBlockId = state.blockId()
+    let termBytesBlockId = state.blockId()
+    let allocCheckBlockId = state.blockId()
+    let bumpBlockId = state.blockId()
+    let packBlockId = state.blockId()
+    let packJoinBlockId = state.blockId()
+    let terminatorBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    // Entry: both lengths, the one-word limit, the empty operands, and the
+    // generated-name shape. The name shape stays a call because the runtime
+    // interns it.
+    let zero = state.tempId()
+    let one = state.tempId()
+    let three = state.tempId()
+    let seven = state.tempId()
+    let wordBytes = state.tempId()
+    let wordLimit = state.tempId()
+    let sharedBit = state.tempId()
+    let heapFlag = state.tempId()
+    let sizeOffset = state.tempId()
+    let lengthOffset = state.tempId()
+    let payloadOffset = state.tempId()
+    let terminatorOffset = state.tempId()
+    let leftLengthAddress = state.tempId()
+    let rightLengthAddress = state.tempId()
+    let rightSizeAddress = state.tempId()
+    let leftPayloadAddress = state.tempId()
+    let rightPayloadAddress = state.tempId()
+    let leftLength = state.tempId()
+    let rightLength = state.tempId()
+    let rightSize = state.tempId()
+    let length = state.tempId()
+    let tooLong = state.tempId()
+    let emptyLeft = state.tempId()
+    let emptyRight = state.tempId()
+    let oneByte = state.tempId()
+    let shortTail = state.tempId()
+    let sharedSize = state.tempId()
+    let shared = state.tempId()
+    let namePrefix = state.tempId()
+    let nameShape = state.tempId()
+    let emptyOrName = state.tempId()
+    let leaveLong = state.tempId()
+    let leaveFast = state.tempId()
+    let eightBytes = state.tempId()
+    block.instrs = split.prefix
+    block.instrs.push(IrInstr.Const(zero, IrConst.Int(0)))
+    block.instrs.push(IrInstr.Const(one, IrConst.Int(1)))
+    block.instrs.push(IrInstr.Const(three, IrConst.Int(3)))
+    block.instrs.push(IrInstr.Const(seven, IrConst.Int(7)))
+    block.instrs.push(IrInstr.Const(wordBytes, IrConst.Int(WORD_BYTES)))
+    block.instrs.push(IrInstr.Const(wordLimit, IrConst.Int(STR_SHORT_LIMIT)))
+    block.instrs.push(IrInstr.Const(sharedBit, IrConst.Int(STR_FLAG_SHARED)))
+    block.instrs.push(IrInstr.Const(heapFlag, IrConst.Int(STR_FLAG_HEAP)))
+    block.instrs.push(IrInstr.Const(sizeOffset, IrConst.Int(STR_SIZE_WORD * WORD_BYTES)))
+    block.instrs.push(IrInstr.Const(lengthOffset, IrConst.Int(STR_LEN_WORD * WORD_BYTES)))
+    block.instrs.push(IrInstr.Const(payloadOffset, IrConst.Int(STR_BYTES_WORD * WORD_BYTES)))
+    block.instrs.push(IrInstr.Const(terminatorOffset, IrConst.Int((STR_BYTES_WORD + 1) * WORD_BYTES)))
+    block.instrs.push(IrInstr.BinOp(leftLengthAddress, IrBinOp.Add, left, lengthOffset))
+    block.instrs.push(IrInstr.LoadRaw(leftLength, leftLengthAddress, IrTy.Int))
+    block.instrs.push(IrInstr.BinOp(rightLengthAddress, IrBinOp.Add, right, lengthOffset))
+    block.instrs.push(IrInstr.LoadRaw(rightLength, rightLengthAddress, IrTy.Int))
+    block.instrs.push(IrInstr.BinOp(rightSizeAddress, IrBinOp.Add, right, sizeOffset))
+    block.instrs.push(IrInstr.LoadRaw(rightSize, rightSizeAddress, IrTy.Int))
+    block.instrs.push(IrInstr.BinOp(leftPayloadAddress, IrBinOp.Add, left, payloadOffset))
+    block.instrs.push(IrInstr.BinOp(rightPayloadAddress, IrBinOp.Add, right, payloadOffset))
+    block.instrs.push(IrInstr.BinOp(length, IrBinOp.Add, leftLength, rightLength))
+    block.instrs.push(IrInstr.BinOp(tooLong, IrBinOp.Lt, wordLimit, length))
+    block.instrs.push(IrInstr.BinOp(emptyLeft, IrBinOp.Eq, leftLength, zero))
+    block.instrs.push(IrInstr.BinOp(emptyRight, IrBinOp.Eq, rightLength, zero))
+    block.instrs.push(IrInstr.BinOp(oneByte, IrBinOp.Eq, leftLength, one))
+    block.instrs.push(IrInstr.BinOp(shortTail, IrBinOp.Le, rightLength, seven))
+    block.instrs.push(IrInstr.BinOp(sharedSize, IrBinOp.BitAnd, rightSize, sharedBit))
+    block.instrs.push(IrInstr.BinOp(shared, IrBinOp.Ne, sharedSize, zero))
+    block.instrs.push(IrInstr.BinOp(namePrefix, IrBinOp.BitAnd, oneByte, shortTail))
+    block.instrs.push(IrInstr.BinOp(nameShape, IrBinOp.BitAnd, namePrefix, shared))
+    block.instrs.push(IrInstr.BinOp(emptyOrName, IrBinOp.BitOr, emptyLeft, emptyRight))
+    block.instrs.push(IrInstr.BinOp(leaveLong, IrBinOp.BitOr, tooLong, nameShape))
+    block.instrs.push(IrInstr.BinOp(leaveFast, IrBinOp.BitOr, leaveLong, emptyOrName))
+    block.instrs.push(IrInstr.BinOp(eightBytes, IrBinOp.Eq, length, wordLimit))
+    block.term = IrTerm.BranchIf(leaveFast, slowBlockId, sizeChoiceBlockId)
+
+    // An eight-byte result also needs the terminator word, so it allocates one
+    // more word than a shorter result.
+    let sizeChoiceBlock = IrBlock(sizeChoiceBlockId, List<IrInstr>(), IrTerm.BranchIf(eightBytes, termBytesBlockId, shortBytesBlockId))
+
+    let shortBytes = state.tempId()
+    var shortBytesInstrs = List<IrInstr>()
+    shortBytesInstrs.push(IrInstr.Const(shortBytes, IrConst.Int(STR_SHORT_BYTES)))
+    shortBytesInstrs.push(IrInstr.StoreSlot(bytesSlot, shortBytes))
+    let shortBytesBlock = IrBlock(shortBytesBlockId, shortBytesInstrs, IrTerm.Branch(allocCheckBlockId))
+
+    let termBytes = state.tempId()
+    var termBytesInstrs = List<IrInstr>()
+    termBytesInstrs.push(IrInstr.Const(termBytes, IrConst.Int(STR_SHORT_TERM_BYTES)))
+    termBytesInstrs.push(IrInstr.StoreSlot(bytesSlot, termBytes))
+    let termBytesBlock = IrBlock(termBytesBlockId, termBytesInstrs, IrTerm.Branch(allocCheckBlockId))
+
+    let bytes = state.tempId()
+    let used = state.tempId()
+    let capacity = state.tempId()
+    let nextUsed = state.tempId()
+    let overflows = state.tempId()
+    var allocCheckInstrs = List<IrInstr>()
+    allocCheckInstrs.push(IrInstr.LoadSlot(bytes, bytesSlot))
+    allocCheckInstrs.push(IrInstr.LoadGlobal(used, globals.used, IrTy.Int))
+    allocCheckInstrs.push(IrInstr.LoadGlobal(capacity, globals.capacity, IrTy.Int))
+    allocCheckInstrs.push(IrInstr.BinOp(nextUsed, IrBinOp.Add, used, bytes))
+    allocCheckInstrs.push(IrInstr.BinOp(overflows, IrBinOp.Lt, capacity, nextUsed))
+    let allocCheckBlock = IrBlock(allocCheckBlockId, allocCheckInstrs, IrTerm.BranchIf(overflows, slowBlockId, bumpBlockId))
+
+    // The same header `newStrRaw` stamps for a short string, then the packed
+    // payload word and, at eight bytes, the terminator word.
+    let base = state.tempId()
+    let address = state.tempId()
+    let secondAddress = state.tempId()
+    let sizeValue = state.tempId()
+    let sizeAddress = state.tempId()
+    let lengthAddress = state.tempId()
+    let payloadAddress = state.tempId()
+    let terminatorAddress = state.tempId()
+    var bumpInstrs = List<IrInstr>()
+    bumpInstrs.push(IrInstr.LoadGlobal(base, globals.base, IrTy.Int))
+    bumpInstrs.push(IrInstr.BinOp(address, IrBinOp.Add, base, used))
+    bumpInstrs.push(IrInstr.StoreGlobal(globals.used, nextUsed, IrTy.Int))
+    bumpInstrs.push(IrInstr.StoreRaw(address, zero, IrTy.Int))
+    bumpInstrs.push(IrInstr.BinOp(secondAddress, IrBinOp.Add, address, wordBytes))
+    bumpInstrs.push(IrInstr.StoreRaw(secondAddress, zero, IrTy.Int))
+    bumpInstrs.push(IrInstr.BinOp(sizeValue, IrBinOp.BitOr, bytes, heapFlag))
+    bumpInstrs.push(IrInstr.BinOp(sizeAddress, IrBinOp.Add, address, sizeOffset))
+    bumpInstrs.push(IrInstr.StoreRaw(sizeAddress, sizeValue, IrTy.Int))
+    bumpInstrs.push(IrInstr.BinOp(lengthAddress, IrBinOp.Add, address, lengthOffset))
+    bumpInstrs.push(IrInstr.StoreRaw(lengthAddress, length, IrTy.Int))
+    bumpInstrs.push(IrInstr.BinOp(payloadAddress, IrBinOp.Add, address, payloadOffset))
+    bumpInstrs.push(IrInstr.BinOp(terminatorAddress, IrBinOp.Add, address, terminatorOffset))
+    bumpInstrs.push(IrInstr.StoreSlot(resultSlot, address))
+    let bumpBlock = IrBlock(bumpBlockId, bumpInstrs, IrTerm.Branch(packBlockId))
+
+    // Both operands are non-empty here, so each length is below eight and both
+    // byte masks have a shift count in 8..56.
+    let leftShift = state.tempId()
+    let leftBase = state.tempId()
+    let leftMask = state.tempId()
+    let rightShift = state.tempId()
+    let rightBase = state.tempId()
+    let rightMask = state.tempId()
+    let leftWord = state.tempId()
+    let rightWord = state.tempId()
+    let low = state.tempId()
+    let maskedRight = state.tempId()
+    let high = state.tempId()
+    let packed = state.tempId()
+    var packInstrs = List<IrInstr>()
+    packInstrs.push(IrInstr.BinOp(leftShift, IrBinOp.Shl, leftLength, three))
+    packInstrs.push(IrInstr.BinOp(leftBase, IrBinOp.Shl, one, leftShift))
+    packInstrs.push(IrInstr.BinOp(leftMask, IrBinOp.Sub, leftBase, one))
+    packInstrs.push(IrInstr.BinOp(rightShift, IrBinOp.Shl, rightLength, three))
+    packInstrs.push(IrInstr.BinOp(rightBase, IrBinOp.Shl, one, rightShift))
+    packInstrs.push(IrInstr.BinOp(rightMask, IrBinOp.Sub, rightBase, one))
+    packInstrs.push(IrInstr.LoadRaw(leftWord, leftPayloadAddress, IrTy.Int))
+    packInstrs.push(IrInstr.LoadRaw(rightWord, rightPayloadAddress, IrTy.Int))
+    packInstrs.push(IrInstr.BinOp(low, IrBinOp.BitAnd, leftWord, leftMask))
+    packInstrs.push(IrInstr.BinOp(maskedRight, IrBinOp.BitAnd, rightWord, rightMask))
+    packInstrs.push(IrInstr.BinOp(high, IrBinOp.Shl, maskedRight, leftShift))
+    packInstrs.push(IrInstr.BinOp(packed, IrBinOp.BitOr, low, high))
+    packInstrs.push(IrInstr.StoreRaw(payloadAddress, packed, IrTy.Int))
+    let packBlock = IrBlock(packBlockId, packInstrs, IrTerm.Branch(packJoinBlockId))
+
+    let packJoinBlock = IrBlock(packJoinBlockId, List<IrInstr>(), IrTerm.BranchIf(eightBytes, terminatorBlockId, joinBlockId))
+
+    var terminatorInstrs = List<IrInstr>()
+    terminatorInstrs.push(IrInstr.StoreRaw(terminatorAddress, zero, IrTy.Int))
+    let terminatorBlock = IrBlock(terminatorBlockId, terminatorInstrs, IrTerm.Branch(joinBlockId))
+
+    let slowResult = state.tempId()
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(slowResult, site.callee, site.arguments))
+    slowInstrs.push(IrInstr.StoreSlot(resultSlot, slowResult))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+
+    var joinInstrs = List<IrInstr>()
+    match (site.destination) {
+        case some(callDestination) -> joinInstrs.push(IrInstr.LoadSlot(callDestination, resultSlot))
+        case none -> {}
+    }
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+
+    state.appended.push(sizeChoiceBlock)
+    state.appended.push(shortBytesBlock)
+    state.appended.push(termBytesBlock)
+    state.appended.push(allocCheckBlock)
+    state.appended.push(bumpBlock)
+    state.appended.push(packBlock)
+    state.appended.push(packJoinBlock)
+    state.appended.push(terminatorBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
 /// Expand every eligible call in one block. The continuation is rescanned so a
 /// block with two intrinsic calls expands both.
 fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: IntrinsicOptions, allocGlobals: AllocGlobals?, state: ExpansionState) -> bool {
@@ -1397,6 +1701,21 @@ fn expandBlock(irModule: IrModule, func: IrFunc, block: IrBlock, options: Intrin
             } else if (site.kind == "unbox") {
                 tail = expandUnboxWord(func, tail, instructionIndex, site, state)
                 didExpand = true
+            } else if (site.kind == "concat") {
+                match (site.destination) {
+                    case some(destination) -> {
+                        if (!concatFeedsAppend(irModule, func, destination)) {
+                            match (allocGlobals) {
+                                case some(globals) -> {
+                                    tail = expandStrConcat(func, tail, instructionIndex, site, globals, state)
+                                    didExpand = true
+                                }
+                                case none -> {}
+                            }
+                        }
+                    }
+                    case none -> {}
+                }
             } else if (site.kind == "box") {
                 match (findCallee(irModule, "pkl_abiManagedAlloc")) {
                     case some(allocCallee) -> {
@@ -1448,7 +1767,7 @@ fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions, alloc
 /// not densely numbered is left untouched; its calls still work, just without
 /// the fast path.
 fn expandIntrinsicCallsWith(irModule: IrModule, options: IntrinsicOptions) -> IrModule {
-    if (!options.listGet && !options.listSet && !options.listPush && !options.managedAlloc && !options.unbox && !options.box) {
+    if (!options.listGet && !options.listSet && !options.listPush && !options.managedAlloc && !options.unbox && !options.box && !options.strConcat) {
         return irModule
     }
     let allocGlobals = managedAllocGlobals(irModule)
