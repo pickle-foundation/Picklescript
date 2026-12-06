@@ -82,7 +82,7 @@ See the [documentation](https://picklescript.dpdns.org/docs) for details.
 
 ## Building from source
 
-The repository includes a committed Windows x86-64 bootstrap compiler at `tools/diff/selfhost/seed.exe`.
+The repository includes a committed Windows x86-64 bootstrap compiler at `tools/selfhost/seed.exe`.
 
 No Rust, Cargo or internet connection is required.
 
@@ -101,7 +101,7 @@ Release builds produce standalone executables.
 Run the repository's lightweight test battery:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/battery_lite.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/battery/battery_lite.ps1
 ```
 
 This rebuilds the test drivers and runs the compiler and runtime assertion suites.

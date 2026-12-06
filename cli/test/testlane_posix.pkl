@@ -1,0 +1,103 @@
+module cli.test.testlane
+
+import { DiagnosticSink } from compiler.support.diag
+import { EmitOut } from compiler.lower.emit
+import { IrModule } from compiler.midend.ir
+import { x64LowerModule, X64Out } from compiler.backend.x64
+import { arm64LowerModule } from compiler.backend.arm64
+import { elfObjFor, elfObjForArm64 } from compiler.link.elf
+import { linkElfExe, linkElfExeArm64, LinkOut } from compiler.link.elflink
+import { strFrom } from compiler.link.linklib
+import { cstrOf } from runtime.io.abi_cstr
+import { SYS_ARCH } from runtime.system.abi_sys
+
+/// This lane links a freestanding ELF image. The module loader selects it for
+/// a Linux build; the Windows CLI keeps `testlane_win.pkl` instead, so its PE
+/// link never sees a POSIX syscall symbol. The backend follows the host:
+/// AArch64 uses the ARM64 lowerer and linker, x86-64 the SysV pair.
+const TEST_LANE_POSIX: bool = true
+
+fn laneDiags(sinks: DiagnosticSink) {
+    let ds = sinks.diagnostics
+    var i = 0
+    while (i < len(ds)) {
+        var sp = "none"
+        if (let some(s0) = ds[i].span) {
+            sp = "(" + str(s0.start) + "," + str(s0.end) + ")"
+        }
+        println("P:diag " + ds[i].message + " span=" + sp)
+        i = i + 1
+    }
+}
+
+/// ELF images are not executable by default; `write_file` creates 0666 minus
+/// the umask, so the harness needs 0755 before `execve`.
+fn makeExecutable(path: string) -> bool {
+    unsafe {
+        let c = cstrOf(path)
+        // fchmodat(AT_FDCWD, path, 0755, 0): 268 on x86-64, 53 on AArch64.
+        var nr = 268
+        if (SYS_ARCH == "arm64") {
+            nr = 53
+        }
+        let rc = sys_syscall(nr, -100, c as int, 493, 0, 0, 0)
+        free(c)
+        return rc == 0
+    }
+}
+
+fn lowerHarness(ir: IrModule, sinks: DiagnosticSink) -> X64Out? {
+    if (SYS_ARCH == "arm64") {
+        return arm64LowerModule(ir, sinks)
+    }
+    x64LowerModule(ir, sinks, true)
+}
+
+fn linkHarness(ir: IrModule, out: X64Out) -> LinkOut {
+    if (SYS_ARCH == "arm64") {
+        return linkElfExeArm64(elfObjForArm64(ir, out))
+    }
+    linkElfExe(elfObjFor(ir, out))
+}
+
+/// Lower the transformed harness with the host backend, link the ELF image,
+/// run it with inherited stdio, and return its exit code (1 when the harness
+/// could not be produced).
+fn runHarnessLane(target: string, outDir: string, base: string, emitted: EmitOut, sinks: DiagnosticSink) -> int {
+    if (let some(xout) = lowerHarness(emitted.ir, sinks)) {
+        let linked = linkHarness(emitted.ir, xout)
+        if (linked.error != "") {
+            println("TEST LINK FAIL: " + linked.error)
+            laneDiags(sinks)
+            return 1
+        }
+        let exePath = outDir + "/" + base + "_harness"
+        if (!write_file(exePath, strFrom(linked.bytes))) {
+            println("TEST LINK FAIL: cannot write " + exePath)
+            laneDiags(sinks)
+            return 1
+        }
+        if (!makeExecutable(exePath)) {
+            println("TEST LINK FAIL: cannot make " + exePath + " executable")
+            laneDiags(sinks)
+            return 1
+        }
+        var childArgv = List<string>()
+        childArgv.push(exePath)
+        let outcome = run_cmd(childArgv, none, none, none, none, none, none, true)
+        if (let some(o) = outcome) {
+            match (o) {
+                case (code, out, err, timed) -> {
+                    if (let some(c) = code) {
+                        return c
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        return 1
+    }
+    println("TEST FAIL: harness did not lower to ELF")
+    laneDiags(sinks)
+    1
+}
