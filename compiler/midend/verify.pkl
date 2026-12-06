@@ -1,0 +1,554 @@
+module compiler.midend.verify
+
+import { Callee, IrConst, IrFunc, IrInstr, IrModule, IrTerm, IrTy, irInstrStr, irTermStr, irTyStr } from compiler.midend.ir
+import { Cfg, buildCfg, dominates, dominators, instrDef, instrUses, termUses } from compiler.midend.mir
+import { compatibleTy, inferTypes } from compiler.midend.types
+import { ENGINE_REGISTER_SYMBOL, Effects, computeMayGC, moduleEffectsWith } from compiler.midend.effects
+import { Diagnostic, DiagnosticSink } from compiler.support.diag
+import { sysEnvFlag } from runtime.system.abi_sys
+
+// ---------------------------------------------------------------------------
+// MIR verifier.
+//
+// The backend consumes PickleIR directly, and the front end is the only
+// producer, so a malformed module is a compiler bug, not a user error. The
+// verifier turns those bugs into diagnostics instead of a crash, a wrong
+// branch target or a use of a temp whose definition never runs.
+//
+// The contract is deliberately weaker than a textbook SSA verifier:
+//
+//   * a temp is defined at most once in a function;
+//   * in reachable code every use has a definition, that definition dominates
+//     the use, and within one block it appears first;
+//   * block targets, slot/global ids, callee ids and call arity are in range;
+//   * reachable values agree on representation class (word, float, unit),
+//     terminators agree with the function signature, and `BranchIf` takes a
+//     bool-compatible value.
+//
+// Unreachable blocks are exempt from def-use, dominance and type checks
+// because the emitter only lays out reachable blocks. The front end leaves
+// dead branches whose temps were never allocated, such as the fallthrough of
+// an abstract dispatch that ends in an abort call. Unreachable blocks still
+// must be structurally sound and may not redefine a temp, since a reachable
+// use of that temp would otherwise observe a definition that never executes.
+//
+// `unit` is allowed to cross a slot store in either direction. The front end
+// reuses one slot for discarded expression results, so a dead `let _ = ...`
+// can store a unit value into a slot whose other lifetime is a pointer.
+//
+// Instruction text is formatted only when a check fails. The compiler's own
+// module has hundreds of thousands of instructions, and eager formatting was
+// most of the verifier's cost.
+// ---------------------------------------------------------------------------
+
+const MAX_VERIFY_ERRORS: int = 128
+
+class DefSite {
+    var blockIndex: int
+    var instrIndex: int
+
+    constructor(blockIndex: int, instrIndex: int) {
+        this.blockIndex = blockIndex
+        this.instrIndex = instrIndex
+    }
+}
+
+fn errorRoom(errors: List<string>) -> bool {
+    if (len(errors) < MAX_VERIFY_ERRORS) {
+        return true
+    }
+    if (len(errors) == MAX_VERIFY_ERRORS) {
+        errors.push("... more MIR errors suppressed")
+    }
+    false
+}
+
+fn addFuncError(errors: List<string>, func: IrFunc, message: string) {
+    if (errorRoom(errors)) {
+        errors.push(func.name + ": " + message)
+    }
+}
+
+fn addBlockError(errors: List<string>, func: IrFunc, blockId: int, message: string) {
+    if (errorRoom(errors)) {
+        errors.push(func.name + " block " + str(blockId) + ": " + message)
+    }
+}
+
+fn addInstrError(errors: List<string>, func: IrFunc, blockId: int, message: string, instruction: IrInstr) {
+    if (errorRoom(errors)) {
+        errors.push(func.name + " block " + str(blockId) + ": " + message + " in `" + irInstrStr(instruction) + "`")
+    }
+}
+
+fn addTermError(errors: List<string>, func: IrFunc, blockId: int, message: string, terminator: IrTerm) {
+    if (errorRoom(errors)) {
+        errors.push(func.name + " block " + str(blockId) + ": " + message + " in `" + irTermStr(terminator) + "`")
+    }
+}
+
+fn typeOf(types: Map<int, IrTy>, value: int) -> IrTy {
+    if (types.has(value)) {
+        types[value]
+    } else {
+        IrTy.Ptr
+    }
+}
+
+fn slotInRange(func: IrFunc, slotIndex: int) -> bool {
+    slotIndex >= 0 && slotIndex < len(func.slots)
+}
+
+fn globalInRange(irModule: IrModule, globalId: int) -> bool {
+    globalId >= 0 && globalId < len(irModule.globals)
+}
+
+fn checkArgs(errors: List<string>, func: IrFunc, blockId: int, types: Map<int, IrTy>, arguments: List<int>, paramTypes: List<IrTy>, instruction: IrInstr) {
+    if (len(arguments) != len(paramTypes)) {
+        addInstrError(errors, func, blockId, "call arity " + str(len(arguments)) + " does not match " + str(len(paramTypes)) + " parameters", instruction)
+        return
+    }
+    var argumentIndex = 0
+    while (argumentIndex < len(arguments)) {
+        let argumentType = typeOf(types, arguments[argumentIndex])
+        if (!compatibleTy(argumentType, paramTypes[argumentIndex])) {
+            addInstrError(errors, func, blockId, "argument " + str(argumentIndex) + " is " + irTyStr(argumentType) + " but the parameter is " + irTyStr(paramTypes[argumentIndex]), instruction)
+        }
+        argumentIndex = argumentIndex + 1
+    }
+}
+
+fn funcParamTys(func: IrFunc) -> List<IrTy> {
+    var paramTypes = List<IrTy>()
+    for (param in func.params) {
+        paramTypes.push(param.ty)
+    }
+    paramTypes
+}
+
+/// Structural checks for one instruction.
+fn verifyInstrShape(errors: List<string>, irModule: IrModule, func: IrFunc, blockId: int, instruction: IrInstr) {
+    match (instruction) {
+        case IrInstr.LoadSlot(_, slotIndex) -> {
+            if (!slotInRange(func, slotIndex)) {
+                addInstrError(errors, func, blockId, "slot " + str(slotIndex) + " out of range", instruction)
+            }
+        }
+        case IrInstr.StoreSlot(slotIndex, _) -> {
+            if (!slotInRange(func, slotIndex)) {
+                addInstrError(errors, func, blockId, "slot " + str(slotIndex) + " out of range", instruction)
+            }
+        }
+        case IrInstr.LocalAddr(_, slotIndex) -> {
+            if (!slotInRange(func, slotIndex)) {
+                addInstrError(errors, func, blockId, "slot " + str(slotIndex) + " out of range", instruction)
+            }
+        }
+        case IrInstr.GlobalAddr(_, globalId) -> {
+            if (!globalInRange(irModule, globalId)) {
+                addInstrError(errors, func, blockId, "global " + str(globalId) + " out of range", instruction)
+            }
+        }
+        case IrInstr.LoadGlobal(_, globalId, _) -> {
+            if (!globalInRange(irModule, globalId)) {
+                addInstrError(errors, func, blockId, "global " + str(globalId) + " out of range", instruction)
+            }
+        }
+        case IrInstr.StoreGlobal(globalId, _, _) -> {
+            if (!globalInRange(irModule, globalId)) {
+                addInstrError(errors, func, blockId, "global " + str(globalId) + " out of range", instruction)
+            }
+        }
+        case IrInstr.Call(_, callee, arguments) -> {
+            match (callee) {
+                case Callee.Func(functionId) -> {
+                    if (functionId < 0 || functionId >= len(irModule.funcs)) {
+                        addInstrError(errors, func, blockId, "function " + str(functionId) + " out of range", instruction)
+                    } else if (len(arguments) != len(irModule.funcs[functionId].params)) {
+                        addInstrError(errors, func, blockId, "call arity " + str(len(arguments)) + " does not match " + str(len(irModule.funcs[functionId].params)) + " parameters of " + irModule.funcs[functionId].name, instruction)
+                    }
+                }
+                case Callee.Extern(externId) -> {
+                    if (externId < 0 || externId >= len(irModule.externs)) {
+                        addInstrError(errors, func, blockId, "extern " + str(externId) + " out of range", instruction)
+                    } else if (len(arguments) != len(irModule.externs[externId].params)) {
+                        addInstrError(errors, func, blockId, "call arity " + str(len(arguments)) + " does not match " + str(len(irModule.externs[externId].params)) + " parameters of " + irModule.externs[externId].symbol, instruction)
+                    }
+                }
+            }
+        }
+        case IrInstr.CallInd(_, _, paramTypes, _, arguments) -> {
+            if (len(arguments) != len(paramTypes)) {
+                addInstrError(errors, func, blockId, "indirect call arity " + str(len(arguments)) + " does not match " + str(len(paramTypes)) + " parameters", instruction)
+            }
+        }
+        case IrInstr.Const(_, constant) -> {
+            match (constant) {
+                case IrConst.Str(stringId) -> {
+                    if (stringId < 0 || stringId >= len(irModule.strings)) {
+                        addInstrError(errors, func, blockId, "string " + str(stringId) + " out of range", instruction)
+                    }
+                }
+                case IrConst.StrAddr(stringId) -> {
+                    if (stringId < 0 || stringId >= len(irModule.strings)) {
+                        addInstrError(errors, func, blockId, "string " + str(stringId) + " out of range", instruction)
+                    }
+                }
+                case IrConst.FuncAddr(functionId) -> {
+                    if (functionId < 0 || functionId >= len(irModule.funcs)) {
+                        addInstrError(errors, func, blockId, "function " + str(functionId) + " out of range", instruction)
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        case _ -> {}
+    }
+}
+
+/// Type checks for one reachable instruction.
+fn verifyInstrTypes(errors: List<string>, irModule: IrModule, func: IrFunc, blockId: int, types: Map<int, IrTy>, instruction: IrInstr) {
+    match (instruction) {
+        case IrInstr.UnOp(_, operator, value) -> {
+            let valueType = typeOf(types, value)
+            var ok = false
+            if (operator == IrUnOp.Not) {
+                ok = valueType == IrTy.Bool
+            } else if (operator == IrUnOp.BitNot) {
+                ok = valueType != IrTy.Unit && valueType != IrTy.Float
+            } else {
+                // `neg` is defined for both word and float values.
+                ok = valueType != IrTy.Unit
+            }
+            if (!ok) {
+                addInstrError(errors, func, blockId, "unary operator on " + irTyStr(valueType), instruction)
+            }
+        }
+        case IrInstr.BinOp(_, _, left, right) -> {
+            let leftType = typeOf(types, left)
+            let rightType = typeOf(types, right)
+            if (!compatibleTy(leftType, rightType)) {
+                addInstrError(errors, func, blockId, "binary operands are " + irTyStr(leftType) + " and " + irTyStr(rightType), instruction)
+            }
+        }
+        case IrInstr.Itof(_, value) -> {
+            if (typeOf(types, value) == IrTy.Float || typeOf(types, value) == IrTy.Unit) {
+                addInstrError(errors, func, blockId, "itof takes " + irTyStr(typeOf(types, value)), instruction)
+            }
+        }
+        case IrInstr.Ftoi(_, value) -> {
+            if (typeOf(types, value) != IrTy.Float) {
+                addInstrError(errors, func, blockId, "ftoi takes " + irTyStr(typeOf(types, value)), instruction)
+            }
+        }
+        case IrInstr.Chartoi(_, value) -> {
+            if (typeOf(types, value) == IrTy.Float || typeOf(types, value) == IrTy.Unit) {
+                addInstrError(errors, func, blockId, "chartoi takes " + irTyStr(typeOf(types, value)), instruction)
+            }
+        }
+        case IrInstr.Itochar(_, value) -> {
+            if (typeOf(types, value) == IrTy.Float || typeOf(types, value) == IrTy.Unit) {
+                addInstrError(errors, func, blockId, "itochar takes " + irTyStr(typeOf(types, value)), instruction)
+            }
+        }
+        case IrInstr.StoreSlot(slotIndex, value) -> {
+            if (slotInRange(func, slotIndex)) {
+                let valueType = typeOf(types, value)
+                let slotType = func.slots[slotIndex]
+                if (valueType != IrTy.Unit && slotType != IrTy.Unit && !compatibleTy(valueType, slotType)) {
+                    addInstrError(errors, func, blockId, "store of " + irTyStr(valueType) + " into " + irTyStr(slotType) + " slot", instruction)
+                }
+            }
+        }
+        case IrInstr.LoadRaw(_, address, _) -> {
+            let addressType = typeOf(types, address)
+            if (addressType == IrTy.Float || addressType == IrTy.Unit) {
+                addInstrError(errors, func, blockId, "raw load address is " + irTyStr(addressType), instruction)
+            }
+        }
+        case IrInstr.StoreRaw(address, _, _) -> {
+            let addressType = typeOf(types, address)
+            if (addressType == IrTy.Float || addressType == IrTy.Unit) {
+                addInstrError(errors, func, blockId, "raw store address is " + irTyStr(addressType), instruction)
+            }
+        }
+        case IrInstr.LoadGlobal(_, globalId, irType) -> {
+            if (globalInRange(irModule, globalId) && irType != irModule.globals[globalId].ty) {
+                addInstrError(errors, func, blockId, "loadglobal is " + irTyStr(irType) + " but global is " + irTyStr(irModule.globals[globalId].ty), instruction)
+            }
+        }
+        case IrInstr.StoreGlobal(globalId, _, irType) -> {
+            if (globalInRange(irModule, globalId) && irType != irModule.globals[globalId].ty) {
+                addInstrError(errors, func, blockId, "storeglobal is " + irTyStr(irType) + " but global is " + irTyStr(irModule.globals[globalId].ty), instruction)
+            }
+        }
+        case IrInstr.Call(_, callee, arguments) -> {
+            match (callee) {
+                case Callee.Func(functionId) -> {
+                    if (functionId >= 0 && functionId < len(irModule.funcs)) {
+                        checkArgs(errors, func, blockId, types, arguments, funcParamTys(irModule.funcs[functionId]), instruction)
+                    }
+                }
+                case Callee.Extern(externId) -> {
+                    if (externId >= 0 && externId < len(irModule.externs)) {
+                        checkArgs(errors, func, blockId, types, arguments, irModule.externs[externId].params, instruction)
+                    }
+                }
+            }
+        }
+        case IrInstr.CallInd(_, functionAddress, paramTypes, _, arguments) -> {
+            let addressType = typeOf(types, functionAddress)
+            if (addressType == IrTy.Float || addressType == IrTy.Unit) {
+                addInstrError(errors, func, blockId, "indirect call target is " + irTyStr(addressType), instruction)
+            }
+            checkArgs(errors, func, blockId, types, arguments, paramTypes, instruction)
+        }
+        case _ -> {}
+    }
+}
+
+/// Effect contract checks. The summaries themselves are built by
+/// `compiler.midend.effects`; this verifies the parts the frame plan relies on:
+/// the passed may-GC map agrees with the summary, every direct callee has a
+/// summary, and a body with no call is neither throwing nor collecting. A
+/// function with no calls cannot reach the collection trigger, so a collecting
+/// leaf means the summary picked up a call that is not there.
+fn verifyEffects(errors: List<string>, irModule: IrModule, func: IrFunc, mayGC: Map<string, bool>, summaries: Map<string, Effects>) {
+    if (!summaries.has(func.symbol)) {
+        addFuncError(errors, func, "no effect summary")
+        return
+    }
+    let summary = summaries[func.symbol]
+    if (summary.mayGC != mayGC.has(func.symbol)) {
+        addFuncError(errors, func, "may-GC map and effect summary disagree")
+    }
+    var hasCall = false
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            match (instruction) {
+                case IrInstr.Call(_, callee, _) -> {
+                    hasCall = true
+                    match (callee) {
+                        case Callee.Func(functionId) -> {
+                            if (functionId >= 0 && functionId < len(irModule.funcs) && !summaries.has(irModule.funcs[functionId].symbol)) {
+                                addInstrError(errors, func, block.id, "no effect summary for callee " + irModule.funcs[functionId].name, instruction)
+                            }
+                        }
+                        case Callee.Extern(externId) -> {}
+                    }
+                }
+                case IrInstr.CallInd(_, _, _, _, _) -> {
+                    hasCall = true
+                }
+                case _ -> {}
+            }
+        }
+    }
+    if (!hasCall) {
+        if (summary.mayThrow) {
+            addFuncError(errors, func, "a function with no calls is marked throwing")
+        }
+        if (summary.mayGC && func.symbol != ENGINE_REGISTER_SYMBOL) {
+            addFuncError(errors, func, "a function with no calls is marked collecting")
+        }
+    }
+}
+
+/// True when `value` is produced by an `IrInstr.Const`. A constant is
+/// materialized at its use site, so its label is contextual: the front end's
+/// implicit tail returns `const 0` (`Int`) from a float function, and the
+/// emitter reinterprets those bits as a float. That is the one place a constant
+/// may disagree with the surrounding type; a non-constant value must match the
+/// representation class.
+fn constDefined(func: IrFunc, definitions: Map<int, DefSite>, value: int) -> bool {
+    if (!definitions.has(value)) {
+        return false
+    }
+    let site = definitions[value]
+    if (site.blockIndex < 0 || site.blockIndex >= len(func.blocks)) {
+        return false
+    }
+    let block = func.blocks[site.blockIndex]
+    if (site.instrIndex < 0 || site.instrIndex >= len(block.instrs)) {
+        return false
+    }
+    match (block.instrs[site.instrIndex]) {
+        case IrInstr.Const(_, _) -> true
+        case _ -> false
+    }
+}
+
+fn verifyFunc(errors: List<string>, irModule: IrModule, func: IrFunc, mayGC: Map<string, bool>, summaries: Map<string, Effects>) {
+    var blockPositions = {0: 0}
+    blockPositions.remove(0)
+    var definitions: Map<int, DefSite> = {0: DefSite(0, 0)}
+    definitions.remove(0)
+    var blockIndex = 0
+    while (blockIndex < len(func.blocks)) {
+        let block = func.blocks[blockIndex]
+        if (blockPositions.has(block.id)) {
+            addFuncError(errors, func, "duplicate block id " + str(block.id))
+        } else {
+            blockPositions[block.id] = blockIndex
+        }
+        var instrIndex = 0
+        while (instrIndex < len(block.instrs)) {
+            let definedTemp = instrDef(block.instrs[instrIndex])
+            if (definedTemp >= 0) {
+                if (definitions.has(definedTemp)) {
+                    addInstrError(errors, func, block.id, "t" + str(definedTemp) + " is defined more than once", block.instrs[instrIndex])
+                } else {
+                    definitions[definedTemp] = DefSite(blockIndex, instrIndex)
+                }
+            }
+            instrIndex = instrIndex + 1
+        }
+        blockIndex = blockIndex + 1
+    }
+    if (!blockPositions.has(func.entry)) {
+        addFuncError(errors, func, "entry block " + str(func.entry) + " does not exist")
+    }
+    if (len(func.slots) < len(func.params)) {
+        addFuncError(errors, func, "function has " + str(len(func.params)) + " params but only " + str(len(func.slots)) + " slots")
+    } else {
+        var paramIndex = 0
+        while (paramIndex < len(func.params)) {
+            if (!compatibleTy(func.slots[paramIndex], func.params[paramIndex].ty)) {
+                addFuncError(errors, func, "parameter " + func.params[paramIndex].name + " is " + irTyStr(func.params[paramIndex].ty) + " but slot " + str(paramIndex) + " is " + irTyStr(func.slots[paramIndex]))
+            }
+            paramIndex = paramIndex + 1
+        }
+    }
+    let controlFlow = buildCfg(func)
+    let dominance = dominators(controlFlow)
+    let types = inferTypes(irModule, func)
+    blockIndex = 0
+    while (blockIndex < len(func.blocks)) {
+        let block = func.blocks[blockIndex]
+        var instrIndex = 0
+        while (instrIndex < len(block.instrs)) {
+            let instruction = block.instrs[instrIndex]
+            verifyInstrShape(errors, irModule, func, block.id, instruction)
+            let reachable = controlFlow.reachable[blockIndex]
+            if (reachable) {
+                for (value in instrUses(instruction)) {
+                    if (!definitions.has(value)) {
+                        addInstrError(errors, func, block.id, "uses undefined t" + str(value), instruction)
+                    } else {
+                        let site = definitions[value]
+                        if (site.blockIndex == blockIndex && site.instrIndex >= instrIndex) {
+                            addInstrError(errors, func, block.id, "t" + str(value) + " is used before its definition", instruction)
+                        } else if (site.blockIndex != blockIndex && !dominates(dominance, site.blockIndex, blockIndex)) {
+                            addInstrError(errors, func, block.id, "t" + str(value) + " is defined in block " + str(func.blocks[site.blockIndex].id) + " which does not dominate this use", instruction)
+                        }
+                    }
+                }
+                verifyInstrTypes(errors, irModule, func, block.id, types, instruction)
+            }
+            instrIndex = instrIndex + 1
+        }
+        match (block.term) {
+            case IrTerm.Branch(target) -> {
+                if (!blockPositions.has(target)) {
+                    addTermError(errors, func, block.id, "branches to missing block " + str(target), block.term)
+                }
+            }
+            case IrTerm.BranchIf(_, thenBlock, elseBlock) -> {
+                if (!blockPositions.has(thenBlock)) {
+                    addTermError(errors, func, block.id, "branchif targets missing block " + str(thenBlock), block.term)
+                }
+                if (!blockPositions.has(elseBlock)) {
+                    addTermError(errors, func, block.id, "branchif targets missing block " + str(elseBlock), block.term)
+                }
+            }
+            case _ -> {}
+        }
+        var reachable = controlFlow.reachable[blockIndex]
+        if (reachable) {
+            for (value in termUses(block.term)) {
+                if (!definitions.has(value)) {
+                    addTermError(errors, func, block.id, "uses undefined t" + str(value), block.term)
+                } else {
+                    let site = definitions[value]
+                    if (site.blockIndex == blockIndex && site.instrIndex >= len(block.instrs)) {
+                        addTermError(errors, func, block.id, "t" + str(value) + " is used before its definition", block.term)
+                    } else if (site.blockIndex != blockIndex && !dominates(dominance, site.blockIndex, blockIndex)) {
+                        addTermError(errors, func, block.id, "t" + str(value) + " is defined in block " + str(func.blocks[site.blockIndex].id) + " which does not dominate this use", block.term)
+                    }
+                }
+            }
+        }
+        if (reachable) {
+            match (block.term) {
+                case IrTerm.BranchIf(condition, _, _) -> {
+                    if (typeOf(types, condition) != IrTy.Bool) {
+                        addTermError(errors, func, block.id, "branch condition is " + irTyStr(typeOf(types, condition)), block.term)
+                    }
+                }
+                case IrTerm.Return(returnValue) -> {
+                    match (returnValue) {
+                        case some(value) -> {
+                            if (func.ret == IrTy.Unit) {
+                                if (typeOf(types, value) != IrTy.Unit) {
+                                    addTermError(errors, func, block.id, "unit function returns " + irTyStr(typeOf(types, value)), block.term)
+                                }
+                            } else if (!compatibleTy(typeOf(types, value), func.ret) && !constDefined(func, definitions, value)) {
+                                addTermError(errors, func, block.id, "returns " + irTyStr(typeOf(types, value)) + " but the function returns " + irTyStr(func.ret), block.term)
+                            }
+                        }
+                        case none -> {
+                            if (func.ret != IrTy.Unit) {
+                                addTermError(errors, func, block.id, "bare return in a function returning " + irTyStr(func.ret), block.term)
+                            }
+                        }
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        blockIndex = blockIndex + 1
+    }
+    verifyEffects(errors, irModule, func, mayGC, summaries)
+}
+
+/// Verify every function with an already-computed may-GC map. The backends
+/// compute that map for the frame plan anyway, and it is the most expensive
+/// part of the effects pass, so passing it in avoids a second full walk.
+fn verifyModuleWith(irModule: IrModule, mayGC: Map<string, bool>) -> List<string> {
+    var errors: List<string> = []
+    let summaries = moduleEffectsWith(irModule, mayGC)
+    var functionIndex = 0
+    while (functionIndex < len(irModule.funcs)) {
+        verifyFunc(errors, irModule, irModule.funcs[functionIndex], mayGC, summaries)
+        functionIndex = functionIndex + 1
+    }
+    errors
+}
+
+/// Verify every function. An empty list means the module is well formed.
+fn verifyModule(irModule: IrModule) -> List<string> {
+    verifyModuleWith(irModule, computeMayGC(irModule))
+}
+
+/// `PKL_VERIFY_MIR` is a three-state switch: unset verifies, `0` disables, any
+/// other value verifies. Verification is on by default because a malformed
+/// module is always a compiler bug, and one whole-module pass costs well under
+/// a second even on the compiler itself. The explicit off value exists so a
+/// suspected verifier false positive can be bisected without rebuilding.
+fn mirVerifyEnabled() -> bool {
+    sysEnvFlag("PKL_VERIFY_MIR") != 0
+}
+
+/// Gate for the backends. Verifies the module the emitter is about to consume
+/// and reports every failure into `diagnostics`; returns false when the module
+/// must not be emitted. `mayGC` is the map the backend already computed.
+fn verifyOrReport(irModule: IrModule, diagnostics: DiagnosticSink, mayGC: Map<string, bool>) -> bool {
+    let errors = verifyModuleWith(irModule, mayGC)
+    if (len(errors) == 0) {
+        return true
+    }
+    for (message in errors) {
+        diagnostics.emit(Diagnostic.error("MIR verification failed: " + message))
+    }
+    false
+}

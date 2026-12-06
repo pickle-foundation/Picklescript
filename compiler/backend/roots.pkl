@@ -1,0 +1,412 @@
+module compiler.backend.roots
+
+import { Callee, IrFunc, IrInstr, IrModule, IrTerm, IrTy } from compiler.midend.ir
+import { CELL_BYTES, SHADOW_HEADER_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, isManaged, isShadowApiFn, alignK, tyBytes } from compiler.backend.arch
+import { externMayCollect } from compiler.midend.effects
+
+/// The collector-visible root plan for one function.
+///
+/// Every managed slot and temporary that owns a cell keeps that cell for the
+/// whole function. The collector scans all of them for the whole life of the
+/// frame, so a cell is never shared between values and a dead value's cell is
+/// not cleared. `runtime/gc/CONTRACT.md` is the contract this plan implements.
+class RootPlan {
+    var ncells: int
+    var shadowBytes: int
+    var shadowed: bool
+    var slotCell: List<int>
+    var tempCell: Map<int, int>
+
+    constructor(ncells: int, shadowBytes: int, shadowed: bool, slotCell: List<int>, tempCell: Map<int, int>) {
+        this.ncells = ncells
+        this.shadowBytes = shadowBytes
+        this.shadowed = shadowed
+        this.slotCell = slotCell
+        this.tempCell = tempCell
+    }
+}
+
+/// The packed frame word the collector reads: `(tag << 56) | (totalK << 32) |
+/// ncells`. The collector masks the low 32 bits; the rest is diagnostic.
+fn shadowHeader(totalK: int, ncells: int) -> int {
+    (SHADOW_FRAME_TAG << SHADOW_TAG_SHIFT) | (totalK << 32) | ncells
+}
+
+/// Assign shadow cells and decide whether this function needs a frame.
+///
+/// `cellFreeSlots` names managed slots the target keeps out of the shadow
+/// frame, because it pins them in a callee-saved register in a function that
+/// cannot collect. `cellFreeTemps` names managed temps the target can
+/// rematerialize at every use, so no root is needed. Both maps decide only
+/// whether a cell exists; the cell numbering and the frame decision stay in
+/// one place for both targets.
+fn planRoots(
+    m: IrModule,
+    fun: IrFunc,
+    mayGC: Map<string, bool>,
+    types: Map<int, IrTy>,
+    allTemps: List<int>,
+    cellFreeSlots: Map<int, bool>,
+    cellFreeTemps: Map<int, bool>
+) -> RootPlan {
+    var ncells = 0
+    var slotCell: List<int> = []
+    var i = 0
+    while (i < len(fun.slots)) {
+        slotCell.push(0 - 1)
+        i = i + 1
+    }
+    i = 0
+    while (i < len(fun.slots)) {
+        if (isManaged(fun.slots[i]) && !cellFreeSlots.has(i)) {
+            slotCell[i] = ncells
+            ncells = ncells + 1
+        }
+        i = i + 1
+    }
+    var tempCell = {0: 0}
+    tempCell.remove(0)
+    for (t in allTemps) {
+        if (!tempCell.has(t) && !cellFreeTemps.has(t) && isManaged(types[t])) {
+            tempCell[t] = ncells
+            ncells = ncells + 1
+        }
+    }
+    let shadowBytes = SHADOW_HEADER_BYTES + CELL_BYTES * ncells
+    let shadowed = ncells > 0 && mayGC.has(fun.symbol) && !isShadowApiFn(fun.name, fun.symbol)
+        && needsShadowFrame(m, fun, mayGC, tempCell, slotCell)
+    RootPlan(ncells, shadowBytes, shadowed, slotCell, tempCell)
+}
+
+/// The non-shadow part of a frame: one home per unmanaged or pinned value,
+/// below the shadow cells.
+class FrameHomes {
+    var slotK: List<int>
+    var tempK: Map<int, int>
+    var used: int
+
+    constructor(slotK: List<int>, tempK: Map<int, int>, used: int) {
+        this.slotK = slotK
+        this.tempK = tempK
+        this.used = used
+    }
+}
+
+/// Reserve a stack home for every slot and temporary that keeps one.
+///
+/// `used` is the deepest home reserved, measured from the frame base, and the
+/// caller adds any target-specific save area below it. The first home starts
+/// one cell below the shadow frame so it cannot land on `prev`.
+///
+/// Width-aware targets place each home so its deepest byte clears the previous
+/// one, which lets a byte home sit above an eight-byte home. Fixed-width
+/// targets advance one eight-byte cell per home. Both walks keep declaration
+/// order, so cell and home numbering stay deterministic.
+fn assignHomes(
+    slots: List<IrTy>,
+    types: Map<int, IrTy>,
+    allTemps: List<int>,
+    shadowBytes: int,
+    skipSlots: Map<int, bool>,
+    skipTemps: Map<int, bool>,
+    widthAware: bool
+) -> FrameHomes {
+    var slotK: List<int> = []
+    var i = 0
+    while (i < len(slots)) {
+        slotK.push(0)
+        i = i + 1
+    }
+    var tempK = {0: 0}
+    tempK.remove(0)
+    var used = shadowBytes + CELL_BYTES
+    var first = true
+    if (widthAware) {
+        i = 0
+        while (i < len(slots)) {
+            if (!skipSlots.has(i)) {
+                let w = tyBytes(slots[i])
+                let k = alignK(used + (if (first) { 0 } else { w }), w)
+                slotK[i] = k
+                used = k
+                first = false
+            }
+            i = i + 1
+        }
+        for (t in allTemps) {
+            if (!skipTemps.has(t)) {
+                let w = tyBytes(types[t])
+                let k = alignK(used + (if (first) { 0 } else { w }), w)
+                tempK[t] = k
+                used = k
+                first = false
+            }
+        }
+    } else {
+        i = 0
+        while (i < len(slots)) {
+            if (!skipSlots.has(i)) {
+                used = used + CELL_BYTES
+                slotK[i] = used
+            }
+            i = i + 1
+        }
+        for (t in allTemps) {
+            if (!skipTemps.has(t) && !tempK.has(t)) {
+                used = used + CELL_BYTES
+                tempK[t] = used
+            }
+        }
+    }
+    FrameHomes(slotK, tempK, used)
+}
+
+/// Whether the collector can observe a managed home in this function's frame.
+///
+/// A frame cell matters only while a collection runs: the collector walks the
+/// chain and scans every cell of every frame it finds. A managed slot or temp
+/// that is dead at every call that can collect therefore does not need a cell,
+/// and a function with no managed value live across any collecting call does not
+/// need a frame at all. Constructors and boxing helpers are the common shape:
+/// the allocation call defines the only managed value, and nothing is live
+/// across it, so the frame was pure overhead.
+///
+/// This is backward liveness over the block graph, restricted to the managed
+/// slots and temps that own cells. A call defines its result, so the live-across
+/// set is the live set with that cell removed; argument temps are consumed by
+/// the call and are rooted by the callee's own frame.
+fn needsShadowFrame(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, tempCell: Map<int, int>, slotCell: List<int>) -> bool {
+    var n = len(fun.blocks)
+    var succ: List<List<int>> = []
+    var z = 0
+    while (z < n) {
+        succ.push(List<int>())
+        z = z + 1
+    }
+    var addressTaken = Map<int, bool>()
+    for (b in fun.blocks) {
+        match (b.term) {
+            case IrTerm.Branch(t) -> succ[b.id].push(t)
+            case IrTerm.BranchIf(c, t, e) -> {
+                succ[b.id].push(t)
+                succ[b.id].push(e)
+            }
+            case _ -> {}
+        }
+        for (ins in b.instrs) {
+            match (ins) {
+                case IrInstr.LocalAddr(_, s) -> {
+                    if (s >= 0 && s < len(slotCell) && slotCell[s] >= 0) {
+                        addressTaken[s] = true
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    var liveIn: List<Map<int, bool>> = []
+    z = 0
+    while (z < n) {
+        liveIn.push(Map<int, bool>())
+        z = z + 1
+    }
+    var changed = true
+    var rounds = 0
+    while (changed) {
+        rounds = rounds + 1
+        if (rounds > 256) {
+            return true
+        }
+        changed = false
+        var bi = n - 1
+        while (bi >= 0) {
+            let b = fun.blocks[bi]
+            var live = Map<int, bool>()
+            for (s in succ[b.id]) {
+                shUnion(live, liveIn[s])
+            }
+            // The terminator is the last "use" of the block: a value returned
+            // or tested by the branch is live before the final instruction.
+            // Seeding it after the backward walk would hide exactly the value
+            // a collecting call at the end of the block must keep rooted.
+            match (b.term) {
+                case IrTerm.BranchIf(c, _, _) -> shAddTemp(live, c, tempCell)
+                case IrTerm.Return(v) -> {
+                    match (v) {
+                        case some(tv) -> shAddTemp(live, tv, tempCell)
+                        case none -> {}
+                    }
+                }
+                case _ -> {}
+            }
+            var ii = len(b.instrs) - 1
+            while (ii >= 0) {
+                let ins = b.instrs[ii]
+                if (shCollecting(m, ins, mayGC)) {
+                    let dc = shDefCell(ins, tempCell, slotCell)
+                    var anyLive = false
+                    for (c in live.keys()) {
+                        if (c != dc) {
+                            anyLive = true
+                        }
+                    }
+                    if (anyLive) {
+                        return true
+                    }
+                }
+                shTransfer(ins, live, tempCell, slotCell)
+                ii = ii - 1
+            }
+            if (!shSame(live, liveIn[b.id])) {
+                liveIn[b.id] = live
+                changed = true
+            }
+            bi = bi - 1
+        }
+    }
+    // An address-taken managed slot can be written through the pointer at any
+    // call, so its value cannot be proven dead. Keep the frame when one exists
+    // and any collecting call is present.
+    if (len(addressTaken.keys()) > 0) {
+        for (b in fun.blocks) {
+            for (ins in b.instrs) {
+                if (shCollecting(m, ins, mayGC)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn shCollecting(m: IrModule, ins: IrInstr, mayGC: Map<string, bool>) -> bool {
+    match (ins) {
+        case IrInstr.Call(_, callee, _) -> {
+            match (callee) {
+                case Callee.Extern(id) -> externMayCollect(m.externs[id].symbol)
+                case Callee.Func(id) -> mayGC.has(m.funcs[id].symbol)
+            }
+        }
+        case IrInstr.CallInd(_, _, _, _, _) -> true
+        case _ -> false
+    }
+}
+
+fn shTempCell(tempCell: Map<int, int>, t: int) -> int {
+    if (tempCell.has(t)) {
+        return tempCell[t]
+    }
+    0 - 1
+}
+
+fn shSlotCell(slotCell: List<int>, s: int) -> int {
+    if (s >= 0 && s < len(slotCell)) {
+        return slotCell[s]
+    }
+    0 - 1
+}
+
+fn shDefCell(ins: IrInstr, tempCell: Map<int, int>, slotCell: List<int>) -> int {
+    match (ins) {
+        case IrInstr.Const(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.UnOp(d, _, _) -> shTempCell(tempCell, d)
+        case IrInstr.BinOp(d, _, _, _) -> shTempCell(tempCell, d)
+        case IrInstr.Copy(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.Itof(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.Ftoi(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.Chartoi(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.Itochar(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.LoadSlot(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.StoreSlot(s, _) -> shSlotCell(slotCell, s)
+        case IrInstr.LocalAddr(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.GlobalAddr(d, _) -> shTempCell(tempCell, d)
+        case IrInstr.LoadGlobal(d, _, _) -> shTempCell(tempCell, d)
+        case IrInstr.LoadRaw(d, _, _) -> shTempCell(tempCell, d)
+        case IrInstr.Call(d, _, _) -> {
+            match (d) {
+                case some(dd) -> shTempCell(tempCell, dd)
+                case none -> 0 - 1
+            }
+        }
+        case IrInstr.CallInd(d, _, _, _, _) -> {
+            match (d) {
+                case some(dd) -> shTempCell(tempCell, dd)
+                case none -> 0 - 1
+            }
+        }
+        case _ -> 0 - 1
+    }
+}
+
+fn shAddTemp(live: Map<int, bool>, t: int, tempCell: Map<int, int>) {
+    if (tempCell.has(t)) {
+        live[tempCell[t]] = true
+    }
+}
+
+fn shAddSlot(live: Map<int, bool>, s: int, slotCell: List<int>) {
+    let c = shSlotCell(slotCell, s)
+    if (c >= 0) {
+        live[c] = true
+    }
+}
+
+fn shTransfer(ins: IrInstr, live: Map<int, bool>, tempCell: Map<int, int>, slotCell: List<int>) {
+    let dc = shDefCell(ins, tempCell, slotCell)
+    if (dc >= 0) {
+        live.remove(dc)
+    }
+    match (ins) {
+        case IrInstr.Const(_, _) -> {}
+        case IrInstr.UnOp(_, _, v) -> shAddTemp(live, v, tempCell)
+        case IrInstr.BinOp(_, _, a, b) -> {
+            shAddTemp(live, a, tempCell)
+            shAddTemp(live, b, tempCell)
+        }
+        case IrInstr.Copy(_, v) -> shAddTemp(live, v, tempCell)
+        case IrInstr.Itof(_, v) -> shAddTemp(live, v, tempCell)
+        case IrInstr.Ftoi(_, v) -> shAddTemp(live, v, tempCell)
+        case IrInstr.Chartoi(_, v) -> shAddTemp(live, v, tempCell)
+        case IrInstr.Itochar(_, v) -> shAddTemp(live, v, tempCell)
+        case IrInstr.LoadSlot(_, s) -> shAddSlot(live, s, slotCell)
+        case IrInstr.StoreSlot(_, v) -> shAddTemp(live, v, tempCell)
+        case IrInstr.LocalAddr(_, s) -> shAddSlot(live, s, slotCell)
+        case IrInstr.GlobalAddr(_, _) -> {}
+        case IrInstr.LoadGlobal(_, _, _) -> {}
+        case IrInstr.StoreGlobal(_, v, _) -> shAddTemp(live, v, tempCell)
+        case IrInstr.LoadRaw(_, addr, _) -> shAddTemp(live, addr, tempCell)
+        case IrInstr.StoreRaw(addr, v, _) -> {
+            shAddTemp(live, addr, tempCell)
+            shAddTemp(live, v, tempCell)
+        }
+        case IrInstr.Call(_, _, args) -> {
+            for (a in args) {
+                shAddTemp(live, a, tempCell)
+            }
+        }
+        case IrInstr.CallInd(_, fnAddr, _, _, args) -> {
+            shAddTemp(live, fnAddr, tempCell)
+            for (a in args) {
+                shAddTemp(live, a, tempCell)
+            }
+        }
+    }
+}
+
+fn shUnion(dst: Map<int, bool>, src: Map<int, bool>) {
+    for (k in src.keys()) {
+        dst[k] = true
+    }
+}
+
+fn shSame(a: Map<int, bool>, b: Map<int, bool>) -> bool {
+    if (len(a.keys()) != len(b.keys())) {
+        return false
+    }
+    for (k in a.keys()) {
+        if (!b.has(k)) {
+            return false
+        }
+    }
+    true
+}

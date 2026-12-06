@@ -3,8 +3,14 @@ module compiler.isa.a64.sel
 import { Diagnostic, DiagnosticSink, Span } from compiler.support.diag
 import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.midend.ir
 import { optimizeModule } from compiler.midend.irop
-import { ObjFunc, ObjOut, Reloc, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computeMayGC, computePollFree, moduleCallsSpawn, constTy, callRet, defTy, inferTypes, isShadowApiFn, needsShadowFrame, SHADOW_HEADER_BYTES, CELL_BYTES, SHADOW_FRAME_TAG, SHADOW_TAG_SHIFT, f64ToBits, alignK, abiByteParamIndices, abiExportSymbols, magicDivConst } from compiler.backend.arch
-import { A64Locs, a64ArgLocs, a64AlignUp } from compiler.isa.a64.desc
+import { ObjFunc, ObjOut, Reloc, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computePollFree, moduleCallsSpawn, SHADOW_HEADER_BYTES, CELL_BYTES, f64ToBits, alignK, magicDivConst } from compiler.backend.arch
+import { constTy, callRet, defTy, inferTypes } from compiler.midend.types
+import { computeMayGC } from compiler.midend.effects
+import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
+import { IntrinsicOptions, expandIntrinsicCallsWith, readIntrinsicOptions } from compiler.midend.intrinsics
+import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
+import { abiByteParamIndices, abiExportSymbols } from compiler.backend.abi
+import { a64ArgLocs, a64AlignUp } from compiler.isa.a64.desc
 import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE, COND_HI } from compiler.isa.a64.enc
 
 /// The ARM64 backend.
@@ -21,17 +27,18 @@ import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, 
 ///
 /// ABI. AAPCS64: the first eight integer arguments in x0..x7, the first eight
 /// float arguments in d0..d7, the rest on the stack in argument order. The
-/// frame keeps x29 as the frame pointer, so stack arguments are at x29+16 and
-/// every local home is `[x29 - k]`. x16/x17 are scratch: they are the
-/// intra-procedure-call registers, never argument registers and never
-/// callee-saved, so the emitter can use them without saving them.
+/// frame keeps x29 as the frame pointer; the prologue saves x29/x30 and x28 in
+/// 32 bytes, so incoming stack arguments are at x29+32 and every local home is
+/// `[x29 - k]`. x16/x17 are scratch: they are the intra-procedure-call
+/// registers, never argument registers and never callee-saved, so the emitter
+/// can use them without saving them.
 ///
 /// SHADOW FRAMES. The layout is the one `runtime/abi_shadow.pkl` reads: word 0
 /// is the previous-frame link written by `pickle_shadow_push`, word 1 is
 /// `(TAG << 56) | (totalK << 32) | ncells`, and the cells follow. The frame
-/// base is `x29 - shadowBytes`. All managed slots and temps get a cell; every
-/// other home sits below the frame so the collector's conservative scan of
-/// `totalK` cannot mistake a raw word for a cell header.
+/// base is `x29 - totalK + shadowBytes`. All managed slots and temps get a
+/// cell; every other home sits below the frame, outside the cells the
+/// collector scans.
 /// The frame plan for one function. Unlike `x64.FnPlan` this has no pinned
 /// registers: every value has exactly one home, so `slotHome`/`tempHome` never
 /// have to consult a register map.
@@ -199,55 +206,41 @@ fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>) -> A64Plan {
         }
     }
 
-    var ncells = 0
-    var slotCell: List<int> = []
-    var slotK: List<int> = []
+    // ARM64 has no managed pins, so every managed slot and every managed
+    // non-constant temporary owns a cell. `planRoots` numbers them and decides
+    // whether a collection can see one across a collecting call.
+    var cellFreeSlots = {0: false}
+    cellFreeSlots.remove(0)
+    var cellFreeTemps = {0: false}
+    cellFreeTemps.remove(0)
+    let roots = planRoots(m, fun, mayGC, types, allTemps, cellFreeSlots, cellFreeTemps)
+    let slotCell = roots.slotCell
+    let tempCell = roots.tempCell
+    let ncells = roots.ncells
+    let shadowBytes = roots.shadowBytes
+    // Every ARM64 home is one eight-byte cell and managed homes live in the
+    // shadow cells, so only unmanaged slots and temps reserve stack space.
+    var skipSlots = {0: false}
+    skipSlots.remove(0)
     var i = 0
     while (i < len(fun.slots)) {
-        slotCell.push(0 - 1)
-        slotK.push(0)
-        i = i + 1
-    }
-    i = 0
-    while (i < len(fun.slots)) {
         if (isManaged(fun.slots[i])) {
-            slotCell[i] = ncells
-            ncells = ncells + 1
+            skipSlots[i] = true
         }
         i = i + 1
     }
-    var tempCell = {0: 0}
-    tempCell.remove(0)
+    var skipTemps = {0: false}
+    skipTemps.remove(0)
     for (t in allTemps) {
-        if (!tempCell.has(t) && isManaged(types[t])) {
-            tempCell[t] = ncells
-            ncells = ncells + 1
+        if (isManaged(types[t])) {
+            skipTemps[t] = true
         }
     }
-    let shadowBytes = SHADOW_HEADER_BYTES + CELL_BYTES * ncells
-    // The first home has to clear the shadow frame's last byte, and starting
-    // one cell deeper leaves the same eight-byte guard x64 uses. `used` is the
-    // deepest K allocated so far; each new home is eight bytes below it.
-    var used = shadowBytes + CELL_BYTES
-    i = 0
-    while (i < len(fun.slots)) {
-        if (!isManaged(fun.slots[i])) {
-            used = used + CELL_BYTES
-            slotK[i] = used
-        }
-        i = i + 1
-    }
-    var tempK = {0: 0}
-    tempK.remove(0)
-    for (t in allTemps) {
-        if (!isManaged(types[t]) && !tempK.has(t)) {
-            used = used + CELL_BYTES
-            tempK[t] = used
-        }
-    }
-    let totalK = a64AlignUp(used, 16)
-    let shadowed = ncells > 0 && mayGC.has(fun.symbol) && !isShadowApiFn(fun.name, fun.symbol)
-        && needsShadowFrame(m, fun, mayGC, tempCell, slotCell)
+    let homes = assignHomes(fun.slots, types, allTemps, shadowBytes, skipSlots, skipTemps, false)
+    let slotK = homes.slotK
+    let tempK = homes.tempK
+    let totalK = a64AlignUp(homes.used, 16)
+    let shadowed = roots.shadowed
     A64Plan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals)
 }
 
@@ -280,6 +273,10 @@ class A64ColdList {
 
 class A64Emitter {
     var m: IrModule
+    /// Which shared intrinsic fast paths the mid-end already expanded. The
+    /// selector must not inline a call the expansion left to the runtime, or
+    /// the slow arm grows a second inline fast path.
+    var intrinsics: IntrinsicOptions
     var fun: IrFunc
     var diags: DiagnosticSink
     /// Parameter indices whose C ABI type is `uint8_t` while the IR type is the
@@ -313,8 +310,9 @@ class A64Emitter {
     /// they can never collide with a block id.
     var inlineLab: int
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, intrinsics: IntrinsicOptions) {
         this.m = m
+        this.intrinsics = intrinsics
         this.fun = fun
         this.diags = diags
         this.abiByteParams = {0: true}
@@ -700,7 +698,7 @@ class A64Emitter {
         this.frameBase()
         if (this.plan.shadowed) {
             this.frameAddr(16, this.plan.shadowBytes)
-            let packed = (SHADOW_FRAME_TAG << SHADOW_TAG_SHIFT) | (this.plan.totalK << 32) | this.plan.ncells
+            let packed = shadowHeader(this.plan.totalK, this.plan.ncells)
             this.b.movImm(17, packed)
             this.b.strX(17, 16, 8)
             this.b.addImm(16, 16, 16)
@@ -1901,7 +1899,7 @@ class A64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGet(dd, args[0], args[1])
@@ -1910,7 +1908,7 @@ class A64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get_int" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get_int" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGetScalar(dd, args[0], args[1], 64)
@@ -1919,7 +1917,7 @@ class A64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get_bool" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get_bool" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGetScalar(dd, args[0], args[1], 8)
@@ -1928,7 +1926,7 @@ class A64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_get_char" && len(args) == 2) {
+        if (this.intrinsics.listGet && sum == "pickle_list_get_char" && len(args) == 2) {
             match (d) {
                 case some(dd) -> {
                     this.emitInlineListGetScalar(dd, args[0], args[1], 32)
@@ -1937,19 +1935,19 @@ class A64Emitter {
                 case none -> {}
             }
         }
-        if (sum == "pickle_list_set_int" && len(args) == 3) {
+        if (this.intrinsics.listSet && sum == "pickle_list_set_int" && len(args) == 3) {
             this.emitInlineListSetInt(args[0], args[1], args[2])
             return
         }
-        if (sum == "pickle_list_set_bool" && len(args) == 3) {
+        if (this.intrinsics.listSet && sum == "pickle_list_set_bool" && len(args) == 3) {
             this.emitInlineListSetScalar(args[0], args[1], args[2], 8, "pickle_list_set_bool")
             return
         }
-        if (sum == "pickle_list_set_char" && len(args) == 3) {
+        if (this.intrinsics.listSet && sum == "pickle_list_set_char" && len(args) == 3) {
             this.emitInlineListSetScalar(args[0], args[1], args[2], 32, "pickle_list_set_char")
             return
         }
-        if (sum == "pickle_list_push_int" && len(args) == 2 && ret == IrTy.Unit) {
+        if (this.intrinsics.listPush && sum == "pickle_list_push_int" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPushInt(args[0], args[1])
@@ -1958,7 +1956,7 @@ class A64Emitter {
                 case some(_) -> {}
             }
         }
-        if (sum == "pickle_list_push_bool" && len(args) == 2 && ret == IrTy.Unit) {
+        if (this.intrinsics.listPush && sum == "pickle_list_push_bool" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPushScalar(args[0], args[1], 8, "pickle_list_push_bool")
@@ -1967,7 +1965,7 @@ class A64Emitter {
                 case some(_) -> {}
             }
         }
-        if (sum == "pickle_list_push_char" && len(args) == 2 && ret == IrTy.Unit) {
+        if (this.intrinsics.listPush && sum == "pickle_list_push_char" && len(args) == 2 && ret == IrTy.Unit) {
             match (d) {
                 case none -> {
                     this.emitInlineListPushScalar(args[0], args[1], 32, "pickle_list_push_char")
@@ -2186,7 +2184,9 @@ class A64Emitter {
                 this.storeTmp(d, 0, 64)
             }
             case IrInstr.Chartoi(d, v) -> {
-                this.loadTmp(0, 32, v)
+                // `ldrb` zero-extends a bool's byte into the word, and a
+                // 32-bit `ldr` clears the upper half for a char.
+                this.loadTmp(0, tyWidth(this.typeOfT(v)), v)
                 this.storeTmp(d, 0, 64)
             }
             case IrInstr.Itochar(d, v) -> {
@@ -2398,15 +2398,22 @@ class A64Emitter {
 /// instruction set.
 fn arm64LowerModuleEx(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>) -> ObjOut? {
     let om = optimizeModule(m)
+    // The shared list fast paths run on the optimized module, before the plan
+    // and the verifier see it. Switches are read once per module.
+    let intrinsics = readIntrinsicOptions()
+    expandIntrinsicCallsWith(om, intrinsics)
     let abiBytes = abiByteParamIndices(exports)
     let abiExports = abiExportSymbols(exports)
     let mayGC = computeMayGC(om)
+    if (mirVerifyEnabled() && !verifyOrReport(om, diags, mayGC)) {
+        return none
+    }
     let pollFree = computePollFree(om)
     let spawnCapable = moduleCallsSpawn(om)
     var funcs = List<ObjFunc>()
     var i = 0
     while (i < len(om.funcs)) {
-        let e = A64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable)
+        let e = A64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, intrinsics)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }

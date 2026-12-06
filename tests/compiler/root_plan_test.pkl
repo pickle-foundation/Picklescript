@@ -1,0 +1,241 @@
+module compiler.root_plan_test
+
+import { IrTy, IrConst, IrInstr, IrTerm, IrExtern, IrBlock, IrFunc, IrModule, IrParam, Callee } from compiler.midend.ir
+import { planRoots, shadowHeader } from compiler.backend.roots
+import { ObjFunc, ObjOut, Reloc } from compiler.backend.arch
+import { win64Abi } from compiler.isa.x64.desc
+import { x64LowerModule } from compiler.isa.x64.sel
+import { arm64LowerModule } from compiler.isa.a64.sel
+import { DiagnosticSink } from compiler.support.diag
+
+fn mkExtern(sym: string) -> IrExtern {
+    IrExtern(sym, [IrTy.Int], IrTy.Unit)
+}
+
+fn mkModuleOf(funcs: List<IrFunc>) -> IrModule {
+    var bn = {"s": 0}
+    bn.remove("s")
+    var ss = [[0]]
+    ss.pop()
+    IrModule(funcs, [mkExtern("pickle_support_tick")], bn, ss, List<IrGlobal>())
+}
+
+fn mkFunc(name: string, symbol: string, slots: List<IrTy>, body: List<IrInstr>, ret: IrTerm) -> IrFunc {
+    let blocks = [IrBlock(0, body, ret)]
+    IrFunc(name, symbol, List<IrParam>(), IrTy.Unit, slots, 0, blocks, false, false, List<string>())
+}
+
+fn typesOf(pairs: List<int>) -> Map<int, IrTy> {
+    var types = {0: IrTy.Int}
+    types.remove(0)
+    var i = 0
+    while (i + 1 < len(pairs)) {
+        match (pairs[i + 1]) {
+            case 0 -> types[pairs[i]] = IrTy.Int
+            case 1 -> types[pairs[i]] = IrTy.Str
+            case 2 -> types[pairs[i]] = IrTy.Ptr
+            case _ -> types[pairs[i]] = IrTy.Unit
+        }
+        i = i + 2
+    }
+    types
+}
+
+fn mayGCFor(f: IrFunc) -> Map<string, bool> {
+    var may = {"": false}
+    may.remove("")
+    may[f.symbol] = true
+    may
+}
+
+fn noMap() -> Map<int, bool> {
+    var m = {0: false}
+    m.remove(0)
+    m
+}
+
+fn planFor(f: IrFunc, tempTypes: List<int>, allTemps: List<int>, freeSlots: Map<int, bool>, freeTemps: Map<int, bool>) -> RootPlan {
+    let m = mkModuleOf([f])
+    planRoots(m, f, mayGCFor(f), typesOf(tempTypes), allTemps, freeSlots, freeTemps)
+}
+
+fn cellOfSlot(p: RootPlan, s: int) -> int {
+    if (s >= 0 && s < len(p.slotCell)) {
+        return p.slotCell[s]
+    }
+    0 - 1
+}
+
+fn cellOfTemp(p: RootPlan, t: int) -> int {
+    if (p.tempCell.has(t)) {
+        return p.tempCell[t]
+    }
+    0 - 1
+}
+
+describe("root plan cells", {
+    test("the packed header carries the tag, totalK and ncells", {
+        expect(shadowHeader(48, 3)).toBe((90 << 56) | (48 << 32) | 3)
+        expect(shadowHeader(48, 3) & 0xFFFFFFFF).toBe(3)
+        expect((shadowHeader(48, 3) >> 32) & 0xFFFFFF).toBe(48)
+        expect(shadowHeader(48, 3) >> 56).toBe(90)
+    })
+
+    test("managed slots come first and temps keep dense order", {
+        let f = mkFunc("f", "f", [IrTy.Str, IrTy.Str, IrTy.Int], [
+            IrInstr.LoadSlot(3, 0),
+            IrInstr.Call(none, Callee.Extern(0), List<int>()),
+            IrInstr.Call(none, Callee.Extern(0), [3])
+        ], IrTerm.Return(none))
+        let p = planFor(f, [3, 1], [3], noMap(), noMap())
+        expect(p.ncells).toBe(3)
+        expect(p.shadowBytes).toBe(40)
+        expect(cellOfSlot(p, 0)).toBe(0)
+        expect(cellOfSlot(p, 1)).toBe(1)
+        expect(cellOfSlot(p, 2)).toBe(0 - 1)
+        expect(cellOfTemp(p, 3)).toBe(2)
+        expect(p.shadowed).toBe(true)
+    })
+
+    test("cell-free slots and temps leave no hole in the numbering", {
+        let f = mkFunc("f", "f", [IrTy.Str, IrTy.Str], [
+            IrInstr.LoadSlot(2, 0),
+            IrInstr.Const(3, IrConst.Null),
+            IrInstr.Call(none, Callee.Extern(0), List<int>()),
+            IrInstr.Call(none, Callee.Extern(0), [2]),
+            IrInstr.Call(none, Callee.Extern(0), [3])
+        ], IrTerm.Return(none))
+        var freeSlots = {0: false}
+        freeSlots.remove(0)
+        freeSlots[0] = true
+        var freeTemps = {0: false}
+        freeTemps.remove(0)
+        freeTemps[3] = true
+        let p = planFor(f, [2, 1, 3, 2], [2, 3], freeSlots, freeTemps)
+        expect(p.ncells).toBe(2)
+        expect(cellOfSlot(p, 0)).toBe(0 - 1)
+        expect(cellOfSlot(p, 1)).toBe(0)
+        expect(cellOfTemp(p, 2)).toBe(1)
+        expect(cellOfTemp(p, 3)).toBe(0 - 1)
+        expect(p.shadowed).toBe(true)
+    })
+
+    test("a rematerialized managed temp needs no frame", {
+        let f = mkFunc("f", "f", [IrTy.Str], [
+            IrInstr.Const(2, IrConst.Null),
+            IrInstr.Call(none, Callee.Extern(0), List<int>()),
+            IrInstr.Call(none, Callee.Extern(0), [2])
+        ], IrTerm.Return(none))
+        var freeTemps = {0: false}
+        freeTemps.remove(0)
+        freeTemps[2] = true
+        let p = planFor(f, [2, 2], [2], noMap(), freeTemps)
+        expect(p.ncells).toBe(1)
+        expect(cellOfTemp(p, 2)).toBe(0 - 1)
+        expect(p.shadowed).toBe(false)
+    })
+})
+
+fn countSym(f: ObjFunc, sym: string) -> int {
+    var n = 0
+    var i = 0
+    while (i < len(f.relocs)) {
+        if (f.relocs[i].sym == sym) {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+fn x64FuncOf(f: IrFunc) -> ObjFunc {
+    match (x64LowerModule(mkModuleOf([f]), DiagnosticSink(), win64Abi())) {
+        case none -> {
+            expect(false).toBe(true)
+            ObjFunc("bad", List<int>(), List<Reloc>(), 0, 0)
+        }
+        case some(o) -> o.funcs[0]
+    }
+}
+
+fn a64FuncOf(f: IrFunc) -> ObjFunc {
+    match (arm64LowerModule(mkModuleOf([f]), DiagnosticSink())) {
+        case none -> {
+            expect(false).toBe(true)
+            ObjFunc("bad", List<int>(), List<Reloc>(), 0, 0)
+        }
+        case some(o) -> o.funcs[0]
+    }
+}
+
+describe("root plan parity", {
+    test("both targets assign the same cells and push the same frame", {
+        let f = mkFunc("f", "f", [IrTy.Str], [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Call(none, Callee.Extern(0), [1]),
+            IrInstr.Call(none, Callee.Extern(0), [1])
+        ], IrTerm.Return(none))
+        let x = x64FuncOf(f)
+        let a = a64FuncOf(f)
+        expect(x.ncells).toBe(2)
+        expect(a.ncells).toBe(2)
+        expect(countSym(x, "pickle_shadow_push")).toBe(1)
+        expect(countSym(a, "pickle_shadow_push")).toBe(1)
+        expect(countSym(x, "pickle_shadow_pop")).toBe(1)
+        expect(countSym(a, "pickle_shadow_pop")).toBe(1)
+    })
+})
+
+describe("root plan frame decision", {
+    test("a managed value live across a collecting call frames the function", {
+        let f = mkFunc("f", "f", [IrTy.Str], [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Call(none, Callee.Extern(0), [1]),
+            IrInstr.Call(none, Callee.Extern(0), [1])
+        ], IrTerm.Return(none))
+        let p = planFor(f, [1, 1], [1], noMap(), noMap())
+        expect(p.ncells).toBe(2)
+        expect(p.shadowed).toBe(true)
+    })
+
+    test("no collecting call means cells but no frame", {
+        let f = mkFunc("f", "f", [IrTy.Str], [IrInstr.LoadSlot(1, 0)], IrTerm.Return(1))
+        let p = planFor(f, [1, 1], [1], noMap(), noMap())
+        expect(p.ncells).toBe(2)
+        expect(p.shadowed).toBe(false)
+    })
+
+    test("unmanaged-only homes need no cells and no frame", {
+        let f = mkFunc("f", "f", [IrTy.Int], [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Call(none, Callee.Extern(0), List<int>()),
+            IrInstr.Call(none, Callee.Extern(0), [1])
+        ], IrTerm.Return(none))
+        let p = planFor(f, [1, 0], [1], noMap(), noMap())
+        expect(p.ncells).toBe(0)
+        expect(p.shadowBytes).toBe(16)
+        expect(p.shadowed).toBe(false)
+    })
+
+    test("an address-taken managed slot forces a frame at any collecting call", {
+        let f = mkFunc("f", "f", [IrTy.Str], [
+            IrInstr.LocalAddr(1, 0),
+            IrInstr.Call(none, Callee.Extern(0), List<int>()),
+            IrInstr.Call(none, Callee.Extern(0), [1])
+        ], IrTerm.Return(none))
+        let p = planFor(f, [1, 0], [1], noMap(), noMap())
+        expect(p.ncells).toBe(1)
+        expect(p.shadowed).toBe(true)
+    })
+
+    test("the shadow API never frames itself", {
+        let f = mkFunc("abiShadowHead", "abi_shadow_head_impl", [IrTy.Str], [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Call(none, Callee.Extern(0), List<int>()),
+            IrInstr.Call(none, Callee.Extern(0), [1])
+        ], IrTerm.Return(none))
+        let p = planFor(f, [1, 1], [1], noMap(), noMap())
+        expect(p.ncells).toBe(2)
+        expect(p.shadowed).toBe(false)
+    })
+})
