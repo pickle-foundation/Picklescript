@@ -156,8 +156,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live across a collection in its root cell, uses callee-saved registers for
   values that cross calls, and numbers spills deterministically. An allocation
   verifier checks register overlap, fixed constraints, call clobbers, saved
-  registers and spill density. Generated code is unchanged: the ARM64 selector
-  adopts the allocator in the next change, behind a switch.
+  registers and spill density. Integer and float register files are tracked
+  separately even though both number from zero.
+
+- The ARM64 backend keeps temporaries in registers chosen by the shared
+  allocator instead of round tripping every value through its stack home.
+  Values that cross a call take a callee-saved register, a managed value live
+  across a collection stays in its root cell, and the registers the allocator
+  hands out are saved and restored in the prologue and epilogue below the
+  ordinary frame. The save area grows the frame but never moves an existing
+  home. `PKL_A64_REGALLOC=0` restores the previous memory-only placement.
+  Liveness runs on a predecessor worklist and records every range in one pass
+  over the function, so a large inlined function no longer pays a rescan per
+  value.
 
 - Lists whose element type is `int`, `byte`, `bool`, or `char` store the value
   itself in each element slot instead of a tagged word or a box. Typed reads,

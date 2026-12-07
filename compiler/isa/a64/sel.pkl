@@ -9,21 +9,23 @@ import { computeMayGC } from compiler.midend.effects
 import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
 import { IntrinsicOptions, expandIntrinsicCallsWith, readIntrinsicOptions } from compiler.midend.intrinsics
 import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
+import { computeLiveness } from compiler.backend.liveness
+import { AllocInterval, REG_CLASS_FLOAT, REG_CLASS_INT, allocate, verifyAllocation } from compiler.backend.regalloc
 import { abiByteParamIndices, abiExportSymbols } from compiler.backend.abi
-import { a64ArgLocs, a64AlignUp } from compiler.isa.a64.desc
+import { a64AllocDesc, a64ArgLocs, a64AlignUp, a64SavedFloatRegister } from compiler.isa.a64.desc
 import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, COND_GT, COND_GE, COND_HI } from compiler.isa.a64.enc
+import { sysEnvFlag } from runtime.system.abi_sys
 
 /// The ARM64 backend.
 ///
-/// STRATEGY: CORRECT FIRST, FAST LATER. Unlike `compiler.isa.x64.sel`, this emitter has
-/// no register allocator, no value forwarding and no inlined runtime helpers.
-/// Every IR value - slot and temp alike - has a home in the frame, and every
-/// instruction loads its operands, computes in x0/x1 (or d0/d1), and stores the
-/// result. That is one memory round trip per value, which is slow but makes the
-/// shadow-frame contract trivial to satisfy: at every call boundary every live
-/// managed value is already in its cell, so the collector sees it without any
-/// spill logic. The x64 backend's optimisations can be ported one at a time
-/// once the ARM64 image compiles the whole runtime and self-hosts.
+/// STRATEGY: CORRECT FIRST, FAST LATER. Slots stay in the frame. Temporaries
+/// normally live in registers chosen by the shared linear-scan allocator; a
+/// temporary the allocator cannot place keeps its frame home, so the memory
+/// path remains the fallback. Lowering loads operands into x0..x3 (or d0/d1),
+/// computes, and stores the result, which keeps the shadow-frame contract
+/// simple: a managed value that is live across a collecting call stays in its
+/// root cell, and every other managed value is dead at the collection.
+/// `PKL_A64_REGALLOC=0` restores the memory-only placement.
 ///
 /// ABI. AAPCS64: the first eight integer arguments in x0..x7, the first eight
 /// float arguments in d0..d7, the rest on the stack in argument order. The
@@ -39,9 +41,9 @@ import { A64Buf, COND_EQ, COND_NE, COND_MI, COND_CS, COND_LS, COND_LT, COND_LE, 
 /// base is `x29 - totalK + shadowBytes`. All managed slots and temps get a
 /// cell; every other home sits below the frame, outside the cells the
 /// collector scans.
-/// The frame plan for one function. Unlike `x64.FnPlan` this has no pinned
-/// registers: every value has exactly one home, so `slotHome`/`tempHome` never
-/// have to consult a register map.
+/// The frame plan for one function. Every slot has exactly one home; `slotHome`
+/// and `tempHome` never consult the register map, because a temporary with a
+/// register home is moved there by `loadTmp`/`storeTmp` instead.
 class A64Plan {
     var ncells: int
     var shadowBytes: int
@@ -56,6 +58,18 @@ class A64Plan {
     /// class id, slot index, or field count at compile time, the same table
     /// `x64.FnPlan` keeps.
     var constVals: Map<int, int>
+    /// Register homes chosen by the shared allocator, by temp id. Both maps
+    /// stay empty when the allocator is off, and then every temp lives in its
+    /// frame home as before.
+    var regOf: Map<int, int>
+    var fregOf: Map<int, int>
+    /// Callee-saved registers this function writes, in save order, and the
+    /// bytes reserved below the ordinary homes for their save area.
+    var savedRegs: List<int>
+    var saveBytes: int
+    /// Placement problems reported by the allocator verifier, already turned
+    /// into compiler errors by the emitter constructor.
+    var allocErrors: List<string>
 
     constructor(
         ncells: int,
@@ -67,7 +81,12 @@ class A64Plan {
         tempCell: Map<int, int>,
         tempK: Map<int, int>,
         types: Map<int, IrTy>,
-        constVals: Map<int, int>
+        constVals: Map<int, int>,
+        regOf: Map<int, int>,
+        fregOf: Map<int, int>,
+        savedRegs: List<int>,
+        saveBytes: int,
+        allocErrors: List<string>
     ) {
         this.ncells = ncells
         this.shadowBytes = shadowBytes
@@ -79,6 +98,11 @@ class A64Plan {
         this.tempK = tempK
         this.types = types
         this.constVals = constVals
+        this.regOf = regOf
+        this.fregOf = fregOf
+        this.savedRegs = savedRegs
+        this.saveBytes = saveBytes
+        this.allocErrors = allocErrors
     }
 
     fn slotHome(s: int) -> int? {
@@ -106,7 +130,7 @@ class A64Plan {
 /// everything else gets an eight-byte frame slot below the shadow frame. The
 /// type walk is the same one `x64.analyze` does; only the pinning and constant
 /// rematerialisation are omitted.
-fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>) -> A64Plan {
+fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, pollLoopHeaders: bool, allocEnabled: bool) -> A64Plan {
     // The LICM preheaders at the end of the block list can define a temp after
     // its uses, so the type map is built to a fixed point rather than in one
     // forward pass.
@@ -239,9 +263,51 @@ fn a64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>) -> A64Plan {
     let homes = assignHomes(fun.slots, types, allTemps, shadowBytes, skipSlots, skipTemps, false)
     let slotK = homes.slotK
     let tempK = homes.tempK
-    let totalK = a64AlignUp(homes.used, 16)
     let shadowed = roots.shadowed
-    A64Plan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals)
+
+    // Register homes are on by default. An interval the allocator does not
+    // place keeps its frame home, so the memory path is still the fallback.
+    var regOf: Map<int, int> = {0: 0}
+    regOf.remove(0)
+    var fregOf: Map<int, int> = {0: 0}
+    fregOf.remove(0)
+    var savedRegs: List<int> = []
+    var saveBytes = 0
+    var allocErrors: List<string> = []
+    if (allocEnabled) {
+        let live = computeLiveness(m, fun, mayGC, pollLoopHeaders, true)
+        var intervals: List<AllocInterval> = []
+        for (range in live.ranges) {
+            let ty = types[range.value]
+            intervals.push(AllocInterval(
+                range.value,
+                if (isFloatTy(ty)) { REG_CLASS_FLOAT } else { REG_CLASS_INT },
+                range.firstPos,
+                range.lastPos,
+                range.useCount,
+                range.crossesCall,
+                isManaged(ty) && range.crossesCollect,
+                0 - 1,
+                0 - 1
+            ))
+        }
+        let allocation = allocate(intervals, a64AllocDesc())
+        allocErrors = verifyAllocation(intervals, a64AllocDesc(), allocation)
+        for ((value, reg) in allocation.regOf) {
+            if (isFloatTy(types[value])) {
+                fregOf[value] = reg
+            } else {
+                regOf[value] = reg
+            }
+        }
+        savedRegs = allocation.savedRegs
+        saveBytes = a64AlignUp(8 * len(savedRegs), 16)
+    }
+    // The save area sits at the bottom of the frame, below every ordinary
+    // home, so growing `totalK` moves x28 down without moving a home.
+    let totalK = a64AlignUp(homes.used + saveBytes, 16)
+    A64Plan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals,
+        regOf, fregOf, savedRegs, saveBytes, allocErrors)
 }
 
 /// One local branch placeholder: the instruction offset and the block id it
@@ -310,7 +376,7 @@ class A64Emitter {
     /// they can never collide with a block id.
     var inlineLab: int
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, intrinsics: IntrinsicOptions) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, intrinsics: IntrinsicOptions, allocRegisters: bool) {
         this.m = m
         this.intrinsics = intrinsics
         this.fun = fun
@@ -321,8 +387,8 @@ class A64Emitter {
         this.mayGC = mayGC
         this.pollFree = pollFree
         this.spawnCapable = spawnCapable
-        this.plan = a64Analyze(m, fun, mayGC)
-        this.failed = false
+        this.plan = a64Analyze(m, fun, mayGC, spawnCapable && !pollFree.has(fun.symbol), allocRegisters)
+        this.failed = len(this.plan.allocErrors) > 0
         this.b = A64Buf()
         this.fixes = List<A64Fix>()
         this.starts = {0: 0}
@@ -332,6 +398,9 @@ class A64Emitter {
         this.loopHeads.remove(0)
         this.loopHeadsComputed = false
         this.inlineLab = 0
+        for (message in this.plan.allocErrors) {
+            this.diags.emit(Diagnostic.errorAt(Span(0, 0), "arm64: allocation: " + message))
+        }
     }
 
     fn fail(msg: string) {
@@ -477,19 +546,52 @@ class A64Emitter {
         }
     }
 
+    /// Load temp `t` into `reg`. A register home is a plain move; a byte stays
+    /// masked so its upper bits never leak into a branch test, matching the
+    /// zero-extension of `ldrb`.
     fn loadTmp(reg: int, w: int, t: int) {
+        if (this.plan.regOf.has(t)) {
+            let home = this.plan.regOf[t]
+            if (w == 8) {
+                this.b.uxtb(reg, home)
+            } else if (w == 32) {
+                this.b.movReg32(reg, home)
+            } else {
+                this.b.movReg(reg, home)
+            }
+            return
+        }
         this.loadHome(reg, w, this.kOfTemp(t))
     }
 
     fn storeTmp(t: int, reg: int, w: int) {
+        if (this.plan.regOf.has(t)) {
+            let home = this.plan.regOf[t]
+            if (w == 8) {
+                this.b.uxtb(home, reg)
+            } else if (w == 32) {
+                this.b.movReg32(home, reg)
+            } else {
+                this.b.movReg(home, reg)
+            }
+            return
+        }
         this.storeHome(this.kOfTemp(t), reg, w)
     }
 
     fn loadTmpFloat(dreg: int, t: int) {
+        if (this.plan.fregOf.has(t)) {
+            this.b.fmovDD(dreg, this.plan.fregOf[t])
+            return
+        }
         this.loadHomeFloat(dreg, this.kOfTemp(t))
     }
 
     fn storeTmpFloat(t: int, dreg: int) {
+        if (this.plan.fregOf.has(t)) {
+            this.b.fmovDD(this.plan.fregOf[t], dreg)
+            return
+        }
         this.storeHomeFloat(this.kOfTemp(t), dreg)
     }
 
@@ -690,12 +792,40 @@ class A64Emitter {
         }
     }
 
+    /// Save the callee-saved registers the allocator handed out. The save area
+    /// is the bottom of the frame, below every ordinary home, so x28 is its
+    /// base and every home keeps the offset it had before allocation.
+    fn saveCalleeRegs() {
+        var off = 0
+        for (reg in this.plan.savedRegs) {
+            if (a64SavedFloatRegister(reg)) {
+                this.b.strD(reg, 28, off)
+            } else {
+                this.b.strX(reg, 28, off)
+            }
+            off = off + 8
+        }
+    }
+
+    fn restoreCalleeRegs() {
+        var off = 0
+        for (reg in this.plan.savedRegs) {
+            if (a64SavedFloatRegister(reg)) {
+                this.b.ldrD(reg, 28, off)
+            } else {
+                this.b.ldrX(reg, 28, off)
+            }
+            off = off + 8
+        }
+    }
+
     fn prologue() {
         this.b.stpPre(29, 30, 31, 0 - 32)
         this.b.strX(28, 31, 16)
         this.b.addImm(29, 31, 0)
         this.subSp(this.plan.totalK)
         this.frameBase()
+        this.saveCalleeRegs()
         if (this.plan.shadowed) {
             this.frameAddr(16, this.plan.shadowBytes)
             let packed = shadowHeader(this.plan.totalK, this.plan.ncells)
@@ -2297,6 +2427,7 @@ class A64Emitter {
                     }
                     case none -> {}
                 }
+                this.restoreCalleeRegs()
                 this.b.addImm(31, 29, 0)
                 this.b.ldrX(28, 31, 16)
                 this.b.ldpPost(29, 30, 31, 32)
@@ -2396,7 +2527,16 @@ class A64Emitter {
 /// Lower a module for ARM64 Linux. The result uses the shared `ObjOut` shape,
 /// so `compiler.link.elf.elfObjForArm64` can write the object without knowing the
 /// instruction set.
+///
+/// `PKL_A64_REGALLOC=0` falls back to memory homes for temporaries. Register
+/// homes are the default; the switch is read once per module and exists as a
+/// rollback while the ARM64 adoption settles. `arm64LowerModuleExWith` lets
+/// tests exercise both placements in one process.
 fn arm64LowerModuleEx(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>) -> ObjOut? {
+    arm64LowerModuleExWith(m, diags, exports, sysEnvFlag("PKL_A64_REGALLOC") != 0)
+}
+
+fn arm64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>, allocRegisters: bool) -> ObjOut? {
     let om = optimizeModule(m)
     // The shared list fast paths run on the optimized module, before the plan
     // and the verifier see it. Switches are read once per module.
@@ -2411,22 +2551,22 @@ fn arm64LowerModuleEx(m: IrModule, diags: DiagnosticSink, exports: List<IrExport
     let pollFree = computePollFree(om)
     let spawnCapable = moduleCallsSpawn(om)
     var funcs = List<ObjFunc>()
-    var i = 0
-    while (i < len(om.funcs)) {
-        let e = A64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, intrinsics)
-        if (abiBytes.has(om.funcs[i].symbol)) {
-            e.abiByteParams = abiBytes[om.funcs[i].symbol]
+    var functionIndex = 0
+    while (functionIndex < len(om.funcs)) {
+        let emitter = A64Emitter(om, om.funcs[functionIndex], diags, mayGC, pollFree, spawnCapable, intrinsics, allocRegisters)
+        if (abiBytes.has(om.funcs[functionIndex].symbol)) {
+            emitter.abiByteParams = abiBytes[om.funcs[functionIndex].symbol]
         }
-        if (om.funcs[i].symbol == ENTRY_SYMBOL || om.funcs[i].symbol == LIB_SETUP_SYMBOL || abiExports.has(om.funcs[i].symbol)) {
-            e.abiEscapedCheck = true
+        if (om.funcs[functionIndex].symbol == ENTRY_SYMBOL || om.funcs[functionIndex].symbol == LIB_SETUP_SYMBOL || abiExports.has(om.funcs[functionIndex].symbol)) {
+            emitter.abiEscapedCheck = true
         }
-        match (e.emitFunc()) {
-            case some(xf) -> funcs.push(xf)
+        match (emitter.emitFunc()) {
+            case some(objectFunction) -> funcs.push(objectFunction)
             case none -> {
                 return none
             }
         }
-        i = i + 1
+        functionIndex = functionIndex + 1
     }
     ObjOut(funcs)
 }
