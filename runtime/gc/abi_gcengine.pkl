@@ -118,6 +118,13 @@ const DEFAULT_AUTO_COLLECT_THRESHOLD: int = 8388608
 /// set, not the absolute trigger, so a large live heap cannot make the next
 /// cycle fire before its own marking cost is amortised.
 const GC_INTERVAL_CAP: int = 2147483648
+/// Floor of the live-set memory bound. The managed arena never returns a chunk
+/// to the OS, so the process footprint is the highest heap it ever reached, and
+/// the garbage a cycle tolerates is chunk space the process may have to keep.
+/// Half the live set, floored here, bounds that growth at roughly 1.5x live for
+/// a small heap and scales with a large one. 128 MiB keeps a compiler-sized
+/// workload from paying for a cycle every few megabytes of allocation.
+const GC_INTERVAL_FLOOR: int = 134217728
 
 // ---------------------------------------------------------------- counters
 // The allocation-event seam (moved from `abi_raw`): bumped by the register
@@ -775,17 +782,17 @@ fn abiEngineRegister(objAddr: int) {
 /// The adaptive post-cycle target. The interval above the surviving live set is
 /// the largest of the default, one times the live set, twice the growth since
 /// the previous cycle, and twice the bytes actually allocated since the
-/// previous cycle, capped by `GC_INTERVAL_CAP`. The result is always
-/// `live + interval`, so the trigger can never sit below the heap it has to
-/// mark: a large live set gets proportionally more fresh allocation before the
-/// next cycle instead of collecting on a fixed byte budget.
+/// previous cycle, then bounded by `geIntervalBound` and `GC_INTERVAL_CAP`. The
+/// result is always `live + interval`, so the trigger can never sit below the
+/// heap it has to mark: a large live set gets proportionally more fresh
+/// allocation before the next cycle instead of collecting on a fixed byte
+/// budget.
 ///
 /// `previous` is the live figure at the previous cycle (0 on the first one) and
 /// `allocated` is the registration traffic since that cycle. The allocation
 /// term matters when the live set is small but the workload churns: doubling it
 /// makes the interval grow geometrically (8 MiB, 16, 32, ...) until a cycle's
 /// marking cost is amortised, instead of re-collecting at the floor forever.
-/// The cap bounds the garbage that can accumulate.
 fn geAdaptiveNext(live: int, previous: int, allocated: int) -> int {
     var interval = DEFAULT_AUTO_COLLECT_THRESHOLD
     if (live > interval) {
@@ -798,10 +805,28 @@ fn geAdaptiveNext(live: int, previous: int, allocated: int) -> int {
     if (allocated * 2 > interval) {
         interval = allocated * 2
     }
+    return live + geIntervalBound(live, interval)
+}
+
+/// Bound the garbage interval so a churning workload cannot keep extending the
+/// arena. Every byte of garbage a cycle tolerates is fresh chunk space the
+/// process may have to keep, because chunks are never returned to the OS, so
+/// the interval must stay proportional to the live set. Half the live set,
+/// floored at `GC_INTERVAL_FLOOR`, gives a compiler-sized heap a fixed 128 MiB
+/// of headroom and a large heap room to amortise marking. `GC_INTERVAL_CAP`
+/// still bounds the result for a very large live set.
+fn geIntervalBound(live: int, interval: int) -> int {
+    var bound = live / 2
+    if (bound < GC_INTERVAL_FLOOR) {
+        bound = GC_INTERVAL_FLOOR
+    }
+    if (interval > bound) {
+        interval = bound
+    }
     if (interval > GC_INTERVAL_CAP) {
         interval = GC_INTERVAL_CAP
     }
-    return live + interval
+    interval
 }
 
 /// Time feedback on top of the byte policy. Bytes alone cannot see how much a
@@ -813,9 +838,10 @@ fn geAdaptiveNext(live: int, previous: int, allocated: int) -> int {
 ///
 /// Target: at most one eighth of wall time inside the collector. When the last
 /// cycle exceeded that, grow the interval by the observed ratio (at least
-/// double, at most sixteen times, capped by `GC_INTERVAL_CAP`); when it stayed
-/// under, the byte policy's own target is cheap enough and is used as is, so
-/// the interval falls back after a heavy phase instead of staying inflated.
+/// double, at most sixteen times, then bounded by `geIntervalBound`); when it
+/// stayed under, the byte policy's own target is cheap enough and is used as
+/// is, so the interval falls back after a heavy phase instead of staying
+/// inflated.
 ///
 /// `mutatorNs` is 0 on the first cycle, when there is no previous cycle end to
 /// measure from; the byte policy answers then.
@@ -838,10 +864,7 @@ fn geTimeAdjusted(base: int, live: int, costNs: int, mutatorNs: int) -> int {
         ratio = 16
     }
     interval = interval * ratio
-    if (interval > GC_INTERVAL_CAP) {
-        interval = GC_INTERVAL_CAP
-    }
-    return live + interval
+    return live + geIntervalBound(live, interval)
 }
 
 /// A power-of-two capacity that holds `count` addresses at a load factor below

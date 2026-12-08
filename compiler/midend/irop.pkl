@@ -1,6 +1,7 @@
 module compiler.midend.irop
 
 import { Callee, IrBlock, IrFunc, IrInstr, IrModule, IrTerm, IrTy, IrConst, IrUnOp, IrBinOp } from compiler.midend.ir
+import { sysEnvFlag } from runtime.system.abi_sys
 
 // ---------------------------------------------------------------------------
 // IR optimisation, run before x64 lowering.
@@ -1077,24 +1078,83 @@ fn oCfgOf(f: IrFunc) -> OLicmCfg {
     c
 }
 
-/// Classic iterative dominator sets. Functions are small enough that the
-/// quadratic set representation is cheaper than building a postorder and
-/// immediate-dominator arrays, and it keeps the pass self-contained.
-fn oDomSets(f: IrFunc, c: OLicmCfg) -> Map<int, Map<int, bool>> {
-    var dom = Map<int, Map<int, bool>>()
-    for (b in f.blocks) {
-        var s = Map<int, bool>()
-        for (x in f.blocks) {
-            s[x.id] = true
-        }
-        dom[b.id] = s
+/// Words needed for one bitset over `count` block ids.
+fn oBitsWords(count: int) -> int {
+    (count + 63) >> 6
+}
+
+fn oBitsZero(count: int) -> List<int> {
+    var bits = List<int>()
+    let words = oBitsWords(count)
+    var wi = 0
+    while (wi < words) {
+        bits.push(0)
+        wi = wi + 1
     }
-    var entrySet = Map<int, bool>()
-    entrySet[f.entry] = true
-    dom[f.entry] = entrySet
+    bits
+}
+
+fn oBitsAll(count: int) -> List<int> {
+    var bits = List<int>()
+    let words = oBitsWords(count)
+    var wi = 0
+    while (wi < words) {
+        bits.push(-1)
+        wi = wi + 1
+    }
+    bits
+}
+
+fn oBitsCopy(src: List<int>) -> List<int> {
+    var bits = List<int>()
+    for (w in src) {
+        bits.push(w)
+    }
+    bits
+}
+
+fn oBitsEq(a: List<int>, b: List<int>) -> bool {
+    if (len(a) != len(b)) {
+        return false
+    }
+    var wi = 0
+    while (wi < len(a)) {
+        if (a[wi] != b[wi]) {
+            return false
+        }
+        wi = wi + 1
+    }
+    true
+}
+
+/// One bit per block, set when `who` dominates `target`. Block ids are dense
+/// within a function, so both bitsets and this query index directly.
+fn oDominates(dom: List<List<int>>, who: int, target: int) -> bool {
+    if (who < 0 || who >= len(dom)) {
+        return false
+    }
+    let word = dom[target][who >> 6]
+    (word & (1 << (who & 63))) != 0
+}
+
+/// Classic iterative dominator sets over dense bitsets. A function with B
+/// blocks needs B * B / 8 bytes here; the earlier map-of-maps form needed an
+/// entry per dominating pair per round, which dominated the compiler's own
+/// allocation on large functions once LICM ran a few rounds over them.
+fn oDomSets(f: IrFunc, c: OLicmCfg) -> List<List<int>> {
+    let count = len(f.blocks)
+    var dom = List<List<int>>()
+    var bi = 0
+    while (bi < count) {
+        dom.push(oBitsAll(count))
+        bi = bi + 1
+    }
+    var entryBits = oBitsZero(count)
+    entryBits[f.entry >> 6] = 1 << (f.entry & 63)
+    dom[f.entry] = entryBits
     var changed = true
     var rounds = 0
-    let cap = len(f.blocks) * 4 + 16
+    let cap = count * 4 + 16
     while (changed && rounds < cap) {
         changed = false
         for (b in f.blocks) {
@@ -1102,41 +1162,25 @@ fn oDomSets(f: IrFunc, c: OLicmCfg) -> Map<int, Map<int, bool>> {
                 continue
             }
             let ps = c.pred[b.id]
-            var s = Map<int, bool>()
+            var bits = oBitsZero(count)
             if (len(ps) == 0) {
-                s[b.id] = true
+                bits[b.id >> 6] = 1 << (b.id & 63)
             } else {
-                let first = dom[ps[0]]
-                for (k in first.keys()) {
-                    s[k] = first[k]
-                }
+                bits = oBitsCopy(dom[ps[0]])
                 var pi = 1
                 while (pi < len(ps)) {
-                    let dp = dom[ps[pi]]
-                    var drop = List<int>()
-                    for (k in s.keys()) {
-                        if (!dp.has(k)) {
-                            drop.push(k)
-                        }
-                    }
-                    for (k in drop) {
-                        s.remove(k)
+                    let other = dom[ps[pi]]
+                    var wi = 0
+                    while (wi < len(bits)) {
+                        bits[wi] = bits[wi] & other[wi]
+                        wi = wi + 1
                     }
                     pi = pi + 1
                 }
-                s[b.id] = true
+                bits[b.id >> 6] = bits[b.id >> 6] | (1 << (b.id & 63))
             }
-            let old = dom[b.id]
-            var same = len(old) == len(s)
-            if (same) {
-                for (k in s.keys()) {
-                    if (!old.has(k)) {
-                        same = false
-                    }
-                }
-            }
-            if (!same) {
-                dom[b.id] = s
+            if (!oBitsEq(bits, dom[b.id])) {
+                dom[b.id] = bits
                 changed = true
             }
         }
@@ -1285,7 +1329,7 @@ fn oLicmOnce(f: IrFunc, types: Map<int, IrTy>, addrs: OAddrs) -> bool {
     var latches = Map<int, List<int>>()
     for (b in f.blocks) {
         for (s in cfg.succ[b.id]) {
-            if (dom[b.id].has(s)) {
+            if (oDominates(dom, s, b.id)) {
                 if (!latches.has(s)) {
                     latches[s] = List<int>()
                 }
@@ -2540,6 +2584,1330 @@ fn optimizeModule(m: IrModule) -> IrModule {
         while (fi < len(m.funcs)) {
             optimizeFunc(m, m.funcs[fi], fi)
             fi = fi + 1
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Integer ranges and the bounds fold
+//
+// The intrinsic expander gives every indexed list access a two-compare guard:
+// `0 <= index && index < length`. The lower half is redundant when the index
+// is a loop counter that only climbs from zero and every path through the
+// latch preserves that, so this pass proves what it can and leaves the guard
+// alone otherwise. It runs after the expander and solves integer ranges over
+// slots with a forward dataflow fixpoint. A branch edge narrows the slot its
+// condition tested, so the true edge of `counter < limit` caps the counter at
+// `limit - 1`; the increment then stays inside i64 and the next iteration
+// still starts above zero.
+//
+// The domain is a signed 64-bit interval. PickleScript integer arithmetic
+// wraps, so an operation whose mathematical result leaves i64 widens to the
+// full interval instead of pretending the overflow cannot happen. Every entry
+// starts at the full range because a path can reach a block before any store.
+// ---------------------------------------------------------------------------
+
+class ORange {
+    var low: int
+    var high: int
+
+    constructor(low: int, high: int) {
+        this.low = low
+        this.high = high
+    }
+}
+
+fn oRangeMin() -> int {
+    oI64Min()
+}
+
+fn oRangeMax() -> int {
+    0x7FFFFFFFFFFFFFFF
+}
+
+fn oRangeEmpty() -> ORange {
+    ORange(1, 0)
+}
+
+fn oRangeFull() -> ORange {
+    ORange(oRangeMin(), oRangeMax())
+}
+
+fn oRangeConst(value: int) -> ORange {
+    ORange(value, value)
+}
+
+fn oRangeIsEmpty(r: ORange) -> bool {
+    r.low > r.high
+}
+
+fn oRangeIsFull(r: ORange) -> bool {
+    r.low == oRangeMin() && r.high == oRangeMax()
+}
+
+fn oRangeIsConst(r: ORange) -> bool {
+    r.low == r.high
+}
+
+fn oRangeIsZero(r: ORange) -> bool {
+    r.low == 0 && r.high == 0
+}
+
+fn oRangeIsOne(r: ORange) -> bool {
+    r.low == 1 && r.high == 1
+}
+
+fn oRangeFitsBool(r: ORange) -> bool {
+    !oRangeIsEmpty(r) && r.low >= 0 && r.high <= 1
+}
+
+fn oRangeEquals(left: ORange, right: ORange) -> bool {
+    left.low == right.low && left.high == right.high
+}
+
+fn oRangeHull(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left)) {
+        return right
+    }
+    if (oRangeIsEmpty(right)) {
+        return left
+    }
+    var low = left.low
+    if (right.low < low) {
+        low = right.low
+    }
+    var high = left.high
+    if (right.high > high) {
+        high = right.high
+    }
+    ORange(low, high)
+}
+
+fn oRangeCopyMap(ranges: Map<int, ORange>) -> Map<int, ORange> {
+    var out = Map<int, ORange>()
+    for (key in ranges.keys()) {
+        out[key] = ranges[key]
+    }
+    out
+}
+
+fn oRangeValue(temps: Map<int, ORange>, value: int) -> ORange {
+    if (temps.has(value)) {
+        return temps[value]
+    }
+    oRangeFull()
+}
+
+fn oRangeSlot(slots: Map<int, ORange>, slot: int) -> ORange {
+    if (slots.has(slot)) {
+        return slots[slot]
+    }
+    oRangeFull()
+}
+
+/// True when `a + b` would leave the signed 64-bit interval and wrap.
+fn oAddWraps(a: int, b: int) -> bool {
+    if (b > 0) {
+        return a > oRangeMax() - b
+    }
+    if (b < 0) {
+        return a < oRangeMin() - b
+    }
+    false
+}
+
+fn oSubWraps(a: int, b: int) -> bool {
+    if (b > 0) {
+        return a < oRangeMin() + b
+    }
+    if (b < 0) {
+        return a > oRangeMax() + b
+    }
+    false
+}
+
+fn oMulWraps(a: int, b: int) -> bool {
+    if (a == 0 || b == 0) {
+        return false
+    }
+    if (a == oRangeMin() || b == oRangeMin()) {
+        return true
+    }
+    if (a > 0) {
+        if (b > 0) {
+            return a > oRangeMax() / b
+        }
+        return b < oRangeMin() / a
+    }
+    if (b > 0) {
+        return a < oRangeMin() / b
+    }
+    a < oRangeMax() / b
+}
+
+fn oRangeAdd(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (oAddWraps(left.low, right.low) || oAddWraps(left.high, right.high)) {
+        return oRangeFull()
+    }
+    ORange(left.low + right.low, left.high + right.high)
+}
+
+fn oRangeSub(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (oSubWraps(left.low, right.high) || oSubWraps(left.high, right.low)) {
+        return oRangeFull()
+    }
+    ORange(left.low - right.high, left.high - right.low)
+}
+
+fn oRangeMul(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (oMulWraps(left.low, right.low) || oMulWraps(left.low, right.high)
+        || oMulWraps(left.high, right.low) || oMulWraps(left.high, right.high)) {
+        return oRangeFull()
+    }
+    let first = left.low * right.low
+    let second = left.low * right.high
+    let third = left.high * right.low
+    let fourth = left.high * right.high
+    var low = first
+    if (second < low) {
+        low = second
+    }
+    if (third < low) {
+        low = third
+    }
+    if (fourth < low) {
+        low = fourth
+    }
+    var high = first
+    if (second > high) {
+        high = second
+    }
+    if (third > high) {
+        high = third
+    }
+    if (fourth > high) {
+        high = fourth
+    }
+    ORange(low, high)
+}
+
+fn oRangeNeg(value: ORange) -> ORange {
+    if (oRangeIsEmpty(value)) {
+        return oRangeEmpty()
+    }
+    if (value.low == oRangeMin()) {
+        return oRangeFull()
+    }
+    ORange(0 - value.high, 0 - value.low)
+}
+
+fn oRangeBitAnd(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (left.low >= 0) {
+        var high = left.high
+        if (right.low >= 0 && right.high < high) {
+            high = right.high
+        }
+        return ORange(0, high)
+    }
+    if (right.low >= 0) {
+        return ORange(0, right.high)
+    }
+    oRangeFull()
+}
+
+fn oRangeBitOr(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (left.low >= 0 && right.low >= 0) {
+        var low = left.low
+        if (right.low > low) {
+            low = right.low
+        }
+        return ORange(low, oRangeMax())
+    }
+    oRangeFull()
+}
+
+fn oRangeBitXor(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (left.low >= 0 && right.low >= 0) {
+        return ORange(0, oRangeMax())
+    }
+    oRangeFull()
+}
+
+fn oRangeShl(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (!oRangeIsConst(right)) {
+        return oRangeFull()
+    }
+    let shift = right.low
+    if (shift < 0 || shift > 63 || left.low < 0) {
+        return oRangeFull()
+    }
+    if (left.high > (oRangeMax() >> shift)) {
+        return oRangeFull()
+    }
+    ORange(left.low << shift, left.high << shift)
+}
+
+fn oRangeShr(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (!oRangeIsConst(right)) {
+        return oRangeFull()
+    }
+    let shift = right.low
+    if (shift < 0 || shift > 63) {
+        return oRangeFull()
+    }
+    ORange(left.low >> shift, left.high >> shift)
+}
+
+fn oRangeDiv(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (!oRangeIsConst(right)) {
+        return oRangeFull()
+    }
+    let divisor = right.low
+    if (divisor <= 0 || left.low < 0) {
+        return oRangeFull()
+    }
+    ORange(0, left.high / divisor)
+}
+
+fn oRangeMod(left: ORange, right: ORange) -> ORange {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return oRangeEmpty()
+    }
+    if (!oRangeIsConst(right)) {
+        return oRangeFull()
+    }
+    let divisor = right.low
+    if (divisor <= 0 || left.low < 0) {
+        return oRangeFull()
+    }
+    ORange(0, divisor - 1)
+}
+
+fn oRangeBin(op: IrBinOp, left: ORange, right: ORange) -> ORange {
+    match (op) {
+        case IrBinOp.Add -> oRangeAdd(left, right)
+        case IrBinOp.Sub -> oRangeSub(left, right)
+        case IrBinOp.Mul -> oRangeMul(left, right)
+        case IrBinOp.Div -> oRangeDiv(left, right)
+        case IrBinOp.Mod -> oRangeMod(left, right)
+        case IrBinOp.Shl -> oRangeShl(left, right)
+        case IrBinOp.Shr -> oRangeShr(left, right)
+        case IrBinOp.BitAnd -> oRangeBitAnd(left, right)
+        case IrBinOp.BitOr -> oRangeBitOr(left, right)
+        case IrBinOp.BitXor -> oRangeBitXor(left, right)
+        case IrBinOp.Eq -> ORange(0, 1)
+        case IrBinOp.Ne -> ORange(0, 1)
+        case IrBinOp.Lt -> ORange(0, 1)
+        case IrBinOp.Le -> ORange(0, 1)
+        case IrBinOp.Gt -> ORange(0, 1)
+        case IrBinOp.Ge -> ORange(0, 1)
+    }
+}
+
+fn oIsCompareOp(op: IrBinOp) -> bool {
+    match (op) {
+        case IrBinOp.Eq -> true
+        case IrBinOp.Ne -> true
+        case IrBinOp.Lt -> true
+        case IrBinOp.Le -> true
+        case IrBinOp.Gt -> true
+        case IrBinOp.Ge -> true
+        case _ -> false
+    }
+}
+
+/// 1 when the comparison is always true, 0 when always false, -1 when the
+/// ranges leave both answers open.
+fn oCompareTruth(op: IrBinOp, left: ORange, right: ORange) -> int {
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return -1
+    }
+    match (op) {
+        case IrBinOp.Lt -> {
+            if (left.high < right.low) {
+                return 1
+            }
+            if (left.low >= right.high) {
+                return 0
+            }
+            -1
+        }
+        case IrBinOp.Le -> {
+            if (left.high <= right.low) {
+                return 1
+            }
+            if (left.low > right.high) {
+                return 0
+            }
+            -1
+        }
+        case IrBinOp.Gt -> {
+            if (left.low > right.high) {
+                return 1
+            }
+            if (left.high <= right.low) {
+                return 0
+            }
+            -1
+        }
+        case IrBinOp.Ge -> {
+            if (left.low >= right.high) {
+                return 1
+            }
+            if (left.high < right.low) {
+                return 0
+            }
+            -1
+        }
+        case IrBinOp.Eq -> {
+            if (oRangeIsConst(left) && oRangeIsConst(right)) {
+                if (left.low == right.low) {
+                    return 1
+                }
+                return 0
+            }
+            if (left.high < right.low || right.high < left.low) {
+                return 0
+            }
+            -1
+        }
+        case IrBinOp.Ne -> {
+            let same = oCompareTruth(IrBinOp.Eq, left, right)
+            if (same == 1) {
+                return 0
+            }
+            if (same == 0) {
+                return 1
+            }
+            -1
+        }
+        case _ -> -1
+    }
+}
+
+class ORangeFact {
+    var op: IrBinOp
+    var left: int
+    var right: int
+
+    constructor(op: IrBinOp, left: int, right: int) {
+        this.op = op
+        this.left = left
+        this.right = right
+    }
+}
+
+class ORangeState {
+    var slots: Map<int, ORange>
+    var temps: Map<int, ORange>
+    var slotValue: Map<int, int>
+    var facts: Map<int, ORangeFact>
+    var addressed: Map<int, bool>
+    var tracked: Map<int, bool>
+
+    constructor(slots: Map<int, ORange>, temps: Map<int, ORange>, addressed: Map<int, bool>, tracked: Map<int, bool>) {
+        this.slots = oRangeCopyMap(slots)
+        this.temps = oRangeCopyMap(temps)
+        this.slotValue = Map<int, int>()
+        this.facts = Map<int, ORangeFact>()
+        this.addressed = addressed
+        this.tracked = tracked
+    }
+}
+
+/// Per-block entry state for the fixpoint: slot ranges and the ranges of temps
+/// defined before the block. Temps are only carried across a single-predecessor
+/// edge, where the predecessor dominates the successor and the value cannot
+/// have been replaced on another path.
+class ORangeFlow {
+    var slots: Map<int, Map<int, ORange>>
+    var temps: Map<int, Map<int, ORange>>
+
+    constructor() {
+        this.slots = Map<int, Map<int, ORange>>()
+        this.temps = Map<int, Map<int, ORange>>()
+    }
+}
+
+fn oRangeMarkUse(used: Map<int, bool>, value: int) {
+    used[value] = true
+}
+
+fn oRangeNoteUses(ins: IrInstr, used: Map<int, bool>) {
+    match (ins) {
+        case IrInstr.Const(dst, c) -> oUnit()
+        case IrInstr.UnOp(dst, op, value) -> oRangeMarkUse(used, value)
+        case IrInstr.BinOp(dst, op, left, right) -> {
+            oRangeMarkUse(used, left)
+            oRangeMarkUse(used, right)
+        }
+        case IrInstr.Copy(dst, value) -> oRangeMarkUse(used, value)
+        case IrInstr.Itof(dst, value) -> oRangeMarkUse(used, value)
+        case IrInstr.Ftoi(dst, value) -> oRangeMarkUse(used, value)
+        case IrInstr.Chartoi(dst, value) -> oRangeMarkUse(used, value)
+        case IrInstr.Itochar(dst, value) -> oRangeMarkUse(used, value)
+        case IrInstr.LoadSlot(dst, slot) -> oUnit()
+        case IrInstr.StoreSlot(slot, value) -> oRangeMarkUse(used, value)
+        case IrInstr.LocalAddr(dst, slot) -> oUnit()
+        case IrInstr.LoadRaw(dst, addr, ty) -> oRangeMarkUse(used, addr)
+        case IrInstr.StoreRaw(addr, value, ty) -> {
+            oRangeMarkUse(used, addr)
+            oRangeMarkUse(used, value)
+        }
+        case IrInstr.GlobalAddr(dst, id) -> oUnit()
+        case IrInstr.LoadGlobal(dst, id, ty) -> oUnit()
+        case IrInstr.StoreGlobal(id, value, ty) -> oRangeMarkUse(used, value)
+        case IrInstr.Call(dst, callee, args) -> {
+            for (arg in args) {
+                oRangeMarkUse(used, arg)
+            }
+            oUnit()
+        }
+        case IrInstr.CallInd(dst, fnAddr, params, ret, args) -> {
+            oRangeMarkUse(used, fnAddr)
+            for (arg in args) {
+                oRangeMarkUse(used, arg)
+            }
+            oUnit()
+        }
+    }
+}
+
+fn oRangeNoteTermUses(term: IrTerm, used: Map<int, bool>) {
+    match (term) {
+        case IrTerm.Branch(target) -> oUnit()
+        case IrTerm.BranchIf(cond, thenV, elseV) -> oRangeMarkUse(used, cond)
+        case IrTerm.Return(value) -> {
+            if (let some(v) = value) {
+                oRangeMarkUse(used, v)
+            }
+            oUnit()
+        }
+        case IrTerm.Unreachable -> oUnit()
+    }
+}
+
+fn oRangeBlockUses(f: IrFunc) -> Map<int, Map<int, bool>> {
+    var out = Map<int, Map<int, bool>>()
+    for (block in f.blocks) {
+        var used = Map<int, bool>()
+        for (ins in block.instrs) {
+            oRangeNoteUses(ins, used)
+        }
+        oRangeNoteTermUses(block.term, used)
+        out[block.id] = used
+    }
+    out
+}
+
+fn oRangeInvalidateAddressed(st: ORangeState) {
+    for (slot in st.addressed.keys()) {
+        if (st.tracked.has(slot)) {
+            st.slots[slot] = oRangeFull()
+            st.slotValue.remove(slot)
+        }
+    }
+}
+
+fn oRangeIsIntTemp(types: Map<int, IrTy>, temp: int) -> bool {
+    types.has(temp) && types[temp] == IrTy.Int
+}
+
+/// Apply one instruction to the state. A store records the range a later load
+/// in the same block sees, and a load records which temp currently represents
+/// the slot so a branch edge can narrow the slot it tested.
+fn oRangeStep(f: IrFunc, st: ORangeState, ins: IrInstr, types: Map<int, IrTy>) {
+    match (ins) {
+        case IrInstr.Const(dst, constant) -> {
+            match (constant) {
+                case IrConst.Int(value) -> {
+                    if (oRangeIsIntTemp(types, dst)) {
+                        st.temps[dst] = oRangeConst(value)
+                    }
+                }
+                case IrConst.Bool(flag) -> {
+                    if (flag) {
+                        st.temps[dst] = oRangeConst(1)
+                    } else {
+                        st.temps[dst] = oRangeConst(0)
+                    }
+                }
+                case _ -> {}
+            }
+            oUnit()
+        }
+        case IrInstr.Copy(dst, value) -> {
+            if (oRangeIsIntTemp(types, dst)) {
+                st.temps[dst] = oRangeValue(st.temps, value)
+            }
+            oUnit()
+        }
+        case IrInstr.UnOp(dst, op, value) -> {
+            if (op == IrUnOp.Neg && oRangeIsIntTemp(types, dst)) {
+                st.temps[dst] = oRangeNeg(oRangeValue(st.temps, value))
+            } else if (op == IrUnOp.Not) {
+                st.temps[dst] = ORange(0, 1)
+            }
+            oUnit()
+        }
+        case IrInstr.BinOp(dst, op, left, right) -> {
+            if (oIsCompareOp(op)) {
+                st.temps[dst] = ORange(0, 1)
+                if (oRangeIsIntTemp(types, left) && oRangeIsIntTemp(types, right)) {
+                    st.facts[dst] = ORangeFact(op, left, right)
+                }
+            } else if (oRangeIsIntTemp(types, dst)) {
+                st.temps[dst] = oRangeBin(op, oRangeValue(st.temps, left), oRangeValue(st.temps, right))
+            }
+            oUnit()
+        }
+        case IrInstr.Chartoi(dst, value) -> {
+            if (oRangeIsIntTemp(types, dst)) {
+                st.temps[dst] = ORange(0, 0xFFFFFFFF)
+            }
+            oUnit()
+        }
+        case IrInstr.LoadSlot(dst, slot) -> {
+            var range = oRangeFull()
+            if (slot >= 0 && slot < len(f.slots)) {
+                if (f.slots[slot] == IrTy.Bool) {
+                    range = ORange(0, 1)
+                } else if (f.slots[slot] == IrTy.Int) {
+                    range = oRangeSlot(st.slots, slot)
+                    if (!st.addressed.has(slot) && st.tracked.has(slot)) {
+                        st.slotValue[slot] = dst
+                    }
+                }
+            }
+            st.temps[dst] = range
+            oUnit()
+        }
+        case IrInstr.StoreSlot(slot, value) -> {
+            if (st.tracked.has(slot)) {
+                st.slots[slot] = oRangeValue(st.temps, value)
+                st.slotValue[slot] = value
+            }
+            oUnit()
+        }
+        case IrInstr.LocalAddr(dst, slot) -> {
+            if (st.tracked.has(slot)) {
+                st.slots[slot] = oRangeFull()
+                st.slotValue.remove(slot)
+            }
+            oUnit()
+        }
+        case IrInstr.Call(dst, callee, args) -> {
+            oRangeInvalidateAddressed(st)
+        }
+        case IrInstr.CallInd(dst, fnAddr, params, ret, args) -> {
+            oRangeInvalidateAddressed(st)
+        }
+        case IrInstr.StoreRaw(addr, value, ty) -> {
+            oRangeInvalidateAddressed(st)
+        }
+        case _ -> {}
+    }
+}
+
+fn oRangeNarrowSlot(st: ORangeState, slots: Map<int, ORange>, value: int, low: int, high: int) {
+    for (slot in st.slotValue.keys()) {
+        if (st.slotValue[slot] == value) {
+            let current = oRangeSlot(slots, slot)
+            if (oRangeIsEmpty(current)) {
+                continue
+            }
+            var narrowedLow = current.low
+            if (low > narrowedLow) {
+                narrowedLow = low
+            }
+            var narrowedHigh = current.high
+            if (high < narrowedHigh) {
+                narrowedHigh = high
+            }
+            slots[slot] = ORange(narrowedLow, narrowedHigh)
+        }
+    }
+}
+
+fn oRangeNarrowTemp(temps: Map<int, ORange>, value: int, low: int, high: int) {
+    let current = oRangeValue(temps, value)
+    if (oRangeIsEmpty(current)) {
+        return
+    }
+    var narrowedLow = current.low
+    if (low > narrowedLow) {
+        narrowedLow = low
+    }
+    var narrowedHigh = current.high
+    if (high < narrowedHigh) {
+        narrowedHigh = high
+    }
+    temps[value] = ORange(narrowedLow, narrowedHigh)
+}
+
+fn oRangeNarrowValue(st: ORangeState, slots: Map<int, ORange>, temps: Map<int, ORange>, value: int, low: int, high: int) {
+    oRangeNarrowSlot(st, slots, value, low, high)
+    oRangeNarrowTemp(temps, value, low, high)
+}
+
+/// Narrow the slot and the temp the branch compared. A guard block can test a
+/// temp its predecessor loaded, so the edge fact has to travel on the temp as
+/// well as through the slot. Only the true edge is narrowed: it is the half the
+/// guard fold depends on, and the false edge would need the opposite
+/// inequalities for no gain here.
+fn oRangeNarrowFact(st: ORangeState, slots: Map<int, ORange>, temps: Map<int, ORange>, fact: ORangeFact) {
+    let left = oRangeValue(st.temps, fact.left)
+    let right = oRangeValue(st.temps, fact.right)
+    if (oRangeIsEmpty(left) || oRangeIsEmpty(right)) {
+        return
+    }
+    match (fact.op) {
+        case IrBinOp.Lt -> {
+            if (right.high > oRangeMin()) {
+                oRangeNarrowValue(st, slots, temps, fact.left, oRangeMin(), right.high - 1)
+            }
+            if (left.low < oRangeMax()) {
+                oRangeNarrowValue(st, slots, temps, fact.right, left.low + 1, oRangeMax())
+            }
+        }
+        case IrBinOp.Le -> {
+            oRangeNarrowValue(st, slots, temps, fact.left, oRangeMin(), right.high)
+            oRangeNarrowValue(st, slots, temps, fact.right, left.low, oRangeMax())
+        }
+        case IrBinOp.Gt -> {
+            if (left.high > oRangeMin()) {
+                oRangeNarrowValue(st, slots, temps, fact.right, oRangeMin(), left.high - 1)
+            }
+            if (right.low < oRangeMax()) {
+                oRangeNarrowValue(st, slots, temps, fact.left, right.low + 1, oRangeMax())
+            }
+        }
+        case IrBinOp.Ge -> {
+            oRangeNarrowValue(st, slots, temps, fact.right, oRangeMin(), left.high)
+            oRangeNarrowValue(st, slots, temps, fact.left, right.low, oRangeMax())
+        }
+        case IrBinOp.Eq -> {
+            var overlapLow = left.low
+            if (right.low > overlapLow) {
+                overlapLow = right.low
+            }
+            var overlapHigh = left.high
+            if (right.high < overlapHigh) {
+                overlapHigh = right.high
+            }
+            oRangeNarrowValue(st, slots, temps, fact.left, overlapLow, overlapHigh)
+            oRangeNarrowValue(st, slots, temps, fact.right, overlapLow, overlapHigh)
+        }
+        case _ -> {}
+    }
+}
+
+class ORangeEdge {
+    var slots: Map<int, ORange>
+    var temps: Map<int, ORange>
+
+    constructor(slots: Map<int, ORange>, temps: Map<int, ORange>) {
+        this.slots = slots
+        this.temps = temps
+    }
+}
+
+fn oRangeEdge(st: ORangeState, term: IrTerm, followsTrue: bool) -> ORangeEdge {
+    let slots = oRangeCopyMap(st.slots)
+    let temps = oRangeCopyMap(st.temps)
+    if (followsTrue) {
+        match (term) {
+            case IrTerm.BranchIf(cond, thenId, elseId) -> {
+                if (thenId != elseId && st.facts.has(cond)) {
+                    oRangeNarrowFact(st, slots, temps, st.facts[cond])
+                }
+            }
+            case _ -> {}
+        }
+    }
+    ORangeEdge(slots, temps)
+}
+
+fn oRangeFollowsTrue(term: IrTerm, succ: int) -> bool {
+    match (term) {
+        case IrTerm.BranchIf(cond, thenId, elseId) -> thenId != elseId && succ == thenId
+        case _ -> false
+    }
+}
+
+fn oRangeJoinMaps(old: Map<int, ORange>, fresh: Map<int, ORange>) -> Map<int, ORange> {
+    var out = oRangeCopyMap(old)
+    for (slot in fresh.keys()) {
+        if (out.has(slot)) {
+            out[slot] = oRangeHull(out[slot], fresh[slot])
+        } else {
+            out[slot] = fresh[slot]
+        }
+    }
+    out
+}
+
+/// Widen only the bound that moved. A counter that climbs without a limit gets
+/// `high = i64::MAX`, which is still precise enough for a `>= 0` proof, unlike
+/// collapsing the whole interval.
+fn oRangeWidenState(old: Map<int, ORange>, fresh: Map<int, ORange>) -> Map<int, ORange> {
+    var out = Map<int, ORange>()
+    for (slot in fresh.keys()) {
+        let after = fresh[slot]
+        if (old.has(slot)) {
+            let before = old[slot]
+            var low = after.low
+            if (after.low < before.low) {
+                low = oRangeMin()
+            }
+            var high = after.high
+            if (after.high > before.high) {
+                high = oRangeMax()
+            }
+            out[slot] = ORange(low, high)
+        } else {
+            out[slot] = after
+        }
+    }
+    out
+}
+
+fn oRangeMapsEqual(left: Map<int, ORange>, right: Map<int, ORange>) -> bool {
+    if (len(left) != len(right)) {
+        return false
+    }
+    for (slot in left.keys()) {
+        if (!right.has(slot)) {
+            return false
+        }
+        if (!oRangeEquals(left[slot], right[slot])) {
+            return false
+        }
+    }
+    true
+}
+
+/// A block needs a widening join only when it closes a cycle. The depth-first
+/// walk marks every edge into a block still on the stack, which is the back
+/// edge set for a reducible or irreducible graph alike, and widening at those
+/// targets is enough to settle every loop.
+fn oRangeLoopHeaders(f: IrFunc, cfg: OLicmCfg) -> Map<int, bool> {
+    var headers = Map<int, bool>()
+    var color = Map<int, int>()
+    var stack = List<int>()
+    for (b in f.blocks) {
+        if (color.has(b.id)) {
+            continue
+        }
+        stack.push(b.id)
+        color[b.id] = 1
+        while (len(stack) > 0) {
+            let node = stack[len(stack) - 1]
+            var descended = false
+            for (succ in cfg.succ[node]) {
+                if (!color.has(succ)) {
+                    color[succ] = 1
+                    stack.push(succ)
+                    descended = true
+                    break
+                }
+                if (color[succ] == 1) {
+                    headers[succ] = true
+                }
+            }
+            if (!descended) {
+                color[node] = 2
+                stack.pop()
+            }
+        }
+    }
+    headers
+}
+
+/// Slots whose range can change an outcome: a load of the slot reaches an
+/// operand of a compare. Everything else gets no entry at all, and a missing
+/// entry reads as the full range, so the analysis keeps its precision where a
+/// fold is possible while the per-block state stays a handful of slots instead
+/// of every slot the function owns.
+///
+/// The closure walks definitions backwards until it settles. Temps are single
+/// assignment, so the chain is short; a function that does not settle within
+/// the round cap falls back to tracking every slot, which is sound and simply
+/// costs what the pass cost before the filter.
+fn oRangeTrackedSlots(f: IrFunc) -> Map<int, bool> {
+    var wanted = Map<int, bool>()
+    for (block in f.blocks) {
+        for (ins in block.instrs) {
+            match (ins) {
+                case IrInstr.BinOp(dst, op, left, right) -> {
+                    if (oIsCompareOp(op)) {
+                        wanted[left] = true
+                        wanted[right] = true
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    var tracked = Map<int, bool>()
+    var changed = true
+    var rounds = 0
+    while (changed && rounds < 16) {
+        changed = false
+        rounds = rounds + 1
+        for (block in f.blocks) {
+            for (ins in block.instrs) {
+                match (ins) {
+                    case IrInstr.UnOp(dst, op, value) -> {
+                        if (wanted.has(dst) && !wanted.has(value)) {
+                            wanted[value] = true
+                            changed = true
+                        }
+                    }
+                    case IrInstr.BinOp(dst, op, left, right) -> {
+                        if (wanted.has(dst)) {
+                            if (!wanted.has(left)) {
+                                wanted[left] = true
+                                changed = true
+                            }
+                            if (!wanted.has(right)) {
+                                wanted[right] = true
+                                changed = true
+                            }
+                        }
+                    }
+                    case IrInstr.Copy(dst, value) -> {
+                        if (wanted.has(dst) && !wanted.has(value)) {
+                            wanted[value] = true
+                            changed = true
+                        }
+                    }
+                    case IrInstr.Itof(dst, value) -> {
+                        if (wanted.has(dst) && !wanted.has(value)) {
+                            wanted[value] = true
+                            changed = true
+                        }
+                    }
+                    case IrInstr.Ftoi(dst, value) -> {
+                        if (wanted.has(dst) && !wanted.has(value)) {
+                            wanted[value] = true
+                            changed = true
+                        }
+                    }
+                    case IrInstr.Chartoi(dst, value) -> {
+                        if (wanted.has(dst) && !wanted.has(value)) {
+                            wanted[value] = true
+                            changed = true
+                        }
+                    }
+                    case IrInstr.Itochar(dst, value) -> {
+                        if (wanted.has(dst) && !wanted.has(value)) {
+                            wanted[value] = true
+                            changed = true
+                        }
+                    }
+                    case IrInstr.LoadSlot(dst, slot) -> {
+                        if (wanted.has(dst)) {
+                            tracked[slot] = true
+                        }
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+    }
+    if (changed) {
+        var all = Map<int, bool>()
+        var slotIndex = 0
+        while (slotIndex < len(f.slots)) {
+            all[slotIndex] = true
+            slotIndex = slotIndex + 1
+        }
+        return all
+    }
+    tracked
+}
+
+/// Forward fixpoint: the entry state of each block is the join of the refined
+/// exit states of its predecessors. `visits` turns the join into a widening
+/// join after a few rounds so a loop header with an unconstrained counter
+/// settles instead of walking one integer at a time.
+fn oRangeAnalyze(f: IrFunc, addrs: OAddrs, types: Map<int, IrTy>) -> ORangeFlow {
+    var flow = ORangeFlow()
+    if (len(f.blocks) == 0) {
+        return flow
+    }
+    let tracked = oRangeTrackedSlots(f)
+    var seed = Map<int, ORange>()
+    var slotIndex = 0
+    while (slotIndex < len(f.slots)) {
+        if (tracked.has(slotIndex)) {
+            if (f.slots[slotIndex] == IrTy.Bool) {
+                seed[slotIndex] = ORange(0, 1)
+            } else {
+                seed[slotIndex] = oRangeFull()
+            }
+        }
+        slotIndex = slotIndex + 1
+    }
+    for (slot in addrs.taken.keys()) {
+        seed[slot] = oRangeFull()
+    }
+    flow.slots[f.entry] = seed
+    flow.temps[f.entry] = Map<int, ORange>()
+    let cfg = oCfgOf(f)
+    let headers = oRangeLoopHeaders(f, cfg)
+    let blockUses = oRangeBlockUses(f)
+    var visits = Map<int, int>()
+    var queued = Map<int, bool>()
+    var work = List<int>()
+    work.push(f.entry)
+    queued[f.entry] = true
+    var guard = 0
+    while (len(work) > 0 && guard < 100000) {
+        guard = guard + 1
+        let blockId = work.pop()
+        queued.remove(blockId)
+        if (!flow.slots.has(blockId)) {
+            continue
+        }
+        let block = f.blocks[blockId]
+        var entryTemps = Map<int, ORange>()
+        if (flow.temps.has(blockId)) {
+            entryTemps = flow.temps[blockId]
+        }
+        let st = ORangeState(flow.slots[blockId], entryTemps, addrs.taken, tracked)
+        for (ins in block.instrs) {
+            oRangeStep(f, st, ins, types)
+        }
+        for (succ in cfg.succ[blockId]) {
+            let edge = oRangeEdge(st, block.term, oRangeFollowsTrue(block.term, succ))
+            var fresh = edge.slots
+            if (flow.slots.has(succ)) {
+                fresh = oRangeJoinMaps(flow.slots[succ], edge.slots)
+            }
+            if (visits.has(succ)) {
+                visits[succ] = visits[succ] + 1
+            } else {
+                visits[succ] = 1
+            }
+            if (visits[succ] > 5 && headers.has(succ) && flow.slots.has(succ)) {
+                fresh = oRangeWidenState(flow.slots[succ], fresh)
+            }
+            var slotsSame = false
+            if (flow.slots.has(succ)) {
+                slotsSame = oRangeMapsEqual(flow.slots[succ], fresh)
+            }
+            var tempEdge = Map<int, ORange>()
+            if (len(cfg.pred[succ]) == 1) {
+                let used = blockUses[succ]
+                for (temp in edge.temps.keys()) {
+                    let range = edge.temps[temp]
+                    if (used.has(temp) && !oRangeIsFull(range)) {
+                        tempEdge[temp] = range
+                    }
+                }
+            }
+            var tempsSame = false
+            if (flow.temps.has(succ)) {
+                tempsSame = oRangeMapsEqual(flow.temps[succ], tempEdge)
+            }
+            if (!slotsSame) {
+                flow.slots[succ] = fresh
+            }
+            if (!tempsSame) {
+                flow.temps[succ] = tempEdge
+            }
+            if (!slotsSame || !tempsSame) {
+                if (!queued.has(succ)) {
+                    work.push(succ)
+                    queued[succ] = true
+                }
+            }
+        }
+    }
+    flow
+}
+
+fn oRangeResolve(alias: Map<int, int>, value: int) -> int {
+    var current = value
+    var steps = 0
+    while (alias.has(current) && steps < 64) {
+        current = alias[current]
+        steps = steps + 1
+    }
+    current
+}
+
+fn oRangeSubstList(values: List<int>, alias: Map<int, int>) -> List<int> {
+    var out = List<int>()
+    for (value in values) {
+        out.push(oRangeResolve(alias, value))
+    }
+    out
+}
+
+fn oRangeSubstIns(ins: IrInstr, alias: Map<int, int>) -> IrInstr {
+    if (len(alias) == 0) {
+        return ins
+    }
+    match (ins) {
+        case IrInstr.UnOp(dst, op, value) -> IrInstr.UnOp(dst, op, oRangeResolve(alias, value))
+        case IrInstr.BinOp(dst, op, left, right) -> IrInstr.BinOp(dst, op, oRangeResolve(alias, left), oRangeResolve(alias, right))
+        case IrInstr.Copy(dst, value) -> IrInstr.Copy(dst, oRangeResolve(alias, value))
+        case IrInstr.Itof(dst, value) -> IrInstr.Itof(dst, oRangeResolve(alias, value))
+        case IrInstr.Ftoi(dst, value) -> IrInstr.Ftoi(dst, oRangeResolve(alias, value))
+        case IrInstr.Chartoi(dst, value) -> IrInstr.Chartoi(dst, oRangeResolve(alias, value))
+        case IrInstr.Itochar(dst, value) -> IrInstr.Itochar(dst, oRangeResolve(alias, value))
+        case IrInstr.StoreSlot(slot, value) -> IrInstr.StoreSlot(slot, oRangeResolve(alias, value))
+        case IrInstr.StoreGlobal(id, value, ty) -> IrInstr.StoreGlobal(id, oRangeResolve(alias, value), ty)
+        case IrInstr.LoadRaw(dst, addr, ty) -> IrInstr.LoadRaw(dst, oRangeResolve(alias, addr), ty)
+        case IrInstr.StoreRaw(addr, value, ty) -> IrInstr.StoreRaw(oRangeResolve(alias, addr), oRangeResolve(alias, value), ty)
+        case IrInstr.Call(dst, callee, args) -> IrInstr.Call(dst, callee, oRangeSubstList(args, alias))
+        case IrInstr.CallInd(dst, fnAddr, params, ret, args) -> IrInstr.CallInd(dst, oRangeResolve(alias, fnAddr), params, ret, oRangeSubstList(args, alias))
+        case _ -> ins
+    }
+}
+
+fn oRangeSubstTerm(term: IrTerm, alias: Map<int, int>) -> IrTerm {
+    if (len(alias) == 0) {
+        return term
+    }
+    match (term) {
+        case IrTerm.BranchIf(cond, thenId, elseId) -> IrTerm.BranchIf(oRangeResolve(alias, cond), thenId, elseId)
+        case IrTerm.Return(value) -> {
+            match (value) {
+                case some(v) -> IrTerm.Return(oRangeResolve(alias, v))
+                case none -> term
+            }
+        }
+        case _ -> term
+    }
+}
+
+fn oRangeConstLike(types: Map<int, IrTy>, dst: int, value: int) -> IrInstr {
+    if (types.has(dst) && types[dst] == IrTy.Bool) {
+        return IrInstr.Const(dst, IrConst.Bool(value != 0))
+    }
+    IrInstr.Const(dst, IrConst.Int(value))
+}
+
+fn oRangeTypesAgree(types: Map<int, IrTy>, left: int, right: int) -> bool {
+    if (!types.has(left) || !types.has(right)) {
+        return false
+    }
+    types[left] == types[right]
+}
+
+/// Rewrite decided comparisons to constants and drop the boolean identity that
+/// wraps them. The alias map is block-local and only used for temps with no
+/// use in another block; a fold that would rename across a block boundary is
+/// left alone so dominance stays obvious.
+fn oRangeRewriteFunc(f: IrFunc, flow: ORangeFlow, uses: OUses, types: Map<int, IrTy>, addrs: OAddrs) -> bool {
+    var changed = false
+    let tracked = oRangeTrackedSlots(f)
+    for (block in f.blocks) {
+        var entrySlots = Map<int, ORange>()
+        if (flow.slots.has(block.id)) {
+            entrySlots = flow.slots[block.id]
+        }
+        var entryTemps = Map<int, ORange>()
+        if (flow.temps.has(block.id)) {
+            entryTemps = flow.temps[block.id]
+        }
+        let st = ORangeState(entrySlots, entryTemps, addrs.taken, tracked)
+        var alias = Map<int, int>()
+        var conds = Map<int, bool>()
+        var out = List<IrInstr>()
+        for (ins in block.instrs) {
+            let resolved = oRangeSubstIns(ins, alias)
+            var emitted: IrInstr? = resolved
+            match (resolved) {
+                case IrInstr.BinOp(dst, op, left, right) -> {
+                    let leftRange = oRangeValue(st.temps, left)
+                    let rightRange = oRangeValue(st.temps, right)
+                    if (oIsCompareOp(op)) {
+                        if (oRangeIsIntTemp(types, left) && oRangeIsIntTemp(types, right)) {
+                            let truth = oCompareTruth(op, leftRange, rightRange)
+                            if (truth >= 0) {
+                                emitted = IrInstr.Const(dst, IrConst.Bool(truth == 1))
+                                changed = true
+                            }
+                        }
+                    } else if (op == IrBinOp.BitAnd) {
+                        var aliasTo = -1
+                        if (oRangeIsZero(leftRange) || oRangeIsZero(rightRange)) {
+                            emitted = oRangeConstLike(types, dst, 0)
+                            changed = true
+                        } else if (oRangeIsOne(leftRange) && oRangeFitsBool(rightRange)
+                                   && oRangeTypesAgree(types, dst, right)) {
+                            aliasTo = right
+                        } else if (oRangeIsOne(rightRange) && oRangeFitsBool(leftRange)
+                                   && oRangeTypesAgree(types, dst, left)) {
+                            aliasTo = left
+                        }
+                        if (aliasTo >= 0 && !uses.foreign.has(dst)) {
+                            let source = oRangeResolve(alias, aliasTo)
+                            alias[dst] = source
+                            st.temps[dst] = oRangeValue(st.temps, source)
+                            emitted = none
+                            changed = true
+                        }
+                    } else if (op == IrBinOp.BitOr) {
+                        var aliasTo = -1
+                        if (oRangeIsZero(leftRange) && oRangeTypesAgree(types, dst, right)) {
+                            aliasTo = right
+                        } else if (oRangeIsZero(rightRange) && oRangeTypesAgree(types, dst, left)) {
+                            aliasTo = left
+                        } else if (oRangeIsOne(leftRange) && oRangeFitsBool(rightRange)) {
+                            emitted = oRangeConstLike(types, dst, 1)
+                            changed = true
+                        } else if (oRangeIsOne(rightRange) && oRangeFitsBool(leftRange)) {
+                            emitted = oRangeConstLike(types, dst, 1)
+                            changed = true
+                        }
+                        if (aliasTo >= 0 && !uses.foreign.has(dst)) {
+                            let source = oRangeResolve(alias, aliasTo)
+                            alias[dst] = source
+                            st.temps[dst] = oRangeValue(st.temps, source)
+                            emitted = none
+                            changed = true
+                        }
+                    }
+                }
+                case _ -> {}
+            }
+            if (let some(next) = emitted) {
+                out.push(next)
+                oRangeStep(f, st, next, types)
+                if (let IrInstr.Const(dst, constant) = next) {
+                    if (let IrConst.Bool(flag) = constant) {
+                        conds[dst] = flag
+                    }
+                }
+            }
+        }
+        var term = oRangeSubstTerm(block.term, alias)
+        match (term) {
+            case IrTerm.BranchIf(cond, thenId, elseId) -> {
+                if (conds.has(cond) && thenId != elseId) {
+                    if (conds[cond]) {
+                        term = IrTerm.Branch(thenId)
+                    } else {
+                        term = IrTerm.Branch(elseId)
+                    }
+                    changed = true
+                }
+            }
+            case _ -> {}
+        }
+        block.term = term
+        block.instrs = out
+    }
+    changed
+}
+
+/// A function only pays for the analysis when it contains the shapes the pass
+/// can fold: a raw load, a bitwise combine, and a comparison against a zero
+/// constant. Everything else is left alone, so the cost stays on the list and
+/// string helpers that produced the guard. Very large functions are skipped
+/// too: the flow keeps a slot map per block, and the generated test harness
+/// alone has functions with thousands of blocks where the fold buys nothing.
+fn oRangeCandidate(f: IrFunc) -> bool {
+    if (len(f.blocks) > 256 || len(f.slots) > 512) {
+        return false
+    }
+    var hasRaw = false
+    var hasAnd = false
+    var hasZeroCompare = false
+    for (block in f.blocks) {
+        var zeros = Map<int, bool>()
+        for (ins in block.instrs) {
+            match (ins) {
+                case IrInstr.LoadRaw(dst, addr, ty) -> hasRaw = true
+                case IrInstr.Const(dst, constant) -> {
+                    match (constant) {
+                        case IrConst.Int(value) -> {
+                            if (value == 0) {
+                                zeros[dst] = true
+                            }
+                        }
+                        case _ -> {}
+                    }
+                }
+                case IrInstr.BinOp(dst, op, left, right) -> {
+                    if (op == IrBinOp.BitAnd) {
+                        hasAnd = true
+                    }
+                    if (oIsCompareOp(op) && (zeros.has(left) || zeros.has(right))) {
+                        hasZeroCompare = true
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        if (hasRaw && hasAnd && hasZeroCompare) {
+            return true
+        }
+    }
+    false
+}
+
+/// `PKL_RANGE` is a three-state switch like the other pass gates: unset and
+/// any non-zero value enable the range fold, an explicit `0` disables it.
+fn rangeEnabled() -> bool {
+    sysEnvFlag("PKL_RANGE") != 0
+}
+
+/// Run the range pass on one function. Returns true when anything changed.
+fn rangeOptimizeFunction(m: IrModule, f: IrFunc) -> bool {
+    let addrs = oAddrTaken(f)
+    let uses = oUsesOf(f)
+    let types = oTypesOf(m, f)
+    let flow = oRangeAnalyze(f, addrs, types)
+    let changed = oRangeRewriteFunc(f, flow, uses, types, addrs)
+    if (changed) {
+        oDceRound(f)
+    }
+    changed
+}
+
+/// The entry point the selectors call after `expandIntrinsicCallsWith`.
+fn rangeOptimizeModule(m: IrModule) -> IrModule {
+    if (!rangeEnabled()) {
+        return m
+    }
+    for (f in m.funcs) {
+        if (oRangeCandidate(f)) {
+            rangeOptimizeFunction(m, f)
         }
     }
     m
