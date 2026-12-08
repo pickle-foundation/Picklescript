@@ -11,9 +11,12 @@ import { externMayCollect, computeMayGC } from compiler.midend.effects
 import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
 import { IntrinsicOptions, expandIntrinsicCallsWith, readIntrinsicOptions } from compiler.midend.intrinsics
 import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
+import { computeLiveness } from compiler.backend.liveness
+import { AllocInterval, REG_CLASS_INT, allocate, verifyAllocation } from compiler.backend.regalloc
 import { abiArgLocs, stackParamBase, abiExportSymbols, abiByteParamIndices } from compiler.backend.abi
-import { intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt } from compiler.isa.x64.desc
+import { intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt, x64AllocDesc } from compiler.isa.x64.desc
 import { CB, HexBuf, hex2 } from compiler.isa.x64.enc
+import { sysEnvFlag } from runtime.system.abi_sys
 
 /// Commutative integer operators: safe to swap operands so a constant lands on
 /// the right-hand side and folds into the immediate field.
@@ -130,11 +133,19 @@ class FnPlan {
     /// Win64 save slots for `floatSlotReg`, slot -> K. Empty on SysV, where the
     /// volatile pin is spilled to the slot's ordinary home instead.
     var floatPinSave: Map<int, int>
-    /// Registers pinned by this function, in save order. Empty for most
-    /// functions (the selection is use-count driven).
-    var pinRegs: List<int>
-    /// K of each pin's save slot, parallel to `pinRegs`.
-    var pinK: List<int>
+    /// Callee-saved registers this function has to save, in save order: the
+    /// slot pins first, then the temporaries the shared allocator placed.
+    var saveRegs: List<int>
+    /// K of each save register's slot, parallel to `saveRegs`.
+    var saveK: List<int>
+    /// Register homes chosen by the shared allocator, by temp id. Empty when
+    /// allocation is off or a value stays in its frame home. Integer class
+    /// only: float temporaries keep their homes because the emitter's XMM
+    /// cache already owns those registers.
+    var regOf: Map<int, int>
+    /// Placement problems reported by the allocator verifier. The emitter
+    /// constructor turns each into a compiler error.
+    var allocErrors: List<string>
     /// How many times each temp is read, instructions and terminators
     /// included. A comparison read exactly once by its block's `BranchIf` is
     /// fused into the branch instead of materialising a 0/1 bool.
@@ -152,8 +163,8 @@ class FnPlan {
         types: Map<int, IrTy>,
         constVals: Map<int, int>,
         slotReg: Map<int, int>,
-        pinRegs: List<int>,
-        pinK: List<int>,
+        saveRegs: List<int>,
+        saveK: List<int>,
         tempUses: Map<int, int>
     ) {
         this.ncells = ncells
@@ -167,8 +178,8 @@ class FnPlan {
         this.types = types
         this.constVals = constVals
         this.slotReg = slotReg
-        this.pinRegs = pinRegs
-        this.pinK = pinK
+        this.saveRegs = saveRegs
+        this.saveK = saveK
         this.tempUses = tempUses
     }
 
@@ -873,7 +884,7 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
 /// slots and temps that own cells. A call defines its result, so the live-across
 /// set is the live set with that cell removed; argument temps are consumed by
 /// the call and are rooted by the callee's own frame.
-fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> FnPlan {
+fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, allocTemps: bool) -> FnPlan {
     var slotCell: List<int> = []
     var i = 0
     while (i < len(fun.slots)) {
@@ -1077,7 +1088,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
     }
     var slotReg = {0: 0}
     slotReg.remove(0)
-    var pinRegs: List<int> = []
+    var saveRegs: List<int> = []
     var pinSet: List<bool> = []
     i = 0
     while (i < len(cand)) {
@@ -1086,7 +1097,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
     }
     var picking = true
     let maxPins = len(abi.calleeSaved)
-    while (picking && len(pinRegs) < maxPins) {
+    while (picking && len(saveRegs) < maxPins) {
         var best = 0 - 1
         var bestUses = 0
         var j = 0
@@ -1104,9 +1115,9 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
             picking = false
         } else {
             pinSet[best] = true
-            let rg = pinRegAt(len(pinRegs), abi)
+            let rg = pinRegAt(len(saveRegs), abi)
             slotReg[cand[best]] = rg
-            pinRegs.push(rg)
+            saveRegs.push(rg)
         }
     }
     // A managed slot pinned to a callee-saved register only happens when the
@@ -1196,15 +1207,68 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
     let homes = assignHomes(fun.slots, types, allTemps, shadowBytes, skipSlots, skipTemps, true)
     let slotK = homes.slotK
     let tempK = homes.tempK
+    // Temporary register homes from the shared allocator. The slot pins above
+    // keep their registers; the allocator gets what is left, so the two
+    // mechanisms never share one. Constants are rematerialised at each use,
+    // float temps stay in the emitter's XMM cache, and a temp that aliases a
+    // pinned slot has no home write of its own, so none of those are
+    // candidates. A managed value that crosses a collecting call keeps its
+    // root cell.
+    var aliasTemp = {0: false}
+    aliasTemp.remove(0)
+    for (blk in fun.blocks) {
+        for (ins in blk.instrs) {
+            match (ins) {
+                case IrInstr.LoadSlot(destination, slot) -> {
+                    if (slotReg.has(slot)) {
+                        aliasTemp[destination] = true
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    var regOf = {0: 0}
+    regOf.remove(0)
+    var allocErrors: List<string> = []
+    if (allocTemps) {
+        let live = computeLiveness(m, fun, mayGC, true, true)
+        var intervals: List<AllocInterval> = []
+        for (range in live.ranges) {
+            let ty = types[range.value]
+            if (!isFloatTy(ty) && !constVals.has(range.value) && !aliasTemp.has(range.value)) {
+                intervals.push(AllocInterval(
+                    range.value,
+                    REG_CLASS_INT,
+                    range.firstPos,
+                    range.lastPos,
+                    range.useCount,
+                    range.crossesCall,
+                    isManaged(ty) && range.crossesCollect,
+                    0 - 1,
+                    0 - 1
+                ))
+            }
+        }
+        let desc = x64AllocDesc(abi, saveRegs)
+        let allocation = allocate(intervals, desc)
+        allocErrors = verifyAllocation(intervals, desc, allocation)
+        for ((value, reg) in allocation.regOf) {
+            regOf[value] = reg
+        }
+        for (reg in allocation.savedRegs) {
+            saveRegs.push(reg)
+        }
+    }
     var used = homes.used
-    // Save area for the pinned registers, at the bottom of the frame. Each save
-    // slot is a full 8 bytes, and the lowest one has to clear the last home, so
-    // the reservation starts one slot deeper than `used`.
-    let pinBytes = 8 * len(pinRegs)
-    var pinK: List<int> = []
+    // Save area for the callee-saved registers, at the bottom of the frame.
+    // Each save slot is a full 8 bytes, and the lowest one has to clear the
+    // last home, so the reservation starts one slot deeper than `used`.
+    let saveBytes = 8 * len(saveRegs)
+    var saveK: List<int> = []
     var totalK = 0
-    if (pinBytes > 0) {
-        used = used + pinBytes + 8
+    if (saveBytes > 0) {
+        used = used + saveBytes + 8
     }
     // Win64 float pins live in nonvolatile XMM registers, so the prologue has
     // to save the caller's values. SysV pins are volatile and spill to the
@@ -1217,22 +1281,24 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc) -> 
     }
     totalK = alignK(used, 16)
     var j0 = 0
-    while (j0 < len(pinRegs)) {
-        pinK.push(totalK - 8 * (j0 + 1))
+    while (j0 < len(saveRegs)) {
+        saveK.push(totalK - 8 * (j0 + 1))
         j0 = j0 + 1
     }
     var jf = 0
     let fslots = floatSlotReg.keys()
     while (jf < len(fslots)) {
-        floatPinSave[fslots[jf]] = totalK - 8 * (len(pinRegs) + 1 + jf)
+        floatPinSave[fslots[jf]] = totalK - 8 * (len(saveRegs) + 1 + jf)
         jf = jf + 1
     }
-    var plan = FnPlan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals, slotReg, pinRegs, pinK, tempUses)
+    var plan = FnPlan(ncells, shadowBytes, totalK, shadowed, slotCell, slotK, tempCell, tempK, types, constVals, slotReg, saveRegs, saveK, tempUses)
     // Assigned after construction: the seed-built backend drops the 15th
-    // constructor argument, leaving a null map behind. `floatSlotReg` is a
-    // plain field, so a post-hoc store is equivalent.
+    // constructor argument, leaving a null map behind. These are plain fields,
+    // so a post-hoc store is equivalent.
     plan.floatSlotReg = floatSlotReg
     plan.floatPinSave = floatPinSave
+    plan.regOf = regOf
+    plan.allocErrors = allocErrors
     plan
 }
 
@@ -1379,7 +1445,7 @@ class X64Emitter {
     /// `pickle_str_append_two` call with both pieces.
     var appendFuse: Map<int, List<int>>
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc, intrinsics: IntrinsicOptions) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc, intrinsics: IntrinsicOptions, allocTemps: bool) {
         this.m = m
         this.intrinsics = intrinsics
         this.abi = abi
@@ -1392,7 +1458,10 @@ class X64Emitter {
         this.mayGC = mayGC
         this.pollFree = pollFree
         this.spawnCapable = spawnCapable
-        this.plan = analyze(m, fun, mayGC, abi)
+        this.plan = analyze(m, fun, mayGC, abi, allocTemps)
+        for (message in this.plan.allocErrors) {
+            this.fail(message)
+        }
         let ap = analyzeAppendOwned(m, fun, this.plan.types, this.plan.tempUses)
         this.appendOwned = ap.owned
         this.appendFuse = ap.fuse
@@ -1581,6 +1650,23 @@ class X64Emitter {
                 this.rcxW = w
             } else {
                 this.cb.movRR(reg, 11, w)
+            }
+            return
+        }
+        // The shared allocator gave this temp a callee-saved register, so the
+        // value lives there and the frame home is only a fallback for paths
+        // that were emitted before the allocator ran. Copy it out like any
+        // other home read.
+        if (this.plan.regOf.has(t)) {
+            let home = this.plan.regOf[t]
+            if (home != reg) {
+                this.cb.movRR(reg, home, w)
+            }
+            if (reg == 0) {
+                this.markRax(t, w)
+            } else if (reg == 1) {
+                this.rcxT = t
+                this.rcxW = w
             }
             return
         }
@@ -1783,13 +1869,34 @@ class X64Emitter {
     /// from rax (`loadTmp`), so a chain of single-use temps lowers to one
     /// instruction per node with no store at all. `flushPend` covers every case
     /// where something else needs rax first.
-    fn putRes(d: int, w: int, kd: int) {
-        if (this.pendT < 0 && tempUseCount(this.plan.tempUses, d) == 1) {
-            this.pendT = d
-            this.pendK = kd
-            this.pendW = w
+    fn putRes(destination: int, width: int, home: int) {
+        // A temp the shared allocator placed keeps its value in a callee-saved
+        // register. Write it there at the definition point: the register is
+        // the authoritative copy for every later use, and deferring to rax
+        // would leave it unset on a path that overwrites rax first.
+        if (this.plan.regOf.has(destination)) {
+            this.cb.movRR(this.plan.regOf[destination], 0, width)
+            return
+        }
+        if (this.pendT < 0 && tempUseCount(this.plan.tempUses, destination) == 1) {
+            this.pendT = destination
+            this.pendK = home
+            this.pendW = width
         } else {
-            this.cb.st(0, w, kd)
+            this.cb.st(0, width, home)
+        }
+    }
+
+    /// Write the value in rax to `destination`'s home immediately: the
+    /// allocator's register when it has one, otherwise the frame slot. Unlike
+    /// `putRes`, never leave the value in rax, because the caller reads the
+    /// home back itself (the allocation inlines register the object before
+    /// returning it).
+    fn storeRes(destination: int, width: int, home: int) {
+        if (this.plan.regOf.has(destination)) {
+            this.cb.movRR(this.plan.regOf[destination], 0, width)
+        } else {
+            this.cb.st(0, width, home)
         }
     }
 
@@ -3068,11 +3175,12 @@ class X64Emitter {
         if (frameK > 0) {
             this.cb.subRsp(frameK)
         }
-        // Slot pinning: stash the caller's callee-saved registers in the frame
-        // before the body can touch them. `pinK` was laid out below every home.
+        // Save every callee-saved register this function writes in the frame
+        // before the body can touch them. `saveK` was laid out below every
+        // home.
         var p = 0
-        while (p < len(this.plan.pinRegs)) {
-            this.cb.st(this.plan.pinRegs[p], 64, this.plan.pinK[p])
+        while (p < len(this.plan.saveRegs)) {
+            this.cb.st(this.plan.saveRegs[p], 64, this.plan.saveK[p])
             p = p + 1
         }
         if (this.abi.kind != ABI_SYSV) {
@@ -3285,58 +3393,60 @@ class X64Emitter {
         }
     }
 
-    fn emitConst(d: int, c: IrConst) {
+    fn emitConst(destination: int, constant: IrConst) {
         // Scalar constants are rematerialised at each use, so they define
         // nothing and take no space in the frame.
-        if (this.plan.constVals.has(d)) {
+        if (this.plan.constVals.has(destination)) {
             return
         }
-        let k = this.kOfTemp(d)
-        match (c) {
-            case IrConst.Int(v) -> {
-                this.cb.movabsImm(0, v)
-                this.cb.st(0, 64, k)
+        let home = this.kOfTemp(destination)
+        match (constant) {
+            case IrConst.Int(value) -> {
+                this.cb.movabsImm(0, value)
+                this.storeRes(destination, 64, home)
             }
-            case IrConst.Float(v) -> {
+            case IrConst.Float(value) -> {
                 this.dropFxReg(0)
-                this.cb.movabsImm(0, f64ToBits(v))
+                this.cb.movabsImm(0, f64ToBits(value))
                 this.cb.u8(0x66)
                 this.cb.u8(0x48)
                 this.cb.u8(0x0F)
                 this.cb.u8(0x6E)
                 this.cb.u8(0xC0)
-                this.cb.stsd(0, k)
-                this.setFx(0, d)
+                this.cb.stsd(0, home)
+                this.setFx(0, destination)
             }
-            case IrConst.Bool(b) -> {
-                var v = 0
-                if (b) {
-                    v = 1
+            case IrConst.Bool(flag) -> {
+                var word = 0
+                if (flag) {
+                    word = 1
                 }
-                this.cb.stImm(0, 8, k, v)
+                this.cb.movabsImm(0, word)
+                this.storeRes(destination, 8, home)
             }
-            case IrConst.Char(v) -> {
-                this.cb.stImm(0, 32, k, v as int)
+            case IrConst.Char(value) -> {
+                this.cb.movabsImm(0, value as int)
+                this.storeRes(destination, 32, home)
             }
             case IrConst.Null -> {
                 this.cb.movabsImm(0, 0)
-                this.cb.st(0, 64, k)
+                this.storeRes(destination, 64, home)
             }
-            case IrConst.Str(id) -> {
+            case IrConst.Str(stringId) -> {
                 // Static descriptor emitted into `.rdata` by compiler/coff.pkl:
                 // header + bytes with the same layout `newStr` produces, so a
                 // literal costs one address load instead of an allocation and a
                 // copy. Literals are immutable; `pickle_str_set` copies.
-                this.cb.movabsReloc(0, "pkl_strdesc_" + str(id))
-                this.cb.st(0, 64, k)
+                this.cb.movabsReloc(0, "pkl_strdesc_" + str(stringId))
+                this.storeRes(destination, 64, home)
             }
-            case IrConst.StrAddr(id) -> {
-                this.cb.movabsReloc(0, "pkl_strdata_" + str(id))
-                this.cb.st(0, 64, k)
+            case IrConst.StrAddr(stringId) -> {
+                this.cb.movabsReloc(0, "pkl_strdata_" + str(stringId))
+                this.storeRes(destination, 64, home)
             }
-            case IrConst.FuncAddr(id) -> {
-                this.cb.movabsReloc(0, funcSymbolOf(this.m, id))
-                this.cb.st(0, 64, k)
+            case IrConst.FuncAddr(functionId) -> {
+                this.cb.movabsReloc(0, funcSymbolOf(this.m, functionId))
+                this.storeRes(destination, 64, home)
             }
         }
     }
@@ -4940,9 +5050,9 @@ class X64Emitter {
             this.cb.u32le(0)
             i = i + 1
         }
-        this.cb.st(0, 64, kd)
+        this.storeRes(d, 64, kd)
         this.emitInlineEngineRegister(none, d)
-        this.cb.ld(0, 64, kd)
+        this.loadTmp(0, 64, d)
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.cb.u8(0xBA)
@@ -5123,9 +5233,9 @@ class X64Emitter {
             this.cb.u32le(0)
             i = i + 1
         }
-        this.cb.st(0, 64, kd)
+        this.storeRes(d, 64, kd)
         this.emitInlineEngineRegister(none, d)
-        this.cb.ld(0, 64, kd)
+        this.loadTmp(0, 64, d)
         this.emitJmp(done)
         this.starts[slow] = this.cb.size()
         this.cb.u8(0xBA)
@@ -5633,9 +5743,9 @@ class X64Emitter {
         this.emitInlineManagedAllocConst(d, 32)
         this.loadTmp(0, 64, d)
         this.emitStampIntBox(arg)
-        this.cb.st(0, 64, this.kOfTemp(d))
+        this.storeRes(d, 64, this.kOfTemp(d))
         this.emitInlineEngineRegister(none, d)
-        this.cb.ld(0, 64, this.kOfTemp(d))
+        this.loadTmp(0, 64, d)
         this.emitJmp(done)
         // Cold table: the runtime builds it, and its path owns the insert.
         this.starts[cold] = this.cb.size()
@@ -7735,8 +7845,8 @@ class X64Emitter {
                     case none -> {}
                 }
                 var p = 0
-                while (p < len(this.plan.pinRegs)) {
-                    this.cb.ld(this.plan.pinRegs[p], 64, this.plan.pinK[p])
+                while (p < len(this.plan.saveRegs)) {
+                    this.cb.ld(this.plan.saveRegs[p], 64, this.plan.saveK[p])
                     p = p + 1
                 }
                 if (this.abi.kind != ABI_SYSV) {
@@ -7958,7 +8068,15 @@ class X64Emitter {
 /// Lower a module that may become a shared library. `exports` is the ABI view
 /// of the `#[export]` functions; it makes the prologue mask `byte` parameters
 /// to their C width. An executable lowering passes an empty list.
+///
+/// Temporaries get callee-saved register homes from the shared allocator by
+/// default. `PKL_X64_REGALLOC=0` restores memory-only placement; the `With`
+/// form pins either mode for tests.
 fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: List<IrExport>) -> ObjOut? {
+    x64LowerModuleExWith(m, diags, abi, exports, sysEnvFlag("PKL_X64_REGALLOC") != 0)
+}
+
+fn x64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: List<IrExport>, allocTemps: bool) -> ObjOut? {
     // Constant folding, load CSE, copy propagation and DCE first: the emitter
     // lowers every instruction literally, so removing the redundant ones here
     // is what keeps the generated code compact.
@@ -7981,7 +8099,7 @@ fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: L
     let spawnCapable = moduleCallsSpawn(om)
     var i = 0
     while (i < len(om.funcs)) {
-        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi, intrinsics)
+        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi, intrinsics, allocTemps)
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }

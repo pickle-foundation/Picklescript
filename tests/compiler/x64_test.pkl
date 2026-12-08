@@ -2,9 +2,9 @@ module compiler.x64_test
 
 import { IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, IrParam, IrExtern, IrExport, IrGlobal, IrBlock, IrFunc, IrModule, Callee } from compiler.midend.ir
 import { ObjFunc, ObjOut, f64ToBits, magicDivConst } from compiler.backend.arch
-import { externMayCollect } from compiler.midend.effects
+import { externMayCollect, computeMayGC } from compiler.midend.effects
 import { win64Abi, sysvAbi } from compiler.isa.x64.desc
-import { x64LowerModule, x64LowerModuleEx, x64Dump } from compiler.isa.x64.sel
+import { FnPlan, analyze, x64LowerModule, x64LowerModuleEx, x64LowerModuleExWith, x64Dump } from compiler.isa.x64.sel
 import { hex2 } from compiler.isa.x64.enc
 import { DiagnosticSink } from compiler.support.diag
 
@@ -38,6 +38,17 @@ fn mkModuleExtern(f: IrFunc, e: IrExtern) -> IrModule {
     // verifier checks that they do.
     var ss: List<List<int>> = [[65], [66], [67], [68]]
     IrModule(fs, es, bn, ss, List<IrGlobal>())
+}
+
+fn mkModuleStrings(f: IrFunc) -> IrModule {
+    var fs: List<IrFunc> = []
+    fs.push(f)
+    var es: List<IrExtern> = []
+    var bn = {"::seed::": 0}
+    bn.remove("::seed::")
+    // The emitter resolves StrAddr by id and never reads the pool, but the MIR
+    // verifier checks that the ids exist.
+    IrModule(fs, es, bn, [[65], [66], [67], [68]], List<IrGlobal>())
 }
 
 /// The runtime prelude cells the box expansion reads, plus the allocator call
@@ -79,31 +90,43 @@ fn takeF(out: ObjOut?) -> ObjFunc {
 fn lowerF(f: IrFunc) -> ObjFunc {
     let m = mkModuleOne(f)
     let d = DiagnosticSink()
-    takeF(x64LowerModule(m, d, win64Abi()))
+    takeF(x64LowerModuleExWith(m, d, win64Abi(), List<IrExport>(), false))
 }
 
 fn lowerFExt(f: IrFunc, e: IrExtern) -> ObjFunc {
     let m = mkModuleExtern(f, e)
     let d = DiagnosticSink()
-    takeF(x64LowerModule(m, d, win64Abi()))
+    takeF(x64LowerModuleExWith(m, d, win64Abi(), List<IrExport>(), false))
 }
 
 fn lowerFBox(func: IrFunc, boxedExtern: IrExtern) -> ObjFunc {
     let boxedModule = mkModuleBox(func, boxedExtern)
     let diagnostics = DiagnosticSink()
-    takeF(x64LowerModule(boxedModule, diagnostics, win64Abi()))
+    takeF(x64LowerModuleExWith(boxedModule, diagnostics, win64Abi(), List<IrExport>(), false))
 }
 
 fn lowerFSysV(f: IrFunc) -> ObjFunc {
     let m = mkModuleOne(f)
     let d = DiagnosticSink()
-    takeF(x64LowerModule(m, d, sysvAbi()))
+    takeF(x64LowerModuleExWith(m, d, sysvAbi(), List<IrExport>(), false))
 }
 
 fn lowerFExtSysV(f: IrFunc, e: IrExtern) -> ObjFunc {
     let m = mkModuleExtern(f, e)
     let d = DiagnosticSink()
-    takeF(x64LowerModule(m, d, sysvAbi()))
+    takeF(x64LowerModuleExWith(m, d, sysvAbi(), List<IrExport>(), false))
+}
+
+fn lowerFAlloc(f: IrFunc) -> ObjFunc {
+    let m = mkModuleOne(f)
+    let d = DiagnosticSink()
+    takeF(x64LowerModuleExWith(m, d, win64Abi(), List<IrExport>(), true))
+}
+
+fn lowerFStrings(f: IrFunc, allocTemps: bool) -> ObjFunc {
+    let m = mkModuleStrings(f)
+    let d = DiagnosticSink()
+    takeF(x64LowerModuleExWith(m, d, win64Abi(), List<IrExport>(), allocTemps))
 }
 
 fn bytesHex(bs: List<int>) -> string {
@@ -201,7 +224,7 @@ test fn internal_calls_use_rel32() {
     let fs = [callee, caller]
     let m = IrModule(fs, List<IrExtern>(), {"::seed::": 0}, List<List<int>>(), List<IrGlobal>())
     let d = DiagnosticSink()
-    match (x64LowerModule(m, d, win64Abi())) {
+    match (x64LowerModuleExWith(m, d, win64Abi(), List<IrExport>(), false)) {
         case some(out) -> {
             let xf = out.funcs[1]
             expect(containsSeq(xf.bytes, [0xE8, 0, 0, 0, 0])).toBe(true)
@@ -224,7 +247,7 @@ test fn exported_byte_parameters_are_masked_on_entry() {
     let d = DiagnosticSink()
     var es = List<IrExport>()
     es.push(IrExport("pkl_byte_id", "pickle_byte_id", [IrTy.Bool], IrTy.Int))
-    match (x64LowerModuleEx(m, d, sysvAbi(), es)) {
+    match (x64LowerModuleExWith(m, d, sysvAbi(), es, false)) {
         case some(out) -> {
             // `movzx eax, dil` (REX for DIL), before the slot store.
             expect(containsSeq(out.funcs[0].bytes, [0x40, 0x0F, 0xB6, 0xC7])).toBe(true)
@@ -284,7 +307,7 @@ test fn exported_call_result_is_spilled_before_the_escape_check() {
     let m = IrModule(fs, List<IrExtern>(), bn, List<List<int>>(), List<IrGlobal>())
     var es = List<IrExport>()
     es.push(IrExport("pkl_caller", "caller", List<IrTy>(), IrTy.Int))
-    match (x64LowerModuleEx(m, DiagnosticSink(), win64Abi(), es)) {
+    match (x64LowerModuleExWith(m, DiagnosticSink(), win64Abi(), es, false)) {
         case some(out) -> {
             let bs = out.funcs[1].bytes
             let callAt = indexOfSeq(bs, [0xE8, 0, 0, 0, 0])
@@ -306,7 +329,7 @@ test fn library_setup_reports_escaped_throws() {
     let f = mkFunc("setup", "pkl_library_setup", IrTy.Unit, List<IrTy>(), oneBlockTerm(
         IrTerm.Return(none), List<IrInstr>()))
     let m = mkModuleOne(f)
-    match (x64LowerModuleEx(m, DiagnosticSink(), sysvAbi(), List<IrExport>())) {
+    match (x64LowerModuleExWith(m, DiagnosticSink(), sysvAbi(), List<IrExport>(), false)) {
         case some(out) -> {
             expect(containsSeq(out.funcs[0].bytes, [0x4C, 0x8D, 0x15])).toBe(true)
             expect(containsSeq(out.funcs[0].bytes, [0x41, 0xFF, 0xD2])).toBe(true)
@@ -322,7 +345,7 @@ test fn ordinary_functions_do_not_report_escaped_throws() {
         IrTerm.Return(0), [IrInstr.Const(0, IrConst.Int(7))]))
     let m = mkModuleOne(f)
     let d = DiagnosticSink()
-    match (x64LowerModuleEx(m, d, sysvAbi(), List<IrExport>())) {
+    match (x64LowerModuleExWith(m, d, sysvAbi(), List<IrExport>(), false)) {
         case some(out) -> {
             expect(containsSeq(out.funcs[0].bytes, [0x4C, 0x8D, 0x15])).toBe(false)
             expect(containsSeq(out.funcs[0].bytes, [0x41, 0xFF, 0xD2])).toBe(false)
@@ -1365,6 +1388,121 @@ test fn append_owned_lowering_rejects_a_shared_concat_result() {
     let xf = lowerFExt(f, appendExtern())
     expect(hasRelocSym(xf, "pickle_str_append_owned")).toBe(false)
     expect(hasRelocSym(xf, "pickle_str_concat")).toBe(true)
+}
+
+/// A slot has to be pinned to earn its register; below the use threshold the
+/// loads stay memory operations. Two uses is below `PIN_MIN_USES`, so the add
+/// below exercises the allocator without slot pinning in the way.
+fn addFunction(slotTy: IrTy, result: IrTy) -> IrFunc {
+    var body = List<IrInstr>()
+    body.push(IrInstr.LoadSlot(0, 0))
+    body.push(IrInstr.LoadSlot(1, 1))
+    body.push(IrInstr.BinOp(2, IrBinOp.Add, 0, 1))
+    let blocks = [IrBlock(0, body, IrTerm.Return(2))]
+    mkFunc("add", "pkl_add", result, [slotTy, slotTy], blocks)
+}
+
+test fn allocation_places_integer_temporaries_in_callee_saved_registers() {
+    let func = addFunction(IrTy.Int, IrTy.Int)
+    let irModule = mkModuleOne(func)
+    let memory = analyze(irModule, func, computeMayGC(irModule), win64Abi(), false)
+    let registers = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    expect(memory.regOf.has(2)).toBe(false)
+    expect(len(registers.allocErrors)).toBe(0)
+    // The two operands are short-lived. The result is live through the return
+    // sequence, which the liveness model treats as a call, so it also lands in
+    // the callee-saved pool.
+    expect(registers.regOf[0]).toBe(3)
+    expect(registers.regOf[1]).toBe(6)
+    expect(registers.regOf[2]).toBe(7)
+    expect(len(registers.saveRegs)).toBe(3)
+    expect(registers.saveRegs[0]).toBe(3)
+    expect(registers.saveRegs[1]).toBe(6)
+    expect(registers.saveRegs[2]).toBe(7)
+    expect(registers.totalK).toBe(memory.totalK + 32)
+    let bytes = lowerFAlloc(func).bytes
+    // mov rbx, rax / mov rsi, rax store the loads in their homes.
+    expect(containsSeq(bytes, [0x48, 0x89, 0xC3])).toBe(true)
+    expect(containsSeq(bytes, [0x48, 0x89, 0xC6])).toBe(true)
+    // mov rax, rbx / mov rcx, rsi read them back for the add.
+    expect(containsSeq(bytes, [0x48, 0x89, 0xD8])).toBe(true)
+    expect(containsSeq(bytes, [0x48, 0x89, 0xF1])).toBe(true)
+    // mov rdi, rax parks the result, and mov rax, rdi loads the return value.
+    expect(containsSeq(bytes, [0x48, 0x89, 0xC7])).toBe(true)
+    expect(containsSeq(bytes, [0x48, 0x89, 0xF8])).toBe(true)
+    // The prologue saves and the epilogue restores rbx at the same slot.
+    expect(containsSeq(bytes, [0x48, 0x89, 0x5D])).toBe(true)
+    expect(containsSeq(bytes, [0x48, 0x8B, 0x5D])).toBe(true)
+    let memoryBytes = lowerF(func).bytes
+    expect(containsSeq(memoryBytes, [0x48, 0x89, 0x5D])).toBe(false)
+}
+
+test fn allocation_leaves_float_temporaries_to_the_xmm_cache() {
+    let func = addFunction(IrTy.Float, IrTy.Float)
+    let irModule = mkModuleOne(func)
+    let registers = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    expect(len(registers.allocErrors)).toBe(0)
+    expect(len(registers.regOf)).toBe(0)
+    expect(len(registers.saveRegs)).toBe(0)
+}
+
+test fn a_managed_value_across_a_collection_keeps_its_cell() {
+    var body = List<IrInstr>()
+    body.push(IrInstr.LoadSlot(1, 0))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    let func = mkFunc("hold", "pkl_hold", IrTy.Unit, [IrTy.Str], [IrBlock(0, body, IrTerm.Return(none))])
+    let irModule = mkModuleExtern(func, IrExtern("pickle_mystery_hold", [IrTy.Str], IrTy.Unit))
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    expect(len(plan.allocErrors)).toBe(0)
+    // An unknown extern may reach the collector, so the string has to stay
+    // visible in its root cell for the whole call range.
+    expect(plan.regOf.has(1)).toBe(false)
+}
+
+test fn an_unmanaged_value_across_a_call_takes_the_first_callee_saved_register() {
+    var body = List<IrInstr>()
+    body.push(IrInstr.LoadSlot(1, 0))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    let func = mkFunc("peek", "pkl_peek", IrTy.Unit, [IrTy.Int], [IrBlock(0, body, IrTerm.Return(none))])
+    let irModule = mkModuleExtern(func, IrExtern("pickle_list_len", [IrTy.Int], IrTy.Int))
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    expect(len(plan.allocErrors)).toBe(0)
+    expect(plan.regOf[1]).toBe(3)
+    expect(plan.saveRegs[0]).toBe(3)
+}
+
+test fn a_string_address_constant_writes_its_register_home() {
+    var body = List<IrInstr>()
+    body.push(IrInstr.Const(0, IrConst.StrAddr(3)))
+    let func = mkFunc("take", "pkl_take", IrTy.Int, List<IrTy>(), [IrBlock(0, body, IrTerm.Return(0))])
+    let irModule = mkModuleOne(func)
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    expect(len(plan.allocErrors)).toBe(0)
+    // A string address is an Int, not a rematerialised scalar constant, so the
+    // allocator places it. The definition must write that register home.
+    expect(plan.regOf[0]).toBe(3)
+    let bytes = lowerFStrings(func, true).bytes
+    expect(containsSeq(bytes, [0x48, 0x8D, 0x05])).toBe(true)
+    expect(containsSeq(bytes, [0x48, 0x89, 0xC3])).toBe(true)
+    let memoryBytes = lowerFStrings(func, false).bytes
+    expect(containsSeq(memoryBytes, [0x48, 0x89, 0xC3])).toBe(false)
+}
+
+test fn allocation_skips_scalar_constants() {
+    var body = List<IrInstr>()
+    body.push(IrInstr.Const(0, IrConst.Int(7)))
+    body.push(IrInstr.BinOp(1, IrBinOp.Add, 0, 0))
+    body.push(IrInstr.BinOp(2, IrBinOp.Add, 1, 1))
+    let func = mkFunc("consts", "pkl_consts", IrTy.Int, List<IrTy>(), [IrBlock(0, body, IrTerm.Return(2))])
+    let irModule = mkModuleOne(func)
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    expect(len(plan.allocErrors)).toBe(0)
+    // A constant is rematerialised at each use, so it never needs a home.
+    expect(plan.regOf.has(0)).toBe(false)
+    expect(plan.regOf[1]).toBe(3)
+    expect(plan.regOf[2]).toBe(6)
 }
 
 
