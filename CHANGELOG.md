@@ -268,7 +268,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trampoline swaps the value and length arguments for `memset`, so a produced
   executable now imports only KERNEL32 and starts without loading `ucrtbase`.
 
+- List index guards drop their redundant lower-bound comparison when the index
+  is a counter that starts at zero and every path through the loop keeps it
+  there. A range analysis runs after intrinsic expansion, tracks signed 64-bit
+  intervals over slots and temps, narrows on the true branch edge, and widens
+  only at loop headers. Functions without a raw load, a bitwise combine and a
+  zero comparison, or larger than 256 blocks or 512 slots, are left alone.
+  `PKL_RANGE=0` turns the pass off.
+
 ### Fixed
+
+- Automatic collection now bounds the garbage it tolerates by the live set
+  instead of letting the interval grow to the 2 GiB cap. The managed arena
+  never returns a chunk to the OS, so the interval a cycle tolerates is arena
+  space the process keeps, and the old policy let a churning compiler-sized
+  workload hold gigabytes of dead objects between cycles. The interval is now
+  half the live set with a 128 MiB floor, still capped at 2 GiB, and the time
+  feedback respects the same bound. A self-host build of the test suite peaks
+  near 6 GB instead of 20 GB, for a small increase in collection time.
 
 - String values handed to C are now NUL-terminated even when their byte
   length is a multiple of eight. Every managed allocation and static

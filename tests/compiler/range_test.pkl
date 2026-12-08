@@ -1,0 +1,280 @@
+module compiler.range_test
+
+import * from compiler.midend.ir
+import { rangeOptimizeFunction, oRangeStep, ORangeState, ORange } from compiler.midend.irop
+
+// Fixtures for the range pass. Each one pins a fold or a refusal: the guard
+// fold is only allowed when the interval proves the index cannot be negative,
+// and arithmetic that can wrap has to stay unfurled.
+
+fn emptyModuleOf(f: IrFunc) -> IrModule {
+    var names = {"": 0}
+    names.remove("")
+    IrModule([f], [], names, List<List<int>>(), List<IrGlobal>())
+}
+
+fn branchTarget(term: IrTerm) -> int {
+    match (term) {
+        case IrTerm.Branch(target) -> target
+        case _ -> -1
+    }
+}
+
+fn hasBinOpDef(f: IrFunc, blockIndex: int, temp: int) -> bool {
+    for (ins in f.blocks[blockIndex].instrs) {
+        match (ins) {
+            case IrInstr.BinOp(dst, op, left, right) -> {
+                if (dst == temp) {
+                    return true
+                }
+            }
+            case _ -> {}
+        }
+    }
+    false
+}
+
+/// `i = 0; if (0 <= i && true) ...`. The interval makes the compare true and
+/// the boolean identity then feeds a constant branch.
+fn constIndexFunc() -> IrFunc {
+    IrFunc("const_index", "const_index", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 0),
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Const(2, IrConst.Int(0)),
+            IrInstr.BinOp(3, IrBinOp.Le, 2, 1),
+            IrInstr.Const(4, IrConst.Bool(true)),
+            IrInstr.BinOp(5, IrBinOp.BitAnd, 3, 4)
+        ], IrTerm.BranchIf(5, 1, 2)),
+        IrBlock(1, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(2, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(3, List<IrInstr>(), IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+/// `while (i < 2) { guard(0 <= i); i = i + 1 }`. The true edge of the loop
+/// test caps `i` at one, so the guard compare folds and the bitwise combine
+/// collapses to its second operand.
+fn counterLoopFunc() -> IrFunc {
+    IrFunc("counter_loop", "counter_loop", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Const(2, IrConst.Int(2)),
+            IrInstr.BinOp(3, IrBinOp.Lt, 1, 2)
+        ], IrTerm.BranchIf(3, 2, 3)),
+        IrBlock(2, [
+            IrInstr.LoadSlot(4, 0),
+            IrInstr.Const(5, IrConst.Int(0)),
+            IrInstr.BinOp(6, IrBinOp.Le, 5, 4),
+            IrInstr.Const(7, IrConst.Bool(true)),
+            IrInstr.BinOp(8, IrBinOp.BitAnd, 6, 7)
+        ], IrTerm.BranchIf(8, 4, 5)),
+        IrBlock(3, List<IrInstr>(), IrTerm.Return(none)),
+        IrBlock(4, List<IrInstr>(), IrTerm.Branch(6)),
+        IrBlock(5, List<IrInstr>(), IrTerm.Branch(6)),
+        IrBlock(6, [
+            IrInstr.LoadSlot(9, 0),
+            IrInstr.Const(10, IrConst.Int(1)),
+            IrInstr.BinOp(11, IrBinOp.Add, 9, 10),
+            IrInstr.StoreSlot(0, 11)
+        ], IrTerm.Branch(1))
+    ], false, false, List<string>())
+}
+
+/// A counter that climbs with no branch bounding it can wrap through the
+/// negative half. The interval has to widen to the full range and leave the
+/// compare alone.
+fn wrappingCounterFunc() -> IrFunc {
+    IrFunc("wrapping_counter", "wrapping_counter", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Bool], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Const(2, IrConst.Int(1)),
+            IrInstr.BinOp(3, IrBinOp.Add, 1, 2),
+            IrInstr.StoreSlot(0, 3)
+        ], IrTerm.Branch(2)),
+        IrBlock(2, [
+            IrInstr.LoadSlot(4, 0),
+            IrInstr.Const(5, IrConst.Int(0)),
+            IrInstr.BinOp(6, IrBinOp.Le, 5, 4),
+            IrInstr.StoreSlot(1, 6)
+        ], IrTerm.Branch(1))
+    ], false, false, List<string>())
+}
+
+/// A function whose block opens with a string-address constant, the way a
+/// compiled program begins with its literal pool. The analyzer must ignore the
+/// constant instead of treating it as an integer definition.
+fn stringAddrFunc() -> IrFunc {
+    IrFunc("string_addr", "string_addr", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.StrAddr(0)),
+            IrInstr.Const(1, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 1),
+            IrInstr.LoadRaw(2, 0, IrTy.Int),
+            IrInstr.LoadSlot(3, 0),
+            IrInstr.BinOp(4, IrBinOp.Le, 1, 3),
+            IrInstr.BinOp(5, IrBinOp.BitAnd, 4, 4)
+        ], IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn a_string_address_constant_is_not_an_integer_range() {
+    let f = stringAddrFunc()
+    let state = ORangeState(Map<int, ORange>(), Map<int, ORange>(), Map<int, bool>(), Map<int, bool>())
+    var types = Map<int, IrTy>()
+    types[0] = IrTy.Int
+    oRangeStep(f, state, IrInstr.Const(0, IrConst.StrAddr(0)), types)
+    expect(len(state.temps)).toBe(0)
+    let m = emptyModuleOf(f)
+    rangeOptimizeFunction(m, f)
+}
+
+test fn a_known_non_negative_index_folds_the_compare_and_the_combine() {
+    let f = constIndexFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(branchTarget(f.blocks[0].term)).toBe(1)
+    expect(len(f.blocks[0].instrs)).toBe(2)
+}
+
+test fn a_branch_bounded_counter_proves_the_lower_bound() {
+    let f = counterLoopFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(branchTarget(f.blocks[2].term)).toBe(4)
+    expect(hasBinOpDef(f, 2, 6)).toBe(false)
+    expect(hasBinOpDef(f, 2, 8)).toBe(false)
+}
+
+/// The real expander shape: the loop header loads the counter once and the
+/// guard block compares that temp, not a fresh load. The range has to travel
+/// across the single-predecessor edge for the lower bound to fold.
+fn predecessorIndexFunc() -> IrFunc {
+    IrFunc("predecessor_index", "predecessor_index", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Const(2, IrConst.Int(2)),
+            IrInstr.BinOp(3, IrBinOp.Lt, 1, 2)
+        ], IrTerm.BranchIf(3, 2, 3)),
+        IrBlock(2, [
+            IrInstr.Const(4, IrConst.Int(0)),
+            IrInstr.BinOp(5, IrBinOp.Le, 4, 1),
+            IrInstr.BinOp(6, IrBinOp.Lt, 1, 2),
+            IrInstr.BinOp(7, IrBinOp.BitAnd, 5, 6)
+        ], IrTerm.BranchIf(7, 4, 5)),
+        IrBlock(3, List<IrInstr>(), IrTerm.Return(none)),
+        IrBlock(4, List<IrInstr>(), IrTerm.Branch(6)),
+        IrBlock(5, List<IrInstr>(), IrTerm.Branch(6)),
+        IrBlock(6, [
+            IrInstr.LoadSlot(8, 0),
+            IrInstr.Const(9, IrConst.Int(1)),
+            IrInstr.BinOp(10, IrBinOp.Add, 8, 9),
+            IrInstr.StoreSlot(0, 10)
+        ], IrTerm.Branch(1))
+    ], false, false, List<string>())
+}
+
+test fn a_counter_range_travels_to_a_successor_block() {
+    let f = predecessorIndexFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(branchTarget(f.blocks[2].term)).toBe(4)
+    expect(hasBinOpDef(f, 2, 5)).toBe(false)
+    expect(hasBinOpDef(f, 2, 7)).toBe(false)
+}
+
+/// The same guard when the bound has no constant value, so the loop header is
+/// the block that has to widen. Widening must stay on the header: if every
+/// block widened after five visits, the increment would spill into the
+/// negative half and the lower bound would be lost.
+fn unknownBoundLoopFunc() -> IrFunc {
+    IrFunc("unknown_bound_loop", "unknown_bound_loop", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 0),
+            IrInstr.LoadRaw(1, 0, IrTy.Int)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(2, 0),
+            IrInstr.BinOp(3, IrBinOp.Lt, 2, 1)
+        ], IrTerm.BranchIf(3, 2, 3)),
+        IrBlock(2, [
+            IrInstr.Const(4, IrConst.Int(0)),
+            IrInstr.BinOp(5, IrBinOp.Le, 4, 2),
+            IrInstr.BinOp(6, IrBinOp.Lt, 2, 1),
+            IrInstr.BinOp(7, IrBinOp.BitAnd, 5, 6)
+        ], IrTerm.BranchIf(7, 4, 5)),
+        IrBlock(3, List<IrInstr>(), IrTerm.Return(none)),
+        IrBlock(4, [
+            IrInstr.LoadSlot(8, 0),
+            IrInstr.Const(9, IrConst.Int(1)),
+            IrInstr.BinOp(10, IrBinOp.Add, 8, 9),
+            IrInstr.StoreSlot(0, 10)
+        ], IrTerm.Branch(1)),
+        IrBlock(5, List<IrInstr>(), IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn a_loop_with_an_unknown_bound_still_folds_the_lower_bound() {
+    let f = unknownBoundLoopFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(hasBinOpDef(f, 2, 5)).toBe(false)
+    expect(hasBinOpDef(f, 2, 7)).toBe(false)
+    expect(hasBinOpDef(f, 4, 10)).toBe(true)
+}
+
+test fn a_counter_that_can_wrap_keeps_the_compare() {
+    let f = wrappingCounterFunc()
+    let m = emptyModuleOf(f)
+    rangeOptimizeFunction(m, f)
+    expect(hasBinOpDef(f, 2, 6)).toBe(true)
+}
+
+/// A load from a slot no compare uses is stored into a slot that a later
+/// compare does use. The untracked load has to read as unknown, not as an empty
+/// range: the merge with the constant path would otherwise drop the first path
+/// and let the compare fold against a value it never proved.
+fn untrackedJoinFunc() -> IrFunc {
+    IrFunc("untracked_join", "untracked_join", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.StrAddr(0)),
+            IrInstr.LoadRaw(1, 0, IrTy.Int),
+            IrInstr.Const(2, IrConst.Int(0)),
+            IrInstr.BinOp(3, IrBinOp.Lt, 2, 1)
+        ], IrTerm.BranchIf(3, 1, 2)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(4, 1),
+            IrInstr.StoreSlot(0, 4)
+        ], IrTerm.Branch(3)),
+        IrBlock(2, [
+            IrInstr.Const(5, IrConst.Int(5)),
+            IrInstr.StoreSlot(0, 5)
+        ], IrTerm.Branch(3)),
+        IrBlock(3, [
+            IrInstr.LoadSlot(6, 0),
+            IrInstr.Const(7, IrConst.Int(0)),
+            IrInstr.BinOp(8, IrBinOp.Eq, 7, 6)
+        ], IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn an_unknown_join_does_not_narrow_an_untracked_slot() {
+    let f = untrackedJoinFunc()
+    let m = emptyModuleOf(f)
+    rangeOptimizeFunction(m, f)
+    expect(hasBinOpDef(f, 3, 8)).toBe(true)
+}
