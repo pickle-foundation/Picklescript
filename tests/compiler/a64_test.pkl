@@ -1,8 +1,8 @@
 module compiler.a64_test
 
 import { A64Buf, COND_EQ, REL_ABS64, REL_CALL26, REL_ADR_PREL_PG_HI21, REL_ADD_ABS_LO12_NC } from compiler.isa.a64.enc
-import { IrTy, IrInstr, IrTerm, IrParam, IrExport, IrBlock, IrFunc, emptyModule } from compiler.midend.ir
-import { arm64LowerModuleEx } from compiler.isa.a64.sel
+import { IrTy, IrBinOp, IrInstr, IrTerm, IrParam, IrExport, IrBlock, IrFunc, IrExtern, Callee, emptyModule } from compiler.midend.ir
+import { arm64LowerModuleEx, arm64LowerModuleExWith, a64Analyze } from compiler.isa.a64.sel
 import { DiagnosticSink } from compiler.support.diag
 import { hex2 } from compiler.isa.x64.enc
 
@@ -229,6 +229,44 @@ fn hexOfList(bs: List<int>) -> string {
     acc
 }
 
+/// Match an instruction word after masking the immediate and register fields.
+fn hasOpcode(bs: List<int>, mask: int, value: int) -> bool {
+    var i = 0
+    while (i + 3 < len(bs)) {
+        let word = bs[i] | (bs[i + 1] << 8) | (bs[i + 2] << 16) | (bs[i + 3] << 24)
+        if ((word & mask) == value) {
+            return true
+        }
+        i = i + 4
+    }
+    false
+}
+
+fn hasAdjacentOpcodes(bs: List<int>, firstMask: int, firstValue: int, secondMask: int, secondValue: int) -> bool {
+    var i = 0
+    while (i + 7 < len(bs)) {
+        let first = bs[i] | (bs[i + 1] << 8) | (bs[i + 2] << 16) | (bs[i + 3] << 24)
+        let second = bs[i + 4] | (bs[i + 5] << 8) | (bs[i + 6] << 16) | (bs[i + 7] << 24)
+        if ((first & firstMask) == firstValue && (second & secondMask) == secondValue) {
+            return true
+        }
+        i = i + 4
+    }
+    false
+}
+
+fn hasWord(bs: List<int>, value: int) -> bool {
+    var byteIndex = 0
+    while (byteIndex + 3 < len(bs)) {
+        let word = bs[byteIndex] | (bs[byteIndex + 1] << 8) | (bs[byteIndex + 2] << 16) | (bs[byteIndex + 3] << 24)
+        if (word == value) {
+            return true
+        }
+        byteIndex = byteIndex + 4
+    }
+    false
+}
+
 fn retSlot0() -> List<IrBlock> {
     var ins = List<IrInstr>()
     ins.push(IrInstr.LoadSlot(0, 0))
@@ -251,7 +289,7 @@ test fn exported_byte_parameters_are_masked_on_entry() {
     m.funcs.push(oneParamFunc("byte_id", "pkl_byte_id", IrTy.Int, IrTy.Int))
     var es = List<IrExport>()
     es.push(IrExport("pkl_byte_id", "pickle_byte_id", [IrTy.Bool], IrTy.Int))
-    match (arm64LowerModuleEx(m, DiagnosticSink(), es)) {
+    match (arm64LowerModuleExWith(m, DiagnosticSink(), es, false)) {
         case some(out) -> {
             let h = hexOfList(out.funcs[0].bytes)
             // movz x17, #255 ; and x0, x0, x17
@@ -273,7 +311,7 @@ test fn library_setup_reports_escaped_throws() {
     let f = IrFunc("setup", "pkl_library_setup", List<IrParam>(), IrTy.Unit, List<IrTy>(), 0, bs, false, false, List<string>())
     let m = emptyModule()
     m.funcs.push(f)
-    match (arm64LowerModuleEx(m, DiagnosticSink(), List<IrExport>())) {
+    match (arm64LowerModuleExWith(m, DiagnosticSink(), List<IrExport>(), false)) {
         case some(out) -> {
             let h = hexOfList(out.funcs[0].bytes)
             expect(h.contains("94000000")).toBe(true)
@@ -287,7 +325,7 @@ test fn library_setup_reports_escaped_throws() {
 test fn ordinary_functions_do_not_report_escaped_throws() {
     let m = emptyModule()
     m.funcs.push(oneParamFunc("plain", "pkl_plain", IrTy.Int, IrTy.Int))
-    match (arm64LowerModuleEx(m, DiagnosticSink(), List<IrExport>())) {
+    match (arm64LowerModuleExWith(m, DiagnosticSink(), List<IrExport>(), false)) {
         case some(out) -> {
             let h = hexOfList(out.funcs[0].bytes)
             expect(h.contains("94000000")).toBe(false)
@@ -304,11 +342,158 @@ test fn exported_bool_parameters_are_not_masked() {
     m.funcs.push(oneParamFunc("flag", "pkl_flag", IrTy.Bool, IrTy.Bool))
     var es = List<IrExport>()
     es.push(IrExport("pkl_flag", "pickle_flag", [IrTy.Bool], IrTy.Bool))
-    match (arm64LowerModuleEx(m, DiagnosticSink(), es)) {
+    match (arm64LowerModuleExWith(m, DiagnosticSink(), es, false)) {
         case some(out) -> {
             let h = hexOfList(out.funcs[0].bytes)
             expect(h.contains("d2801ff18a110000")).toBe(false)
         }
         case none -> expect(false).toBe(true)
     }
+}
+
+/// `Chartoi` is the zero-extension spelling the shared list expansion uses
+/// when a bool becomes a list word. A bool temp owns only its low byte, so
+/// the widening loads that byte with `ldrb` (which zero-extends) and stores
+/// the clean word with `str x`. A 64-bit `ldr` would carry the neighbouring
+/// slot bytes into the list.
+test fn char_to_int_zero_extends_a_bool_result() {
+    var compare = List<IrInstr>()
+    compare.push(IrInstr.LoadSlot(0, 0))
+    compare.push(IrInstr.LoadSlot(1, 1))
+    compare.push(IrInstr.BinOp(2, IrBinOp.Lt, 0, 1))
+    var widen = List<IrInstr>()
+    widen.push(IrInstr.Chartoi(3, 2))
+    var blocks = List<IrBlock>()
+    blocks.push(IrBlock(0, compare, IrTerm.Branch(1)))
+    blocks.push(IrBlock(1, widen, IrTerm.Return(3)))
+    let f = IrFunc("widen", "pkl_widen", List<IrParam>(), IrTy.Int, [IrTy.Int, IrTy.Int, IrTy.Int, IrTy.Int], 0, blocks, false, false, List<string>())
+    let m = emptyModule()
+    m.funcs.push(f)
+    match (arm64LowerModuleExWith(m, DiagnosticSink(), List<IrExport>(), false)) {
+        case some(out) -> {
+            let bs = out.funcs[0].bytes
+            // strb writes the bool's single byte home, then ldrb reads it
+            // back and str x stores the widened word.
+            expect(hasOpcode(bs, 0xFFC00000, 0x39000000)).toBe(true)
+            expect(hasAdjacentOpcodes(bs, 0xFFC00000, 0x39400000, 0xFFC00000, 0xF9000000)).toBe(true)
+        }
+        case none -> expect(false).toBe(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Register allocation. Register placement is the default, so the cases at the
+// top of this file pin the memory-only placement through the explicit switch,
+// while these cases exercise the allocated placement directly.
+// ---------------------------------------------------------------------------
+
+fn noMayGC() -> Map<string, bool> {
+    var may = {"": false}
+    may.remove("")
+    may
+}
+
+fn addFunction(slotTy: IrTy, result: IrTy) -> IrFunc {
+    var body = List<IrInstr>()
+    body.push(IrInstr.LoadSlot(0, 0))
+    body.push(IrInstr.LoadSlot(1, 1))
+    body.push(IrInstr.BinOp(2, IrBinOp.Add, 0, 1))
+    var blocks = List<IrBlock>()
+    blocks.push(IrBlock(0, body, IrTerm.Return(2)))
+    IrFunc("add", "pkl_add", List<IrParam>(), result, [slotTy, slotTy], 0, blocks, false, false, List<string>())
+}
+
+test fn fmov_and_uxtb_match_gnu_as() {
+    let buffer = A64Buf()
+    buffer.fmovDD(0, 1)
+    buffer.uxtb(0, 1)
+    expect(hexOf(buffer)).toBe("1e60402053001c20")
+}
+
+test fn register_homes_save_and_restore_the_return_value() {
+    let irModule = emptyModule()
+    let func = addFunction(IrTy.Int, IrTy.Int)
+    irModule.funcs.push(func)
+    let memory = a64Analyze(irModule, func, noMayGC(), false, false)
+    let registers = a64Analyze(irModule, func, noMayGC(), false, true)
+    expect(memory.regOf.has(2)).toBe(false)
+    // Two short-lived operands take caller-saved registers. The result is live
+    // at the epilogue call, so it takes a callee-saved one.
+    expect(registers.regOf[0]).toBe(9)
+    expect(registers.regOf[1]).toBe(10)
+    expect(registers.regOf[2]).toBe(19)
+    expect(registers.savedRegs[0]).toBe(19)
+    expect(registers.totalK).toBe(memory.totalK + 16)
+    match (arm64LowerModuleExWith(irModule, DiagnosticSink(), List<IrExport>(), true)) {
+        case some(artifact) -> {
+            let bytes = artifact.funcs[0].bytes
+            // str x19, [x28, #0] in the prologue
+            expect(hasWord(bytes, 0xF9000393)).toBe(true)
+            // ldr x19, [x28, #0] in the epilogue
+            expect(hasWord(bytes, 0xF9400393)).toBe(true)
+            // mov x0, x19 loads the return value
+            expect(hasWord(bytes, 0xAA1303E0)).toBe(true)
+        }
+        case none -> expect(false).toBe(true)
+    }
+    match (arm64LowerModuleExWith(irModule, DiagnosticSink(), List<IrExport>(), false)) {
+        case some(artifact) -> expect(hasWord(artifact.funcs[0].bytes, 0xF9000393)).toBe(false)
+        case none -> expect(false).toBe(true)
+    }
+}
+
+test fn float_temps_use_the_float_register_file() {
+    let irModule = emptyModule()
+    let func = addFunction(IrTy.Float, IrTy.Float)
+    irModule.funcs.push(func)
+    let registers = a64Analyze(irModule, func, noMayGC(), false, true)
+    expect(registers.fregOf[0]).toBe(16)
+    expect(registers.fregOf[1]).toBe(17)
+    expect(registers.fregOf[2]).toBe(8)
+    expect(registers.savedRegs[0]).toBe(8)
+    match (arm64LowerModuleExWith(irModule, DiagnosticSink(), List<IrExport>(), true)) {
+        case some(artifact) -> {
+            let bytes = artifact.funcs[0].bytes
+            // str d8, [x28, #0] and ldr d8, [x28, #0]
+            expect(hasWord(bytes, 0xFD000388)).toBe(true)
+            expect(hasWord(bytes, 0xFD400388)).toBe(true)
+            // fmov d0, d8 loads the return value
+            expect(hasWord(bytes, 0x1E604100)).toBe(true)
+        }
+        case none -> expect(false).toBe(true)
+    }
+}
+
+test fn a_managed_value_across_a_collection_keeps_its_cell() {
+    var body = List<IrInstr>()
+    body.push(IrInstr.LoadSlot(1, 0))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    var blocks = List<IrBlock>()
+    blocks.push(IrBlock(0, body, IrTerm.Return(none)))
+    let func = IrFunc("hold", "pkl_hold", List<IrParam>(), IrTy.Unit, [IrTy.Str], 0, blocks, false, false, List<string>())
+    let irModule = emptyModule()
+    irModule.funcs.push(func)
+    // An unknown extern may reach the collector, so the string has to stay
+    // visible in its root cell for the whole call range.
+    irModule.externs.push(IrExtern("pickle_mystery_hold", [IrTy.Str], IrTy.Unit))
+    let plan = a64Analyze(irModule, func, noMayGC(), false, true)
+    expect(plan.regOf.has(1)).toBe(false)
+    expect(plan.fregOf.has(1)).toBe(false)
+}
+
+test fn an_unmanaged_value_across_a_known_call_takes_x19() {
+    var body = List<IrInstr>()
+    body.push(IrInstr.LoadSlot(1, 0))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
+    var blocks = List<IrBlock>()
+    blocks.push(IrBlock(0, body, IrTerm.Return(none)))
+    let func = IrFunc("peek", "pkl_peek", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, blocks, false, false, List<string>())
+    let irModule = emptyModule()
+    irModule.funcs.push(func)
+    irModule.externs.push(IrExtern("pickle_list_len", [IrTy.Int], IrTy.Int))
+    let plan = a64Analyze(irModule, func, noMayGC(), false, true)
+    expect(plan.regOf[1]).toBe(19)
+    expect(plan.savedRegs[0]).toBe(19)
 }

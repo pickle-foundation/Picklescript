@@ -56,7 +56,7 @@ import { abiClassOwnedMaskOf, abiClassFinalizerOf } from runtime.object.abi_clas
 import { abiManagedRelease, abiRawParallelMode } from runtime.gc.abi_raw
 import { rawLockAcquire, rawLockRelease, rawParkOn, rawWakeOn, rawWakeAllOn } from runtime.concurrency.abi_lock
 import { MAP_BLOOM_OFF, MAP_ALLOC_SIZE } from runtime.gc.layout
-import { sysEnvPresent, sysEnvInt, sysExit } from runtime.system.abi_sys
+import { sysEnvPresent, sysEnvInt, sysExit, sysMonotonicNs } from runtime.system.abi_sys
 
 /// Managed class ids on object words (mirror of `runtime/object` labels).
 /// Word 1 carries the id; string's id is 0 (see `abi_raw`'s note on word 0's
@@ -113,8 +113,11 @@ const MARK_PINNED: int = 2
 /// `DEFAULT_AUTO_COLLECT_THRESHOLD` in object bytes (runtime/src/gc.rs:137),
 /// spelled out for image initialisation of `threshold`.
 const DEFAULT_AUTO_COLLECT_THRESHOLD: int = 8388608
-/// Adaptive threshold cap: `next.min(1 << 30)` (gc.rs:470).
-const GC_THRESHOLD_CAP: int = 1073741824
+/// Largest interval the adaptive policy will place between collections, in
+/// registered object bytes. It caps the FRESH allocation allowed above the live
+/// set, not the absolute trigger, so a large live heap cannot make the next
+/// cycle fire before its own marking cost is amortised.
+const GC_INTERVAL_CAP: int = 2147483648
 
 // ---------------------------------------------------------------- counters
 // The allocation-event seam (moved from `abi_raw`): bumped by the register
@@ -162,6 +165,9 @@ fn abiEngineResetCounters() {
 
 // ------------------------------------------------------------------- state
 var collections: int = 0
+/// Monotonic timestamp at which the previous cycle closed, for the time
+/// feedback. 0 means no cycle has run yet.
+var lastCycleEndNs: int = 0
 var threshold: int = 8388608
 var thresholdManual: int = 0
 var overrideThreshold: int = 0
@@ -185,25 +191,34 @@ var liveBytes: int = 0
 var collecting: int = 0
 
 /// The mark worklist: a raw word block of object addresses enqueued for
-/// tracing this cycle. Capacity is the registered count at mark start; freed at
-/// cycle end. Pointer + length live as image data so the trace helpers mutate
-/// them without pointer-to-local plumbing.
+/// tracing this cycle. The block is kept across cycles and grown only when the
+/// registered count needs more room; `markPendingLen` is the authoritative
+/// length, so the old contents never need clearing. Pointer and length live as
+/// image data so the trace helpers mutate them without pointer-to-local
+/// plumbing.
 var markPending: int = 0
 var markPendingLen: int = 0
+var markPendingCap: int = 0
 
 /// The membership set for one cycle: an open-addressing table of registered
 /// object addresses, sized to the next power of two at or above twice the
-/// registered count and ZEROED (the raw `alloc` is unzeroed), built once at the
-/// top of `abiEngineCollect` and freed at its end. The conservative user-class
-/// walk hands `geEnqueue` raw payload words that may be scalars, so membership
-/// must be answered WITHOUT dereferencing the candidate (native's exact
-/// managed-mask walk tests the candidate's own mark word instead). A linear
-/// scan over the registry made that test O(regCount) inside an O(edges) walk -
-/// quadratic on the multi-hundred-thousand-object graphs the self-hosted
-/// compiler builds, and the reason auto-collection had to be pinned off. Empty
-/// slots hold 0, which no live object address can be.
+/// registered count. The conservative user-class walk hands `geEnqueue` raw
+/// payload words that may be scalars, so membership must be answered WITHOUT
+/// dereferencing the candidate (native's exact managed-mask walk tests the
+/// candidate's own mark word instead). A linear scan over the registry made
+/// that test O(regCount) inside an O(edges) walk - quadratic on the
+/// multi-hundred-thousand-object graphs the self-hosted compiler builds, and
+/// the reason auto-collection had to be pinned off.
+///
+/// The table is kept across cycles. `regSetEpochBase` stamps each slot with the
+/// cycle that wrote it, so a slot is live only when its stamp equals
+/// `regSetEpoch`: no per-cycle zeroing, and a stale address can never be
+/// mistaken for a member. Address 0 is never a valid object, so a slot that was
+/// never written is simply stale.
 var regSetBase: int = 0
 var regSetCap: int = 0
+var regSetEpochBase: int = 0
+var regSetEpoch: int = 0
 
 /// The static-root registry: flat word block of `*mut PickleObject` cell
 /// addresses. Grown by doubling.
@@ -462,8 +477,8 @@ fn abiEngineUnregister(obj: *int) {
                 // subtraction below would come out of other threads' bytes.
                 regBytes = regBytes + ((owner as *int)[SHADOW_W_REG_BYTES])
                 (owner as *int)[SHADOW_W_REG_BYTES] = 0
-                psize = obj[2]
             }
+            psize = geBlockAllocSize(obj as int)
             regBytes = regBytes - psize
         }
         shadowCriticalExit()
@@ -473,10 +488,7 @@ fn abiEngineUnregister(obj: *int) {
         (regBase as *int)[i] = (regBase as *int)[regCount - 1]
         (regBase as *int)[regCount - 1] = 0
     }
-    var size = 0
-    unsafe {
-        size = obj[2]
-    }
+    let size = geBlockAllocSize(obj as int)
     regCount = regCount - 1
     regBytes = regBytes - size
     shadowCriticalExit()
@@ -563,11 +575,12 @@ fn abiEngineInitFromEnv() {
 /// each use inside a helper that cannot collect keeps this function int-only
 /// (zero managed temps), so it needs no frame at all.
 fn geRegObjSize(objAddr: int) -> int {
-    var size = 0
-    unsafe {
-        size = (objAddr as *int)[2]
-    }
-    return size
+    // The registration count and the sweep subtraction must name the same
+    // number or `regBytes` drifts every cycle. A map records MAP_OBJECT_SIZE
+    // in its header but reserves MAP_ALLOC_SIZE, and a string packs flags into
+    // the low bits of its size, so the header word alone is not the block
+    // price. `geBlockAllocSize` is the one definition of that price.
+    return geBlockAllocSize(objAddr)
 }
 
 /// Set the in-flight mark. Called before the growth/env-init section (and the
@@ -759,17 +772,76 @@ fn abiEngineRegister(objAddr: int) {
 }
 
 // ------------------------------------------------------------- the sweep
-/// The adaptive post-cycle target: the larger of the default threshold and
-/// twice the surviving live bytes, capped at 1 << 30 (`gc.rs:467-470`).
-fn geAdaptiveNext(live: int) -> int {
-    var next = DEFAULT_AUTO_COLLECT_THRESHOLD
-    if (live * 2 > next) {
-        next = live * 2
+/// The adaptive post-cycle target. The interval above the surviving live set is
+/// the largest of the default, one times the live set, twice the growth since
+/// the previous cycle, and twice the bytes actually allocated since the
+/// previous cycle, capped by `GC_INTERVAL_CAP`. The result is always
+/// `live + interval`, so the trigger can never sit below the heap it has to
+/// mark: a large live set gets proportionally more fresh allocation before the
+/// next cycle instead of collecting on a fixed byte budget.
+///
+/// `previous` is the live figure at the previous cycle (0 on the first one) and
+/// `allocated` is the registration traffic since that cycle. The allocation
+/// term matters when the live set is small but the workload churns: doubling it
+/// makes the interval grow geometrically (8 MiB, 16, 32, ...) until a cycle's
+/// marking cost is amortised, instead of re-collecting at the floor forever.
+/// The cap bounds the garbage that can accumulate.
+fn geAdaptiveNext(live: int, previous: int, allocated: int) -> int {
+    var interval = DEFAULT_AUTO_COLLECT_THRESHOLD
+    if (live > interval) {
+        interval = live
     }
-    if (next > GC_THRESHOLD_CAP) {
-        next = GC_THRESHOLD_CAP
+    var growth = live - previous
+    if (growth > 0 && growth * 2 > interval) {
+        interval = growth * 2
     }
-    return next
+    if (allocated * 2 > interval) {
+        interval = allocated * 2
+    }
+    if (interval > GC_INTERVAL_CAP) {
+        interval = GC_INTERVAL_CAP
+    }
+    return live + interval
+}
+
+/// Time feedback on top of the byte policy. Bytes alone cannot see how much a
+/// cycle costs: the self-hosted compiler keeps most of its graph in list and
+/// map spans, which register no object of their own, so a byte counter that
+/// only sees headers keeps firing at the floor while each cycle traces
+/// gigabytes of span words. The measured cycle cost and the mutator time it
+/// bought are the ground truth.
+///
+/// Target: at most one eighth of wall time inside the collector. When the last
+/// cycle exceeded that, grow the interval by the observed ratio (at least
+/// double, at most sixteen times, capped by `GC_INTERVAL_CAP`); when it stayed
+/// under, the byte policy's own target is cheap enough and is used as is, so
+/// the interval falls back after a heavy phase instead of staying inflated.
+///
+/// `mutatorNs` is 0 on the first cycle, when there is no previous cycle end to
+/// measure from; the byte policy answers then.
+fn geTimeAdjusted(base: int, live: int, costNs: int, mutatorNs: int) -> int {
+    if (mutatorNs <= 0 || costNs <= 0) {
+        return base
+    }
+    if (costNs * 8 <= mutatorNs) {
+        return base
+    }
+    var interval = base - live
+    if (interval < DEFAULT_AUTO_COLLECT_THRESHOLD) {
+        interval = DEFAULT_AUTO_COLLECT_THRESHOLD
+    }
+    var ratio = (costNs * 8) / (mutatorNs + 1)
+    if (ratio < 2) {
+        ratio = 2
+    }
+    if (ratio > 16) {
+        ratio = 16
+    }
+    interval = interval * ratio
+    if (interval > GC_INTERVAL_CAP) {
+        interval = GC_INTERVAL_CAP
+    }
+    return live + interval
 }
 
 /// A power-of-two capacity that holds `count` addresses at a load factor below
@@ -783,18 +855,22 @@ fn geSetCapFor(count: int) -> int {
 }
 
 /// Insert `address` into the cycle's membership set (open addressing, linear
-/// probing; address 0 is the empty marker). Idempotent.
+/// probing). Idempotent. A slot whose stamp is not the current epoch is stale
+/// and may be claimed immediately.
 fn geSetInsert(address: int) {
     var mask = regSetCap - 1
     var h = (address >> 3) & mask
     while (true) {
         var slot = 0
+        var stamp = 0
         unsafe {
             slot = (regSetBase as *int)[h]
+            stamp = (regSetEpochBase as *int)[h]
         }
-        if (slot == 0 || slot == address) {
+        if (stamp != regSetEpoch || slot == address) {
             unsafe {
                 (regSetBase as *int)[h] = address
+                (regSetEpochBase as *int)[h] = regSetEpoch
             }
             return
         }
@@ -804,16 +880,20 @@ fn geSetInsert(address: int) {
 
 /// Whether `candidate` is a registered object this cycle. Never dereferences the
 /// candidate, so it is safe on a raw payload word that is a scalar. O(1) on
-/// average instead of the old O(regCount) registry scan.
+/// average instead of the old O(regCount) registry scan. Only a slot stamped
+/// with the current epoch can answer yes, so reused tables never leak a
+/// previous cycle's membership.
 fn geSetHas(candidate: int) -> bool {
     var mask = regSetCap - 1
     var h = (candidate >> 3) & mask
     while (true) {
         var slot = 0
+        var stamp = 0
         unsafe {
             slot = (regSetBase as *int)[h]
+            stamp = (regSetEpochBase as *int)[h]
         }
-        if (slot == 0) {
+        if (stamp != regSetEpoch) {
             return false
         }
         if (slot == candidate) {
@@ -823,22 +903,38 @@ fn geSetHas(candidate: int) -> bool {
     }
 }
 
-/// Build the cycle's membership set from the current registry: allocate a
-/// zeroed table and insert every registered address. O(regCount).
+/// Start a new membership set for the current registry. The address and stamp
+/// blocks are kept across cycles and replaced only when the registered
+/// population outgrows them; bumping the epoch retires every old slot in O(1).
 fn geSetBuild() {
     let total = abiEngineRegisteredCount()
-    regSetCap = geSetCapFor(total)
-    unsafe {
-        regSetBase = alloc(int, regSetCap) as int
-    }
-    var i = 0
-    while (i < regSetCap) {
+    let needed = geSetCapFor(total)
+    if (needed > regSetCap) {
         unsafe {
-            (regSetBase as *int)[i] = 0
+            if (regSetBase != 0) {
+                free(regSetBase as *int)
+            }
+            if (regSetEpochBase != 0) {
+                free(regSetEpochBase as *int)
+            }
+            regSetBase = alloc(int, needed) as int
+            regSetEpochBase = alloc(int, needed) as int
         }
-        i = i + 1
+        // `alloc` is unzeroed, and a stale stamp that happens to equal the
+        // current epoch would make `geSetHas` read a stale address as a member.
+        // Clear the stamps once per growth; the epoch bump handles every cycle
+        // after that.
+        var stamp = 0
+        while (stamp < needed) {
+            unsafe {
+                (regSetEpochBase as *int)[stamp] = 0
+            }
+            stamp = stamp + 1
+        }
+        regSetCap = needed
     }
-    i = 0
+    regSetEpoch = regSetEpoch + 1
+    var i = 0
     while (i < total) {
         geSetInsert(abiEngineRegisteredAt(i))
         i = i + 1
@@ -1634,21 +1730,36 @@ fn abiEngineCollect(force: bool) {
         collecting = 1
     }
     collections = collections + 1
+    let cycleStartNs = sysMonotonicNs()
+    // Traffic since the previous cycle, before the sweep zeroes the per-thread
+    // words. The adaptive policy uses it to grow the interval on a workload
+    // that churns more than it retains.
+    let allocatedSince = abiEngineAllocBytes()
     var workCount = abiEngineRegisteredCount()
     if (workCount < 1) {
         workCount = 1
     }
-    unsafe {
-        markPending = alloc(int, workCount) as int
+    if (workCount > markPendingCap) {
+        // Grow geometrically so a steadily growing heap reallocates the
+        // worklist a logarithmic number of times, not once per cycle.
+        var capacity = markPendingCap
+        if (capacity == 0) {
+            capacity = 1024
+        }
+        while (capacity < workCount) {
+            capacity = capacity * 2
+        }
+        unsafe {
+            if (markPending != 0) {
+                free(markPending as *int)
+            }
+            markPending = alloc(int, capacity) as int
+        }
+        markPendingCap = capacity
     }
     markPendingLen = 0
     geSetBuild()
     geMarkFromRoots()
-    unsafe {
-        free(regSetBase as *int)
-    }
-    regSetBase = 0
-    regSetCap = 0
     // Compact sweep: one O(regCount) pass. Live objects are kept (mark cleared)
     // and packed toward the front; dead objects release their out-of-line span
     // and are freed, their bytes un-counted. This replaces a per-dead
@@ -1702,12 +1813,7 @@ fn abiEngineCollect(force: bool) {
     // collector (abiGcPoll returns early in the COLLECTING state).
     abiShadowReapDeadLocked()
     shadowRegistryLockRelease()
-    unsafe {
-        free(markPending as *int)
-    }
-    markPending = 0
     markPendingLen = 0
-    liveBytes = regBytes
     // Post-sweep finalizer phase, with `collecting` still 1 so a finalizer that
     // allocates cannot start a nested collection (native gc.rs runs its two
     // passes inside the same guard). Pass one runs finalizers and releases
@@ -1745,10 +1851,19 @@ fn abiEngineCollect(force: bool) {
         di = di + 1
     }
     defCount = 0
+    let previousLive = liveBytes
+    liveBytes = regBytes
+    let allocated = allocatedSince
+    let cycleCostNs = sysMonotonicNs() - cycleStartNs
     rawAllocCount = 0
     rawAllocBytes = 0
     if (thresholdManual == 0) {
-        threshold = geAdaptiveNext(liveBytes)
+        let base = geAdaptiveNext(liveBytes, previousLive, allocated)
+        var mutatorNs = 0
+        if (lastCycleEndNs != 0) {
+            mutatorNs = cycleStartNs - lastCycleEndNs
+        }
+        threshold = geTimeAdjusted(base, liveBytes, cycleCostNs, mutatorNs)
     }
     if (parallel != 0) {
         // Release the mutators. The flag is cleared before the walk, so a
@@ -1786,6 +1901,8 @@ fn abiEngineCollect(force: bool) {
     } else {
         collecting = 0
     }
+    let cycleEndNs = sysMonotonicNs()
+    lastCycleEndNs = cycleEndNs
 }
 
 // ------------------------------------------------------------- accessors
@@ -1817,6 +1934,19 @@ fn abiEngineSetThreshold(bytes: int) {
 
 fn abiEngineThresholdNow() -> int {
     return threshold
+}
+
+/// The adaptive policy's decision for one live/previous/allocated triple. The
+/// runtime suite uses it to pin the policy without building multi-gigabyte
+/// heaps.
+fn abiEngineAdaptiveNext(live: int, previous: int, allocated: int) -> int {
+    return geAdaptiveNext(live, previous, allocated)
+}
+
+/// The time-feedback decision, exposed so the runtime suite can pin it without
+/// building heaps whose collection takes seconds.
+fn abiEngineTimeAdjusted(base: int, live: int, costNs: int, mutatorNs: int) -> int {
+    return geTimeAdjusted(base, live, costNs, mutatorNs)
 }
 
 fn abiEngineLiveBytesNow() -> int {

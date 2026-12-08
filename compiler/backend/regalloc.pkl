@@ -1,0 +1,577 @@
+module compiler.backend.regalloc
+
+// ---------------------------------------------------------------------------
+// Shared linear-scan register allocation.
+//
+// The allocator is target-parameterized: an `AllocDesc` supplies the integer
+// and float register sets, split into caller-saved and callee-saved. The
+// algorithm is the same for every target.
+//
+// Intervals come from `compiler.backend.liveness` and carry the facts the
+// allocator needs:
+//
+//   * values that cross a call may not take a caller-saved register;
+//   * a managed value live across a collecting call must keep its frame cell,
+//     so it is never assigned a register;
+//   * a fixed register is an instruction constraint (division, shift counts,
+//     argument locations) and may evict an ordinary assignment;
+//   * a hint is a preference, never a requirement.
+//
+// Spilling leaves the value in its existing frame home. The allocator numbers
+// a spill slot for every spilled value so a later frame planner can reserve
+// one, and so a dump stays stable.
+//
+// Determinism: intervals are processed by (firstPos, value), free registers
+// are taken in the order the target lists them, and the active list is ordered
+// by (lastPos, value). No map iteration order influences an assignment. Integer
+// and float register numbers share a namespace on AArch64, so occupancy is
+// keyed by class as well and x9 never blocks d9.
+// ---------------------------------------------------------------------------
+
+const REG_CLASS_INT: int = 1
+const REG_CLASS_FLOAT: int = 2
+
+/// One virtual value to place.
+class AllocInterval {
+    var value: int
+    var regClass: int
+    var firstPos: int
+    var lastPos: int
+    var useCount: int
+    var crossesCall: bool
+    /// Live across a call that can run the collector and managed by the GC.
+    var managedAcrossCollect: bool
+    /// Preferred register, or -1.
+    var hintReg: int
+    /// Required register, or -1.
+    var fixedReg: int
+
+    constructor(
+        value: int,
+        regClass: int,
+        firstPos: int,
+        lastPos: int,
+        useCount: int,
+        crossesCall: bool,
+        managedAcrossCollect: bool,
+        hintReg: int,
+        fixedReg: int
+    ) {
+        this.value = value
+        this.regClass = regClass
+        this.firstPos = firstPos
+        this.lastPos = lastPos
+        this.useCount = useCount
+        this.crossesCall = crossesCall
+        this.managedAcrossCollect = managedAcrossCollect
+        this.hintReg = hintReg
+        this.fixedReg = fixedReg
+    }
+}
+
+/// Target register sets. Register ids are the target's own numbering; the
+/// allocator never interprets them. List order is the preference order.
+class AllocDesc {
+    var intCallerSaved: List<int>
+    var intCalleeSaved: List<int>
+    var floatCallerSaved: List<int>
+    var floatCalleeSaved: List<int>
+
+    constructor(
+        intCallerSaved: List<int>,
+        intCalleeSaved: List<int>,
+        floatCallerSaved: List<int>,
+        floatCalleeSaved: List<int>
+    ) {
+        this.intCallerSaved = intCallerSaved
+        this.intCalleeSaved = intCalleeSaved
+        this.floatCallerSaved = floatCallerSaved
+        this.floatCalleeSaved = floatCalleeSaved
+    }
+}
+
+/// The placement: one physical register or one spill slot per value.
+class Allocation {
+    var regOf: Map<int, int>
+    var spillSlotOf: Map<int, int>
+    /// Callee-saved registers this function must save, in target order.
+    var savedRegs: List<int>
+
+    constructor(regOf: Map<int, int>, spillSlotOf: Map<int, int>, savedRegs: List<int>) {
+        this.regOf = regOf
+        this.spillSlotOf = spillSlotOf
+        this.savedRegs = savedRegs
+    }
+
+    fn registerOf(value: int) -> int {
+        if (this.regOf.has(value)) {
+            this.regOf[value]
+        } else {
+            0 - 1
+        }
+    }
+
+    fn isSpilled(value: int) -> bool {
+        this.spillSlotOf.has(value)
+    }
+
+    fn spillSlot(value: int) -> int {
+        if (this.spillSlotOf.has(value)) {
+            this.spillSlotOf[value]
+        } else {
+            0 - 1
+        }
+    }
+}
+
+fn emptySet() -> Map<int, bool> {
+    var values = {0: false}
+    values.remove(0)
+    values
+}
+
+fn emptyRegs() -> Map<int, int> {
+    var values = {0: 0}
+    values.remove(0)
+    values
+}
+
+fn registerListOf(desc: AllocDesc, regClass: int, calleeSaved: bool) -> List<int> {
+    if (regClass == REG_CLASS_FLOAT) {
+        if (calleeSaved) {
+            desc.floatCalleeSaved
+        } else {
+            desc.floatCallerSaved
+        }
+    } else {
+        if (calleeSaved) {
+            desc.intCalleeSaved
+        } else {
+            desc.intCallerSaved
+        }
+    }
+}
+
+fn registerListHas(registers: List<int>, reg: int) -> bool {
+    for (candidate in registers) {
+        if (candidate == reg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `reg` may hold `interval`: same class, and callee-saved when the
+/// value crosses a call.
+fn registerAllowed(desc: AllocDesc, interval: AllocInterval, reg: int) -> bool {
+    if (registerListHas(registerListOf(desc, interval.regClass, false), reg)) {
+        return !interval.crossesCall
+    }
+    registerListHas(registerListOf(desc, interval.regClass, true), reg)
+}
+
+/// Physical register numbers are per class: x9 and d9 are different registers
+/// that happen to share the number 9. The allocator keys every occupancy check
+/// by class so one file never blocks the other.
+fn registerKey(regClass: int, reg: int) -> int {
+    if (regClass == REG_CLASS_FLOAT) {
+        64 + reg
+    } else {
+        reg
+    }
+}
+
+fn firstFree(registers: List<int>, used: Map<int, bool>, regClass: int) -> int {
+    for (reg in registers) {
+        if (!used.has(registerKey(regClass, reg))) {
+            return reg
+        }
+    }
+    0 - 1
+}
+
+/// Prefer the hint, then caller-saved for a short range, then callee-saved.
+fn findFreeRegister(desc: AllocDesc, interval: AllocInterval, used: Map<int, bool>) -> int {
+    if (interval.hintReg >= 0 && !used.has(registerKey(interval.regClass, interval.hintReg))
+        && registerAllowed(desc, interval, interval.hintReg)) {
+        return interval.hintReg
+    }
+    if (!interval.crossesCall) {
+        let callerSaved = firstFree(registerListOf(desc, interval.regClass, false), used, interval.regClass)
+        if (callerSaved >= 0) {
+            return callerSaved
+        }
+    }
+    firstFree(registerListOf(desc, interval.regClass, true), used, interval.regClass)
+}
+
+fn sortIntervals(intervals: List<AllocInterval>) {
+    var index = 1
+    while (index < len(intervals)) {
+        let item = intervals[index]
+        var hole = index - 1
+        while (hole >= 0 && (intervals[hole].firstPos > item.firstPos
+            || (intervals[hole].firstPos == item.firstPos && intervals[hole].value > item.value))) {
+            intervals[hole + 1] = intervals[hole]
+            hole = hole - 1
+        }
+        intervals[hole + 1] = item
+        index = index + 1
+    }
+}
+
+fn insertActive(active: List<AllocInterval>, interval: AllocInterval) {
+    var at = 0
+    while (at < len(active) && (active[at].lastPos < interval.lastPos
+        || (active[at].lastPos == interval.lastPos && active[at].value < interval.value))) {
+        at = at + 1
+    }
+    active.insert(at, interval)
+}
+
+/// Index in `active` of the value occupying `reg` in `regClass`, or -1.
+fn occupantOf(active: List<AllocInterval>, regOf: Map<int, int>, regClass: int, reg: int) -> int {
+    var index = 0
+    while (index < len(active)) {
+        if (active[index].regClass == regClass && regOf.has(active[index].value)
+            && regOf[active[index].value] == reg) {
+            return index
+        }
+        index = index + 1
+    }
+    0 - 1
+}
+
+/// The active interval with the furthest end that `interval` could evict, or
+/// -1. Fixed intervals are never evicted.
+fn evictionVictim(
+    desc: AllocDesc,
+    interval: AllocInterval,
+    active: List<AllocInterval>,
+    regOf: Map<int, int>
+) -> int {
+    var best = 0 - 1
+    var index = 0
+    while (index < len(active)) {
+        let candidate = active[index]
+        if (candidate.fixedReg < 0 && candidate.regClass == interval.regClass
+            && regOf.has(candidate.value)
+            && registerAllowed(desc, interval, regOf[candidate.value])
+            && candidate.lastPos > interval.lastPos) {
+            if (best < 0 || candidate.lastPos > active[best].lastPos) {
+                best = index
+            }
+        }
+        index = index + 1
+    }
+    best
+}
+
+fn markSpilled(value: int, spillSlotOf: Map<int, int>) {
+    spillSlotOf[value] = len(spillSlotOf)
+}
+
+/// Run the shared linear scan.
+fn allocate(intervals: List<AllocInterval>, desc: AllocDesc) -> Allocation {
+    var ordered: List<AllocInterval> = []
+    for (interval in intervals) {
+        ordered.push(interval)
+    }
+    sortIntervals(ordered)
+
+    var used = emptySet()
+    var regOf = emptyRegs()
+    var spillSlotOf = emptyRegs()
+    var active: List<AllocInterval> = []
+
+    for (interval in ordered) {
+        // Retire every range that ended before this one starts.
+        var live: List<AllocInterval> = []
+        for (retired in active) {
+            if (retired.lastPos < interval.firstPos) {
+                if (regOf.has(retired.value)) {
+                    used.remove(registerKey(retired.regClass, regOf[retired.value]))
+                }
+            } else {
+                live.push(retired)
+            }
+        }
+        active = live
+
+        if (interval.managedAcrossCollect) {
+            // The root cell is the only safe location across the collection.
+            markSpilled(interval.value, spillSlotOf)
+            continue
+        }
+
+        if (interval.fixedReg >= 0) {
+            let reg = interval.fixedReg
+            if (!used.has(registerKey(interval.regClass, reg))) {
+                regOf[interval.value] = reg
+                used[registerKey(interval.regClass, reg)] = true
+                insertActive(active, interval)
+            } else {
+                let occupied = occupantOf(active, regOf, interval.regClass, reg)
+                var evicted = false
+                if (occupied >= 0) {
+                    let holder = active[occupied]
+                    if (holder.fixedReg < 0) {
+                        used.remove(registerKey(interval.regClass, reg))
+                        regOf.remove(holder.value)
+                        markSpilled(holder.value, spillSlotOf)
+                        active.remove(occupied)
+                        evicted = true
+                    }
+                }
+                if (evicted) {
+                    regOf[interval.value] = reg
+                    used[registerKey(interval.regClass, reg)] = true
+                    insertActive(active, interval)
+                } else {
+                    markSpilled(interval.value, spillSlotOf)
+                }
+            }
+            continue
+        }
+
+        var reg = findFreeRegister(desc, interval, used)
+        if (reg < 0) {
+            let victimIndex = evictionVictim(desc, interval, active, regOf)
+            if (victimIndex >= 0) {
+                let victim = active[victimIndex]
+                reg = regOf[victim.value]
+                used.remove(registerKey(victim.regClass, reg))
+                regOf.remove(victim.value)
+                markSpilled(victim.value, spillSlotOf)
+                active.remove(victimIndex)
+            }
+        }
+        if (reg < 0) {
+            markSpilled(interval.value, spillSlotOf)
+        } else {
+            regOf[interval.value] = reg
+            used[registerKey(interval.regClass, reg)] = true
+            insertActive(active, interval)
+        }
+    }
+
+    var savedRegs: List<int> = []
+    var assigned = emptySet()
+    for (interval in ordered) {
+        if (regOf.has(interval.value)) {
+            assigned[registerKey(interval.regClass, regOf[interval.value])] = true
+        }
+    }
+    let intCallee = desc.intCalleeSaved
+    let floatCallee = desc.floatCalleeSaved
+    for (reg in intCallee) {
+        if (assigned.has(registerKey(REG_CLASS_INT, reg))) {
+            savedRegs.push(reg)
+        }
+    }
+    for (reg in floatCallee) {
+        if (assigned.has(registerKey(REG_CLASS_FLOAT, reg))) {
+            savedRegs.push(reg)
+        }
+    }
+    Allocation(regOf, spillSlotOf, savedRegs)
+}
+
+fn registerClassValue(regClass: int) -> string {
+    if (regClass == REG_CLASS_FLOAT) {
+        "float"
+    } else {
+        "int"
+    }
+}
+
+fn registerLocation(allocation: Allocation, interval: AllocInterval) -> string {
+    if (allocation.regOf.has(interval.value)) {
+        if (interval.regClass == REG_CLASS_FLOAT) {
+            return "d" + str(allocation.regOf[interval.value])
+        }
+        return "r" + str(allocation.regOf[interval.value])
+    }
+    "spill" + str(allocation.spillSlotOf[interval.value])
+}
+
+fn sortedValues(intervals: List<AllocInterval>) -> List<int> {
+    var values: List<int> = []
+    for (interval in intervals) {
+        values.push(interval.value)
+    }
+    var index = 1
+    while (index < len(values)) {
+        let item = values[index]
+        var hole = index - 1
+        while (hole >= 0 && values[hole] > item) {
+            values[hole + 1] = values[hole]
+            hole = hole - 1
+        }
+        values[hole + 1] = item
+        index = index + 1
+    }
+    values
+}
+
+fn intervalOf(intervals: List<AllocInterval>, value: int) -> AllocInterval? {
+    for (interval in intervals) {
+        if (interval.value == value) {
+            return interval
+        }
+    }
+    none
+}
+
+fn flag(value: bool) -> string {
+    if (value) {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// Deterministic allocation dump, one line per value in ascending id order.
+/// Suitable for diffing between two compilers or two allocator revisions.
+fn allocationDump(name: string, intervals: List<AllocInterval>, allocation: Allocation) -> string {
+    var text = "alloc " + name + "\n"
+    for (value in sortedValues(intervals)) {
+        if (let some(interval) = intervalOf(intervals, value)) {
+            var hint = ""
+            if (interval.hintReg >= 0) {
+                hint = " hint=r" + str(interval.hintReg)
+            }
+            var fixed = ""
+            if (interval.fixedReg >= 0) {
+                fixed = " fixed=r" + str(interval.fixedReg)
+            }
+            text = text + "  v" + str(value)
+                + " " + registerClassValue(interval.regClass)
+                + " [" + str(interval.firstPos) + "," + str(interval.lastPos) + "]"
+                + " uses=" + str(interval.useCount)
+                + " call=" + flag(interval.crossesCall)
+                + " collect=" + flag(interval.managedAcrossCollect)
+                + hint + fixed
+                + " -> " + registerLocation(allocation, interval)
+                + "\n"
+        }
+    }
+    var saved = ""
+    var first = true
+    for (reg in allocation.savedRegs) {
+        if (!first) {
+            saved = saved + ","
+        }
+        saved = saved + "r" + str(reg)
+        first = false
+    }
+    text = text + "  saved=" + saved + " spills=" + str(len(allocation.spillSlotOf)) + "\n"
+    text
+}
+
+/// Check the invariants the allocator promises. Returns one message per
+/// violation; empty means the placement is sound.
+fn verifyAllocation(intervals: List<AllocInterval>, desc: AllocDesc, allocation: Allocation) -> List<string> {
+    var errors: List<string> = []
+
+    var ordered: List<AllocInterval> = []
+    for (interval in intervals) {
+        ordered.push(interval)
+    }
+    sortIntervals(ordered)
+
+    var spillSlots: List<int> = []
+    for (interval in ordered) {
+        let hasRegister = allocation.regOf.has(interval.value)
+        let hasSpill = allocation.spillSlotOf.has(interval.value)
+        if (hasRegister == hasSpill) {
+            errors.push("v" + str(interval.value) + " has no location or two locations")
+            continue
+        }
+        if (hasSpill) {
+            spillSlots.push(allocation.spillSlotOf[interval.value])
+        }
+        if (interval.managedAcrossCollect && hasRegister) {
+            errors.push("v" + str(interval.value) + " is managed across a collection but has a register")
+        }
+        if (hasRegister) {
+            let reg = allocation.regOf[interval.value]
+            if (!registerListHas(registerListOf(desc, interval.regClass, false), reg)
+                && !registerListHas(registerListOf(desc, interval.regClass, true), reg)) {
+                errors.push("v" + str(interval.value) + " uses register " + str(reg) + " outside its class")
+            }
+            if (interval.crossesCall && !registerListHas(registerListOf(desc, interval.regClass, true), reg)) {
+                errors.push("v" + str(interval.value) + " crosses a call in caller-saved register " + str(reg))
+            }
+        }
+        if (interval.fixedReg >= 0 && (!hasRegister || allocation.regOf[interval.value] != interval.fixedReg)) {
+            errors.push("v" + str(interval.value) + " does not honor fixed register " + str(interval.fixedReg))
+        }
+    }
+
+    // Two ranges that overlap may not share a register. Ranges are sorted by
+    // start, so one end per register is enough. The key carries the class,
+    // because x9 and d9 are different physical registers.
+    var lastOfReg = emptyRegs()
+    var live = emptySet()
+    for (interval in ordered) {
+        if (allocation.regOf.has(interval.value)) {
+            let reg = allocation.regOf[interval.value]
+            let key = registerKey(interval.regClass, reg)
+            if (live.has(key) && lastOfReg[key] >= interval.firstPos) {
+                errors.push("v" + str(interval.value) + " overlaps another value in register " + str(reg))
+            }
+            live[key] = true
+            if (!lastOfReg.has(key) || interval.lastPos > lastOfReg[key]) {
+                lastOfReg[key] = interval.lastPos
+            }
+        }
+    }
+
+    // Spill slots are dense and unique.
+    var index = 1
+    while (index < len(spillSlots)) {
+        let item = spillSlots[index]
+        var hole = index - 1
+        while (hole >= 0 && spillSlots[hole] > item) {
+            spillSlots[hole + 1] = spillSlots[hole]
+            hole = hole - 1
+        }
+        spillSlots[hole + 1] = item
+        index = index + 1
+    }
+    index = 0
+    while (index < len(spillSlots)) {
+        if (spillSlots[index] != index) {
+            errors.push("spill slots are not dense at index " + str(index))
+            break
+        }
+        index = index + 1
+    }
+
+    // The save list must be exactly the callee-saved registers in use.
+    var expected: List<int> = []
+    for (reg in desc.intCalleeSaved) {
+        if (live.has(registerKey(REG_CLASS_INT, reg))) {
+            expected.push(reg)
+        }
+    }
+    for (reg in desc.floatCalleeSaved) {
+        if (live.has(registerKey(REG_CLASS_FLOAT, reg))) {
+            expected.push(reg)
+        }
+    }
+    if (len(expected) != len(allocation.savedRegs)) {
+        errors.push("saved register list has the wrong length")
+    } else {
+        index = 0
+        while (index < len(expected)) {
+            if (expected[index] != allocation.savedRegs[index]) {
+                errors.push("saved register list differs at index " + str(index))
+                break
+            }
+            index = index + 1
+        }
+    }
+    errors
+}

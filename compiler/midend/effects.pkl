@@ -1,0 +1,326 @@
+module compiler.midend.effects
+
+import { Callee, IrFunc, IrInstr, IrModule } from compiler.midend.ir
+import { ALIAS_ALL, ALIAS_GLOBAL, ALIAS_HEAP, ALIAS_RAW } from compiler.midend.mir
+
+// ---------------------------------------------------------------------------
+// Call effect summaries.
+//
+// A summary answers four questions about one call: which alias classes it may
+// read, which it may write, whether it can reach a collection, and whether it
+// can throw. The first two are a coarse alias model, not a proof: an unknown
+// call reads and writes every class, and any call at all is treated as throwing
+// until a precise contract exists. This is deliberately conservative. The
+// mayGC bit is the exception: the runtime's collecting entry points are a known
+// finite set, and the frame plan already depends on that whitelist.
+//
+// Alias classes name the kind of storage, not a proof of non-aliasing. Two
+// different lists are both ALIAS_LIST; a call that writes one therefore
+// invalidates loads from both unless a later pass proves otherwise.
+// ---------------------------------------------------------------------------
+
+/// The one leaf that is allowed to be a collection trigger: the runtime calls it
+/// to run a collection, and `computeMayGC` seeds the may-GC set with it.
+const ENGINE_REGISTER_SYMBOL: string = "pkl_abiEngineRegister"
+
+class Effects {
+    /// Alias classes this call may read.
+    var reads: int
+    /// Alias classes this call may write.
+    var writes: int
+    var mayGC: bool
+    var mayThrow: bool
+
+    constructor(reads: int, writes: int, mayGC: bool, mayThrow: bool) {
+        this.reads = reads
+        this.writes = writes
+        this.mayGC = mayGC
+        this.mayThrow = mayThrow
+    }
+
+    fn readsClass(aliasClass: int) -> bool {
+        (this.reads & aliasClass) != 0
+    }
+
+    fn writesClass(aliasClass: int) -> bool {
+        (this.writes & aliasClass) != 0
+    }
+}
+
+/// A call that can observe and change nothing: a pure arithmetic helper.
+fn noEffects() -> Effects {
+    Effects(0, 0, false, false)
+}
+
+/// Conservative summary: every alias class, collection possible, throw
+/// possible. This is what an unknown extern, an indirect call and an
+/// uncompiled body receive.
+fn fullEffects() -> Effects {
+    Effects(ALIAS_ALL, ALIAS_ALL, true, true)
+}
+
+fn joinEffects(left: Effects, right: Effects) -> Effects {
+    Effects(left.reads | right.reads, left.writes | right.writes, left.mayGC || right.mayGC, left.mayThrow || right.mayThrow)
+}
+
+fn effectsEqual(left: Effects, right: Effects) -> bool {
+    left.reads == right.reads && left.writes == right.writes && left.mayGC == right.mayGC && left.mayThrow == right.mayThrow
+}
+
+/// Whether a call to this extern symbol can reach a collection. The compiler
+/// emits `pickle_*` calls for every runtime operation, and only the allocating
+/// ones can collect. Whitelisting the read-only/arithmetic entry points is what
+/// lets hot lookups (`pickle_map_get`, `pickle_list_get`, `pickle_unbox_i64`, ...)
+/// drop their shadow frame entirely, in user programs as well as the runtime.
+/// Everything not listed stays conservative: a wrong "cannot collect" would
+/// leave live locals invisible while the GC runs.
+fn externMayCollect(symbol: string) -> bool {
+    if (symbol == "pickle_map_get" || symbol == "pickle_map_get_boxed"
+        || symbol == "pickle_map_has" || symbol == "pickle_map_len"
+        || symbol == "pickle_list_get" || symbol == "pickle_list_len"
+        || symbol == "pickle_str_len" || symbol == "pickle_str_cmp"
+        || symbol == "pickle_str_get" || symbol == "pickle_str_contains"
+        || symbol == "pickle_str_starts_with" || symbol == "pickle_str_ends_with"
+        || symbol == "pickle_str_index_of" || symbol == "pickle_str_last_index_of"
+        || symbol == "pickle_str_count"
+        || symbol == "pickle_unbox_i64" || symbol == "pickle_unbox_char"
+        || symbol == "pickle_unbox_bool" || symbol == "pickle_unbox_f64"
+        || symbol == "pickle_fmod"
+        || symbol == "pickle_obj_slot_get" || symbol == "pickle_obj_slot_set"
+        || symbol == "pickle_tuple_field"
+        || symbol == "pickle_enum_tag" || symbol == "pickle_enum_field"
+        || symbol == "pickle_enum_set_field"
+        || symbol == "pickle_enum_eq" || symbol == "pickle_union_eq"
+        || symbol == "pickle_class_is" || symbol == "pickle_class_is_exact"
+        || symbol == "pickle_iface_method" || symbol == "pickle_iface_cast"
+        || symbol == "pickle_int_pow"
+        // Fatal panic paths never return to the caller: they write stderr and
+        // exit the process. A function whose only collecting-looking call is a
+        // panic therefore has no live root to protect across it, and the cold
+        // arm should not force a shadow frame onto every call of the hot body.
+        // This is why an exhaustive `match` helper used to push a frame even
+        // though its only calls were tag/field reads.
+        || symbol == "pickle_panic_no_match"
+        || symbol == "pickle_panic_none_unwrap"
+        || symbol == "pickle_panic_none_expect"
+        || symbol == "pickle_panic_no_iface_method"
+        || symbol == "pickle_panic_arity_diff"
+        || symbol == "pickle_panic_abstract"
+        // Win32/CRT primitives: the heap, TLS, memory-copy and process-exit
+        // entry points are OS calls; they can never re-enter PickleScript code,
+        // so they cannot reach the collection trigger. `__imp_ExitProcess` is
+        // listed because the allocator's failure path calls it: leaving it out
+        // made every allocating helper transitively may-GC, which put a shadow
+        // push/pop around every string/map/list operation. The same applies to
+        // `memcpy`/`memset`, which every string builder calls.
+        || symbol == "__imp_HeapAlloc" || symbol == "__imp_HeapFree"
+        || symbol == "__imp_GetProcessHeap" || symbol == "__imp_ExitProcess"
+        || symbol == "__imp_TlsAlloc" || symbol == "__imp_TlsGetValue"
+        || symbol == "__imp_TlsSetValue"
+        // Freestanding Linux primitives. `pkl_syscall` is one `syscall`
+        // instruction, `pkl_cas` one `lock cmpxchg`, and `pkl_thread_spawn`
+        // returns in the parent after `clone`; none of them can run
+        // PickleScript code on the calling thread. Leaving `pkl_syscall` out
+        // marked the raw heap may-GC, which put a shadow frame on
+        // `sysHeapAlloc`; that prologue re-entered `tlsInit` through
+        // `sysTlsGet` while `tlsInit` already held its own lock, so the first
+        // TLS use deadlocked before `--version` printed anything. `pkl_cas`
+        // matters for the same reason: every futex lock is built on it.
+        || symbol == "__imp_pkl_syscall" || symbol == "__imp_pkl_cas"
+        || symbol == "__imp_pkl_thread_spawn"
+        // Console writes. `abi_panic`/`abi_expect`/the fatal channel write to
+        // stderr through these, and any diagnostic built on them is a leaf: a
+        // WriteFile cannot re-enter PickleScript code, so it cannot reach the
+        // collection trigger.
+        || symbol == "__imp_GetStdHandle"
+        || symbol == "__imp_WriteFile"
+        // Win32 synchronization primitives. An SRW lock / condition variable
+        // call is a kernel transition; it can never run PickleScript code, so a
+        // function whose only "allocating" call is one of these cannot reach
+        // the collection trigger. They are listed deliberately: the collector's
+        // sweep takes the chunk lock through `abiManagedRelease`, and leaving
+        // the SRW imports unlisted marked the whole sweep may-GC. That put a
+        // shadow frame on `geSweepBlock`, whose prologue then re-entered the
+        // non-recursive registry lock the sweep already holds (self-deadlock).
+        || symbol == "__imp_AcquireSRWLockExclusive"
+        || symbol == "__imp_TryAcquireSRWLockExclusive"
+        || symbol == "__imp_ReleaseSRWLockExclusive"
+        || symbol == "__imp_SleepConditionVariableSRW"
+        || symbol == "__imp_WakeConditionVariable"
+        || symbol == "__imp_WakeAllConditionVariable"
+        || symbol == "__imp_memcpy" || symbol == "__imp_memmove"
+        || symbol == "__imp_memset" || symbol == "__imp_memcmp"
+        // Raw heap allocation/free: `pickle_raw_alloc` is the `alloc(int, n)`
+        // builtin's HeapAlloc wrapper (with `pickle_raw_free` its HeapFree
+        // pair). Neither registers a managed object nor reaches
+        // `abiEngineRegister`, so a caller holding only its own homes across
+        // one can never observe a collection. Leaving these out marked every
+        // function that touches `alloc` may-GC - including `str(int)`'s
+        // intern-table init, which put a 17-cell shadow frame on the hottest
+        // string helper in the benchmark.
+        || symbol == "pickle_raw_alloc" || symbol == "pickle_raw_free"
+        // Pure string -> string builders. `abi_string`'s newStr/builders
+        // deliberately do NOT register their blocks (see that module's header):
+        // strings allocate from the managed arena and never enter the
+        // sweepability registry, so no path below reaches the collection
+        // trigger. Only string-to-string entries are listed; the split/chars
+        // family creates lists through `abiListNew`, which does register, and
+        // stays conservative.
+        || symbol == "pickle_str_concat" || symbol == "pickle_str_append_owned"
+        || symbol == "pickle_str_from_i64" || symbol == "pickle_str_from_bytes"
+        || symbol == "pickle_str_from_cstr" || symbol == "pickle_str_to_cstr"
+        || symbol == "pickle_str_data"
+        || symbol == "pickle_str_from_bool" || symbol == "pickle_str_from_byte"
+        || symbol == "pickle_str_from_char" || symbol == "pickle_str_substring"
+        || symbol == "pickle_str_set" || symbol == "pickle_str_repeat"
+        || symbol == "pickle_str_replace" || symbol == "pickle_str_replace_first"
+        || symbol == "pickle_str_to_lower" || symbol == "pickle_str_to_upper"
+        || symbol == "pickle_str_trim" || symbol == "pickle_str_trim_start"
+        || symbol == "pickle_str_trim_end"
+        || symbol == "pickle_str_pad_start" || symbol == "pickle_str_pad_end"
+        || symbol == "pickle_str_strip_prefix" || symbol == "pickle_str_strip_suffix") {
+        return false
+        }
+    true
+}
+
+/// Effect summary of a call to an extern symbol. Only mayGC is precise today;
+/// an extern has no body the compiler can inspect, so it reads and writes every
+/// alias class and may throw. The allocating entry points also may collect.
+fn externEffects(symbol: string) -> Effects {
+    Effects(ALIAS_ALL, ALIAS_ALL, externMayCollect(symbol), true)
+}
+
+/// Whether a direct call to `symbol` can reach a collection. Kept as the narrow
+/// predicate the frame plan consumes.
+fn computeMayGC(irModule: IrModule) -> Map<string, bool> {
+    var mayCollect: Map<string, bool> = {"": false}
+    mayCollect.remove("")
+    var functionIndex = 0
+    while (functionIndex < len(irModule.funcs)) {
+        let func = irModule.funcs[functionIndex]
+        if (func.symbol == ENGINE_REGISTER_SYMBOL) {
+            mayCollect[func.symbol] = true
+        }
+        for (block in func.blocks) {
+            for (instruction in block.instrs) {
+                match (instruction) {
+                    case IrInstr.Call(_, callee, _) -> {
+                        match (callee) {
+                            case Callee.Func(functionId) -> {}
+                            case Callee.Extern(externId) -> {
+                                // Only allocating runtime entry points can
+                                // collect. OS/CRT calls cannot re-enter the
+                                // runtime, and the read-only pickle_* helpers
+                                // are listed in `externMayCollect`.
+                                if (externMayCollect(irModule.externs[externId].symbol)) {
+                                    mayCollect[func.symbol] = true
+                                }
+                            }
+                        }
+                    }
+                    case IrInstr.CallInd(_, _, _, _, _) -> {
+                        mayCollect[func.symbol] = true
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        functionIndex = functionIndex + 1
+    }
+    var changed = true
+    while (changed) {
+        changed = false
+        var callerIndex = 0
+        while (callerIndex < len(irModule.funcs)) {
+            let caller = irModule.funcs[callerIndex]
+            if (!mayCollect.has(caller.symbol)) {
+                for (block in caller.blocks) {
+                    for (instruction in block.instrs) {
+                        match (instruction) {
+                            case IrInstr.Call(_, callee, _) -> {
+                                match (callee) {
+                                    case Callee.Func(functionId) -> {
+                                        if (mayCollect.has(irModule.funcs[functionId].symbol)) {
+                                            mayCollect[caller.symbol] = true
+                                            changed = true
+                                        }
+                                    }
+                                    case Callee.Extern(externId) -> {}
+                                }
+                            }
+                            case _ -> {}
+                        }
+                    }
+                }
+            }
+            callerIndex = callerIndex + 1
+        }
+    }
+    mayCollect
+}
+
+/// Effect summary of one defined function. A leaf body can be precise about the
+/// memory it touches: slot traffic is frame-local and invisible to a caller, so
+/// only globals, raw pointers and calls contribute. Any call is treated as
+/// reading and writing every class and may throw. A call graph summary could be
+/// sharper, but this is the conservative starting point the design asks for.
+fn summarizeFunction(func: IrFunc, mayGC: Map<string, bool>) -> Effects {
+    var reads = 0
+    var writes = 0
+    var mayThrow = false
+    var hasCall = false
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            match (instruction) {
+                case IrInstr.LoadGlobal(_, _, _) -> { reads = reads | ALIAS_GLOBAL }
+                case IrInstr.StoreGlobal(_, _, _) -> { writes = writes | ALIAS_GLOBAL }
+                case IrInstr.LoadRaw(_, _, _) -> { reads = reads | ALIAS_RAW | ALIAS_HEAP }
+                case IrInstr.StoreRaw(_, _, _) -> { writes = writes | ALIAS_RAW | ALIAS_HEAP }
+                case IrInstr.Call(_, _, _) -> { hasCall = true }
+                case IrInstr.CallInd(_, _, _, _, _) -> { hasCall = true }
+                case _ -> {}
+            }
+        }
+    }
+    if (hasCall) {
+        reads = ALIAS_ALL
+        writes = ALIAS_ALL
+        mayThrow = true
+    }
+    Effects(reads, writes, mayGC.has(func.symbol), mayThrow)
+}
+
+/// Summaries for every defined function, keyed by symbol.
+fn moduleEffectsWith(irModule: IrModule, mayGC: Map<string, bool>) -> Map<string, Effects> {
+    var summaries: Map<string, Effects> = {"": noEffects()}
+    summaries.remove("")
+    var functionIndex = 0
+    while (functionIndex < len(irModule.funcs)) {
+        let func = irModule.funcs[functionIndex]
+        summaries[func.symbol] = summarizeFunction(func, mayGC)
+        functionIndex = functionIndex + 1
+    }
+    summaries
+}
+
+fn moduleEffects(irModule: IrModule) -> Map<string, Effects> {
+    moduleEffectsWith(irModule, computeMayGC(irModule))
+}
+
+/// Summary of one call site.
+fn callEffects(irModule: IrModule, summaries: Map<string, Effects>, callee: Callee) -> Effects {
+    match (callee) {
+        case Callee.Func(functionId) -> {
+            let symbol = irModule.funcs[functionId].symbol
+            if (summaries.has(symbol)) {
+                summaries[symbol]
+            } else {
+                fullEffects()
+            }
+        }
+        case Callee.Extern(externId) -> {
+            externEffects(irModule.externs[externId].symbol)
+        }
+    }
+}

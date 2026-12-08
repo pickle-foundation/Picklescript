@@ -1,11 +1,12 @@
 module runtime.abi_gc_test
 
 import { abiGcAllocationsSinceGc, abiGcBytesSinceGc, abiGcCollectionCount, abiGcSetThreshold, abiGcCollect, abiGcRootAdd, abiManualAdopt, abiManualFree, abiGcThresholdNow, abiRootCount, abiManualCount, abiLiveBytesNow, abiGcTempRoot, abiGcTempUnroot, abiGcTempCount } from runtime.gc.abi_gc
+import { abiEngineAdaptiveNext, abiEngineTimeAdjusted } from runtime.gc.abi_gcengine
 import { abiRegisteredCount, abiRegisteredBytes, abiRegisterObject, abiUnregisterObject, abiRegisteredAt, abiTempRoot, abiTempUnroot, abiTempCount } from runtime.gc.abi_raw
 import { abiShadowPush, abiShadowPop } from runtime.gc.abi_shadow
 import { abiClassRegister } from runtime.object.abi_class_extra
 import { abiStrFromByte, abiStrConcat } from runtime.object.abi_string
-import { STR_BYTES_OFF } from runtime.gc.layout
+import { STR_BYTES_OFF, MAP_ALLOC_SIZE } from runtime.gc.layout
 
 /// FRAME-ROBUST SWEEP BUILDERS. The ported codegen emits a shadow frame for every
 /// collect-capable function, so a raw pointer local of a `test fn` is itself a
@@ -330,6 +331,76 @@ test fn collect_sweeps_unrooted_objects_and_reports_survivors() {
     expect(abiLiveBytesNow() <= beforeL).toBe(true)
 }
 
+/// Build and drop `count` maps in a helper whose frame pops on return, so the
+/// collector sees every one of them as unreachable garbage.
+fn churn_dead_maps(count: int) {
+    var index = 0
+    while (index < count) {
+        var table = Map<int, int>()
+        table[index] = index
+        index = index + 1
+    }
+}
+
+test fn dead_maps_do_not_drive_live_bytes_negative() {
+    // Registration prices a map by its recorded MAP_OBJECT_SIZE, while the
+    // block reserves MAP_ALLOC_SIZE, 16 bytes more. The sweep used to charge
+    // the reserved size, so every dead map pulled the live figure 16 bytes
+    // negative and the adaptive threshold stayed pinned at the floor. Both
+    // sides must name the same price.
+    abiGcCollect(false)
+    let beforeCount = abiRegisteredCount()
+    let beforeLive = abiLiveBytesNow()
+    churn_dead_maps(20000)
+    abiGcCollect(true)
+    expect(abiRegisteredCount()).toBe(beforeCount)
+    expect(abiLiveBytesNow() >= beforeLive).toBe(true)
+    expect(abiLiveBytesNow() >= 0).toBe(true)
+}
+
+test fn adaptive_threshold_keeps_a_full_interval_above_live() {
+    let floor = 8388608
+    let megabyte = 1024 * 1024
+    // Cold start: no survivors and no traffic, one default interval.
+    expect(abiEngineAdaptiveNext(0, 0, 0)).toBe(floor)
+    // A first cycle that retained 16 MiB sets a 32 MiB interval (twice the
+    // growth), so the next trigger sits at 48 MiB.
+    expect(abiEngineAdaptiveNext(16 * megabyte, 0, 16 * megabyte)).toBe(48 * megabyte)
+    // Stable heap: live plus one live-sized interval.
+    expect(abiEngineAdaptiveNext(100 * megabyte, 100 * megabyte, 50 * megabyte)).toBe(200 * megabyte)
+    // Rapid growth: live plus twice the growth since the previous cycle.
+    expect(abiEngineAdaptiveNext(100 * megabyte, 40 * megabyte, 60 * megabyte)).toBe(220 * megabyte)
+    // High churn with a tiny live set: twice the allocation term lifts the
+    // interval so an 8 MiB floor does not force a collect every 8 MiB forever,
+    // and the term compounds per cycle instead of crawling up by one increment.
+    expect(abiEngineAdaptiveNext(1000, 1000, 512 * megabyte)).toBe(1000 + 1024 * megabyte)
+    // The cap limits the interval, never the trigger: a 4 GiB live set still
+    // gets the full 2 GiB interval above itself instead of collecting at a
+    // threshold below the heap it must mark.
+    let huge = 4 * 1024 * megabyte
+    expect(abiEngineAdaptiveNext(huge, huge, huge)).toBe(huge + 2 * 1024 * megabyte)
+}
+
+test fn time_feedback_grows_the_interval_only_when_a_cycle_is_expensive() {
+    let megabyte = 1024 * 1024
+    let live = 20 * megabyte
+    let floorTarget = live + 8 * megabyte
+    // First cycle: no previous boundary to measure from, byte policy wins.
+    expect(abiEngineTimeAdjusted(floorTarget, live, 5000, 0)).toBe(floorTarget)
+    // A cheap cycle (at or under one eighth of the mutator time) keeps the
+    // byte policy's target.
+    expect(abiEngineTimeAdjusted(floorTarget, live, 800, 6400)).toBe(floorTarget)
+    // A cycle that took exactly one eighth of the mutator span multiplies the
+    // interval by the observed ratio: eight times the 8 MiB floor.
+    expect(abiEngineTimeAdjusted(floorTarget, live, 800, 799)).toBe(live + 64 * megabyte)
+    // The growth factor per cycle is capped at sixteen.
+    expect(abiEngineTimeAdjusted(floorTarget, live, 800, 100)).toBe(live + 128 * megabyte)
+    // The interval cap bounds the growth, not the live set: 1 GiB times sixteen
+    // lands on the 2 GiB cap above live.
+    let bigTarget = live + 1024 * megabyte
+    expect(abiEngineTimeAdjusted(bigTarget, live, 16, 1)).toBe(live + 2048 * megabyte)
+}
+
 test fn root_cell_retained_object_survives_collect() {
     abiGcCollect(false)
     var beforeC = abiRegisteredCount()
@@ -527,7 +598,11 @@ test fn map_entries_are_traced_and_markers_skipped() {
     }
     abiGcCollect(true)
     expect(abiRegisteredCount()).toBe(beforeC + 2)
-    expect(abiRegisteredBytes()).toBe(beforeB + 80)
+    // A map records MAP_OBJECT_SIZE in its header but reserves and registers
+    // MAP_ALLOC_SIZE, which is 16 bytes larger. Registration and the sweep both
+    // price the block at the reserved size now, so the child's 32 plus the map's
+    // full reservation is the exact figure.
+    expect(abiRegisteredBytes()).toBe(beforeB + 32 + MAP_ALLOC_SIZE)
 }
 
 test fn box_payload_is_not_traced() {

@@ -1,0 +1,212 @@
+module compiler.regalloc_test
+
+import { AllocDesc, AllocInterval, Allocation, REG_CLASS_FLOAT, REG_CLASS_INT, allocate, allocationDump, verifyAllocation } from compiler.backend.regalloc
+
+// ---------------------------------------------------------------------------
+// The shared allocator is target-parameterized, so these cases use a small
+// synthetic register file. They pin the placement rules the ARM64 adoption
+// relies on: reuse after expiry, fixed constraints, hints, callee-saved for
+// call-crossing values, root-cell values never in a register, deterministic
+// spills, and the verifier rejecting an unsound placement.
+// ---------------------------------------------------------------------------
+
+fn desc() -> AllocDesc {
+    AllocDesc([1, 2, 3], [4, 5], [10, 11], [12, 13])
+}
+
+fn interval(
+    value: int,
+    regClass: int,
+    firstPos: int,
+    lastPos: int,
+    useCount: int
+) -> AllocInterval {
+    AllocInterval(value, regClass, firstPos, lastPos, useCount, false, false, 0 - 1, 0 - 1)
+}
+
+fn crossing(value: int, firstPos: int, lastPos: int) -> AllocInterval {
+    AllocInterval(value, REG_CLASS_INT, firstPos, lastPos, 2, true, false, 0 - 1, 0 - 1)
+}
+
+fn managed(value: int, firstPos: int, lastPos: int) -> AllocInterval {
+    AllocInterval(value, REG_CLASS_INT, firstPos, lastPos, 2, true, true, 0 - 1, 0 - 1)
+}
+
+fn expectClean(intervals: List<AllocInterval>, allocation: Allocation) {
+    expectCleanWith(intervals, desc(), allocation)
+}
+
+fn expectCleanWith(intervals: List<AllocInterval>, description: AllocDesc, allocation: Allocation) {
+    let errors = verifyAllocation(intervals, description, allocation)
+    if (len(errors) != 0) {
+        for (message in errors) {
+            println("unexpected allocation error: " + message)
+        }
+    }
+    expect(len(errors)).toBe(0)
+}
+
+fn emptyRegMap() -> Map<int, int> {
+    var values = {0: 0}
+    values.remove(0)
+    values
+}
+
+fn hasError(errors: List<string>, needle: string) -> bool {
+    var found = false
+    for (message in errors) {
+        if (message.contains(needle)) {
+            found = true
+        }
+    }
+    found
+}
+
+describe("linear scan", {
+    test("non-overlapping ranges reuse the same register", {
+        let intervals = [interval(1, REG_CLASS_INT, 0, 2, 1), interval(2, REG_CLASS_INT, 3, 5, 1)]
+        let allocation = allocate(intervals, desc())
+        expect(allocation.registerOf(1)).toBe(1)
+        expect(allocation.registerOf(2)).toBe(1)
+        expect(len(allocation.savedRegs)).toBe(0)
+        expectClean(intervals, allocation)
+    })
+
+    test("overlapping ranges take different registers", {
+        let intervals = [interval(1, REG_CLASS_INT, 0, 5, 2), interval(2, REG_CLASS_INT, 1, 3, 1)]
+        let allocation = allocate(intervals, desc())
+        expect(allocation.registerOf(1)).toBe(1)
+        expect(allocation.registerOf(2)).toBe(2)
+        expectClean(intervals, allocation)
+    })
+
+    test("a fixed register is honored and evicts an ordinary range", {
+        var constrained = interval(2, REG_CLASS_INT, 1, 3, 1)
+        constrained.fixedReg = 1
+        let intervals = [interval(1, REG_CLASS_INT, 0, 5, 2), constrained]
+        let allocation = allocate(intervals, desc())
+        expect(allocation.registerOf(2)).toBe(1)
+        // The earlier range is spilled or moved, never left on the fixed slot.
+        if (allocation.regOf.has(1)) {
+            expect(allocation.registerOf(1) != 1).toBe(true)
+        } else {
+            expect(allocation.isSpilled(1)).toBe(true)
+        }
+        expectClean(intervals, allocation)
+    })
+
+    test("a hint is taken when the register is free", {
+        var hinted = interval(1, REG_CLASS_INT, 0, 3, 1)
+        hinted.hintReg = 3
+        let allocation = allocate([hinted], desc())
+        expect(allocation.registerOf(1)).toBe(3)
+    })
+
+    test("a call-crossing value takes a callee-saved register", {
+        let intervals = [crossing(1, 0, 10), interval(2, REG_CLASS_INT, 11, 12, 1)]
+        let allocation = allocate(intervals, desc())
+        expect(allocation.registerOf(1)).toBe(4)
+        expect(allocation.registerOf(2)).toBe(1)
+        expect(len(allocation.savedRegs)).toBe(1)
+        expect(allocation.savedRegs[0]).toBe(4)
+        expectClean(intervals, allocation)
+    })
+
+    test("a managed value across a collection stays in its cell", {
+        let intervals = [managed(1, 0, 10), interval(2, REG_CLASS_INT, 2, 3, 1)]
+        let allocation = allocate(intervals, desc())
+        expect(allocation.isSpilled(1)).toBe(true)
+        expect(allocation.spillSlot(1)).toBe(0)
+        expect(allocation.registerOf(2) >= 0).toBe(true)
+        expectClean(intervals, allocation)
+    })
+
+    test("pressure spills deterministically and keeps the placement sound", {
+        var intervals: List<AllocInterval> = []
+        var value = 1
+        while (value <= 8) {
+            intervals.push(interval(value, REG_CLASS_INT, 0, 20, 1))
+            value = value + 1
+        }
+        let allocation = allocate(intervals, desc())
+        var placed = 0
+        var spilled = 0
+        value = 1
+        while (value <= 8) {
+            if (allocation.isSpilled(value)) {
+                spilled = spilled + 1
+            } else {
+                placed = placed + 1
+            }
+            value = value + 1
+        }
+        expect(placed).toBe(5)
+        expect(spilled).toBe(3)
+        expectClean(intervals, allocation)
+    })
+
+    test("integer and float register files are independent", {
+        let intervals = [interval(1, REG_CLASS_INT, 0, 4, 1), interval(2, REG_CLASS_FLOAT, 1, 3, 1)]
+        let allocation = allocate(intervals, desc())
+        expect(allocation.registerOf(1)).toBe(1)
+        expect(allocation.registerOf(2)).toBe(10)
+        expectClean(intervals, allocation)
+    })
+
+    test("two forced overlapping assignments fail the verifier", {
+        let intervals = [interval(1, REG_CLASS_INT, 0, 5, 1), interval(2, REG_CLASS_INT, 1, 3, 1)]
+        var regOf = emptyRegMap()
+        regOf[1] = 1
+        regOf[2] = 1
+        let errors = verifyAllocation(intervals, desc(), Allocation(regOf, emptyRegMap(), List<int>()))
+        expect(hasError(errors, "overlaps")).toBe(true)
+    })
+
+    test("a broken fixed constraint fails the verifier", {
+        var constrained = interval(1, REG_CLASS_INT, 0, 5, 1)
+        constrained.fixedReg = 3
+        var regOf = emptyRegMap()
+        regOf[1] = 1
+        let errors = verifyAllocation([constrained], desc(), Allocation(regOf, emptyRegMap(), List<int>()))
+        expect(hasError(errors, "fixed register")).toBe(true)
+    })
+
+    test("the allocation dump is stable text", {
+        let intervals = [interval(1, REG_CLASS_INT, 0, 2, 1), interval(2, REG_CLASS_INT, 3, 5, 1)]
+        let allocation = allocate(intervals, desc())
+        let expected = "alloc demo\n"
+            + "  v1 int [0,2] uses=1 call=no collect=no -> r1\n"
+            + "  v2 int [3,5] uses=1 call=no collect=no -> r1\n"
+            + "  saved= spills=0\n"
+        expect(allocationDump("demo", intervals, allocation)).toBe(expected)
+    })
+
+    test("saving two callee-saved registers", {
+        let intervals = [crossing(1, 0, 10), crossing(2, 1, 11), crossing(3, 2, 12), crossing(4, 3, 13), crossing(5, 4, 14)]
+        let allocation = allocate(intervals, desc())
+        expect(len(allocation.savedRegs)).toBe(2)
+        expect(allocation.savedRegs[0]).toBe(4)
+        expect(allocation.savedRegs[1]).toBe(5)
+        expectClean(intervals, allocation)
+    })
+
+    test("an integer and a float register with the same number are separate", {
+        // AArch64 numbers x9 and d9 the same. Occupancy has to be keyed by
+        // class or the second interval would look like a conflict and the
+        // save list would collect a float register that is not used.
+        let shared = AllocDesc([1, 2], [3], [1, 2], [3])
+        let intervals = [
+            interval(1, REG_CLASS_INT, 0, 5, 2),
+            interval(2, REG_CLASS_FLOAT, 1, 4, 1),
+            interval(3, REG_CLASS_INT, 6, 8, 1),
+            interval(4, REG_CLASS_FLOAT, 6, 9, 1)
+        ]
+        let allocation = allocate(intervals, shared)
+        expect(allocation.registerOf(1)).toBe(1)
+        expect(allocation.registerOf(2)).toBe(1)
+        expect(allocation.registerOf(3)).toBe(1)
+        expect(allocation.registerOf(4)).toBe(1)
+        expect(len(allocation.savedRegs)).toBe(0)
+        expectCleanWith(intervals, shared, allocation)
+    })
+})

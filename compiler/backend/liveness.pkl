@@ -1,0 +1,596 @@
+module compiler.backend.liveness
+
+import { Callee, IrFunc, IrModule, IrTerm } from compiler.midend.ir
+import { Cfg, buildCfg, instrDef, instrUses, termUses } from compiler.midend.mir
+import { externMayCollect } from compiler.midend.effects
+
+// ---------------------------------------------------------------------------
+// Value liveness for the shared register allocator.
+//
+// The input is the optimized PickleIR a backend already consumes. Temps are
+// single-assignment virtual registers, so a temp's live range is the set of
+// program points between its definition and its last use. Slots stay memory
+// and are not values here.
+//
+// Program points are numbered in block order with one empty entry point and
+// one terminator point per block:
+//
+//   blockStart[b]            live-in boundary, also the loop-safepoint point
+//   blockStart[b] + 1 + j    instruction j
+//   blockStart[b] + 1 + n    terminator
+//
+// The entry point is separate from instruction 0 so a value that is live into
+// a block is live across a poll placed at the block entry, while a value
+// defined by instruction 0 starts after that poll.
+//
+// Liveness itself is the standard backward dataflow over the CFG, not a
+// textual first/last scan: a value defined before a loop and used inside it
+// stays live across the whole back edge. Intervals are the min/max of the
+// points where the value is live, which is conservative for a value that is
+// dead in part of a loop body but never wrong.
+//
+// A call position marks a point where caller-saved registers are clobbered.
+// A collect position is a call that can run the collector, where a managed
+// value must still be visible in its root cell. Loop-header polls are collect
+// positions when the caller says this function can spawn threads.
+// ---------------------------------------------------------------------------
+
+/// One value's live range, in program-point order.
+class LiveRange {
+    var value: int
+    var firstPos: int
+    var lastPos: int
+    var useCount: int
+    var crossesCall: bool
+    var crossesCollect: bool
+
+    constructor(value: int, firstPos: int, lastPos: int, useCount: int, crossesCall: bool, crossesCollect: bool) {
+        this.value = value
+        this.firstPos = firstPos
+        this.lastPos = lastPos
+        this.useCount = useCount
+        this.crossesCall = crossesCall
+        this.crossesCollect = crossesCollect
+    }
+}
+
+/// Liveness for one function, with ranges in ascending value order.
+class Liveness {
+    var ranges: List<LiveRange>
+    var callPositions: List<int>
+    var collectPositions: List<int>
+    var positionCount: int
+
+    constructor(ranges: List<LiveRange>, callPositions: List<int>, collectPositions: List<int>, positionCount: int) {
+        this.ranges = ranges
+        this.callPositions = callPositions
+        this.collectPositions = collectPositions
+        this.positionCount = positionCount
+    }
+
+    fn rangeOf(value: int) -> LiveRange? {
+        for (range in this.ranges) {
+            if (range.value == value) {
+                return range
+            }
+        }
+        none
+    }
+}
+
+/// Per-block use and definition sets for the dataflow equations. A use is a
+/// read before the block defines the value; a use after a definition in the
+/// same block does not make the value live into the block.
+class BlockFlow {
+    var used: Map<int, bool>
+    var defined: Map<int, bool>
+
+    constructor(used: Map<int, bool>, defined: Map<int, bool>) {
+        this.used = used
+        this.defined = defined
+    }
+}
+
+fn emptySet() -> Map<int, bool> {
+    var values = {0: false}
+    values.remove(0)
+    values
+}
+
+fn setAdd(values: Map<int, bool>, key: int) {
+    values[key] = true
+}
+
+fn setUnion(target: Map<int, bool>, source: Map<int, bool>) {
+    for ((key, _present) in source) {
+        target[key] = true
+    }
+}
+
+fn setsEqual(left: Map<int, bool>, right: Map<int, bool>) -> bool {
+    if (len(left) != len(right)) {
+        return false
+    }
+    for ((key, _present) in left) {
+        if (!right.has(key)) {
+            return false
+        }
+    }
+    true
+}
+
+fn copySet(source: Map<int, bool>) -> Map<int, bool> {
+    var copy = emptySet()
+    setUnion(copy, source)
+    copy
+}
+
+/// Bottom-up merge sort. Value counts can run into the tens of thousands on
+/// an inlined function, where the insertion sort this replaces is quadratic.
+fn sortInts(values: List<int>) {
+    let count = len(values)
+    if (count < 2) {
+        return
+    }
+    var buffer: List<int> = []
+    var fill = 0
+    while (fill < count) {
+        buffer.push(0)
+        fill = fill + 1
+    }
+    var width = 1
+    while (width < count) {
+        var left = 0
+        while (left < count) {
+            let middle = min(left + width, count)
+            let right = min(left + 2 * width, count)
+            var lower = left
+            var upper = middle
+            var out = left
+            while (lower < middle && upper < right) {
+                if (values[upper] < values[lower]) {
+                    buffer[out] = values[upper]
+                    upper = upper + 1
+                } else {
+                    buffer[out] = values[lower]
+                    lower = lower + 1
+                }
+                out = out + 1
+            }
+            while (lower < middle) {
+                buffer[out] = values[lower]
+                lower = lower + 1
+                out = out + 1
+            }
+            while (upper < right) {
+                buffer[out] = values[upper]
+                upper = upper + 1
+                out = out + 1
+            }
+            left = right
+        }
+        var copyIndex = 0
+        while (copyIndex < count) {
+            values[copyIndex] = buffer[copyIndex]
+            copyIndex = copyIndex + 1
+        }
+        width = width * 2
+    }
+}
+
+/// Index of `value` in the parallel range arrays, adding it if this is the
+/// first time the value is seen. Intervals are built by one pass over the
+/// function instead of a fresh scan per value.
+fn rangeSlot(
+    slotOf: Map<int, int>,
+    firstOf: List<int>,
+    lastOf: List<int>,
+    usesOf: List<int>,
+    initialFirst: int,
+    value: int
+) -> int {
+    if (slotOf.has(value)) {
+        return slotOf[value]
+    }
+    let slot = len(firstOf)
+    slotOf[value] = slot
+    firstOf.push(initialFirst)
+    lastOf.push(0 - 1)
+    usesOf.push(0)
+    slot
+}
+
+fn blockFlow(func: IrFunc, blockIndex: int) -> BlockFlow {
+    let block = func.blocks[blockIndex]
+    var used = emptySet()
+    var defined = emptySet()
+    for (instruction in block.instrs) {
+        for (value in instrUses(instruction)) {
+            if (!defined.has(value)) {
+                setAdd(used, value)
+            }
+        }
+        let destination = instrDef(instruction)
+        if (destination >= 0) {
+            setAdd(defined, destination)
+        }
+    }
+    for (value in termUses(block.term)) {
+        if (!defined.has(value)) {
+            setAdd(used, value)
+        }
+    }
+    BlockFlow(used, defined)
+}
+
+/// Whether a direct callee can reach the collector. The map built by
+/// `computeMayGC` holds only the functions that can collect.
+fn callMayCollect(irModule: IrModule, mayGC: Map<string, bool>, callee: Callee) -> bool {
+    match (callee) {
+        case Callee.Func(functionId) -> {
+            let symbol = irModule.funcs[functionId].symbol
+            mayGC.has(symbol) && mayGC[symbol]
+        }
+        case Callee.Extern(externId) -> externMayCollect(irModule.externs[externId].symbol)
+    }
+}
+
+/// Block indices whose entry carries a loop poll. These are the targets of
+/// edges that jump backwards in block order, which is exactly where the ARM64
+/// selector places its poll. The selector additionally requires that the
+/// target can reach the source; leaving that check out only marks more block
+/// entries as collect points, which keeps a value in its root cell and is
+/// therefore safe.
+fn backwardEdgeHeads(func: IrFunc, controlFlow: Cfg) -> Map<int, bool> {
+    var heads = emptySet()
+    var positionOf = {0: 0}
+    positionOf.remove(0)
+    var blockIndex = 0
+    while (blockIndex < len(func.blocks)) {
+        positionOf[func.blocks[blockIndex].id] = blockIndex
+        blockIndex = blockIndex + 1
+    }
+    blockIndex = 0
+    while (blockIndex < len(func.blocks)) {
+        if (controlFlow.reachable[blockIndex]) {
+            match (func.blocks[blockIndex].term) {
+                case IrTerm.Branch(target) -> {
+                    if (positionOf.has(target) && positionOf[target] <= blockIndex) {
+                        setAdd(heads, positionOf[target])
+                    }
+                }
+                case IrTerm.BranchIf(_, thenTarget, elseTarget) -> {
+                    if (positionOf.has(thenTarget) && positionOf[thenTarget] <= blockIndex) {
+                        setAdd(heads, positionOf[thenTarget])
+                    }
+                    if (positionOf.has(elseTarget) && positionOf[elseTarget] <= blockIndex) {
+                        setAdd(heads, positionOf[elseTarget])
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        blockIndex = blockIndex + 1
+    }
+    heads
+}
+
+fn lowerBound(sorted: List<int>, target: int) -> int {
+    var low = 0
+    var high = len(sorted)
+    while (low < high) {
+        let middle = (low + high) / 2
+        if (sorted[middle] < target) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// Whether a call point lies strictly inside `(firstPos, lastPos)`. A value
+/// defined by the call, or consumed by it and dead afterwards, is not live
+/// across it.
+fn crossesAny(positions: List<int>, firstPos: int, lastPos: int) -> bool {
+    if (len(positions) == 0 || lastPos <= firstPos + 1) {
+        return false
+    }
+    let at = lowerBound(positions, firstPos + 1)
+    at < len(positions) && positions[at] < lastPos
+}
+
+/// Like `crossesAny`, but a point at `lastPos` counts. The return sequence is
+/// the one place where the call runs before the value's final use, so the
+/// value is live at the clobber rather than merely before it.
+fn crossesAnyInclusive(positions: List<int>, firstPos: int, lastPos: int) -> bool {
+    if (len(positions) == 0 || lastPos <= firstPos) {
+        return false
+    }
+    let at = lowerBound(positions, firstPos + 1)
+    at < len(positions) && positions[at] <= lastPos
+}
+
+/// Like `crossesAny`, but a point at either end counts. A loop poll sits at a
+/// block entry, and a value live into that block has its first live point at
+/// the entry, so the poll is at `firstPos` rather than strictly inside it.
+fn crossesAtOrInside(positions: List<int>, firstPos: int, lastPos: int) -> bool {
+    if (len(positions) == 0 || lastPos < firstPos) {
+        return false
+    }
+    let at = lowerBound(positions, firstPos)
+    at < len(positions) && positions[at] <= lastPos
+}
+
+/// Compute liveness for one function.
+///
+/// `pollLoopHeaders` is true when the target emits a collecting safepoint at
+/// every loop header (a spawn-capable function that is not poll-free). Those
+/// points count as both call clobbers and collect points.
+///
+/// `callAtReturn` is true when the target lowers a return through a call. The
+/// ARM64 epilogue pops the shadow frame and may report an escaped throw, both
+/// of which are ordinary calls, so a return value still held in a register
+/// would be clobbered before it reaches x0.
+fn computeLiveness(
+    irModule: IrModule,
+    func: IrFunc,
+    mayGC: Map<string, bool>,
+    pollLoopHeaders: bool,
+    callAtReturn: bool
+) -> Liveness {
+    let controlFlow = buildCfg(func)
+
+    var blockStart: List<int> = []
+    var cursor = 0
+    for (block in func.blocks) {
+        blockStart.push(cursor)
+        cursor = cursor + len(block.instrs) + 2
+    }
+    let positionCount = cursor
+
+    let blockCount = len(func.blocks)
+    var flows: List<BlockFlow> = []
+    var blockIndex = 0
+    while (blockIndex < blockCount) {
+        flows.push(blockFlow(func, blockIndex))
+        blockIndex = blockIndex + 1
+    }
+
+    var liveIn: List<Map<int, bool>> = []
+    var liveOut: List<Map<int, bool>> = []
+    blockIndex = 0
+    while (blockIndex < blockCount) {
+        liveIn.push(emptySet())
+        liveOut.push(emptySet())
+        blockIndex = blockIndex + 1
+    }
+
+    // Predecessor worklist. Processing a block only re-enqueues the blocks
+    // that feed it, so a straight-line function converges in one sweep and a
+    // loop body is revisited only when a value actually reaches a new block.
+    var work: List<int> = []
+    var queued: List<bool> = []
+    blockIndex = 0
+    while (blockIndex < blockCount) {
+        queued.push(false)
+        blockIndex = blockIndex + 1
+    }
+    blockIndex = 0
+    while (blockIndex < blockCount) {
+        if (controlFlow.reachable[blockIndex]) {
+            work.push(blockIndex)
+            queued[blockIndex] = true
+        }
+        blockIndex = blockIndex + 1
+    }
+    while (len(work) > 0) {
+        let current = work.pop()
+        queued[current] = false
+        var outgoing = emptySet()
+        for (successor in controlFlow.successors[current]) {
+            setUnion(outgoing, liveIn[successor])
+        }
+        var incoming = copySet(outgoing)
+        for ((value, _present) in flows[current].defined) {
+            incoming.remove(value)
+        }
+        for ((value, _present) in flows[current].used) {
+            incoming[value] = true
+        }
+        if (!setsEqual(incoming, liveIn[current]) || !setsEqual(outgoing, liveOut[current])) {
+            liveIn[current] = incoming
+            liveOut[current] = outgoing
+            for (predecessor in controlFlow.predecessors[current]) {
+                if (controlFlow.reachable[predecessor] && !queued[predecessor]) {
+                    queued[predecessor] = true
+                    work.push(predecessor)
+                }
+            }
+        }
+    }
+
+    var callPositions = emptySet()
+    var collectPositions = emptySet()
+    blockIndex = 0
+    while (blockIndex < blockCount) {
+        if (controlFlow.reachable[blockIndex]) {
+            let block = func.blocks[blockIndex]
+            var instructionIndex = 0
+            while (instructionIndex < len(block.instrs)) {
+                let position = blockStart[blockIndex] + 1 + instructionIndex
+                match (block.instrs[instructionIndex]) {
+                    case IrInstr.Call(_, callee, _) -> {
+                        setAdd(callPositions, position)
+                        if (callMayCollect(irModule, mayGC, callee)) {
+                            setAdd(collectPositions, position)
+                        }
+                    }
+                    case IrInstr.CallInd(_, _, _, _, _) -> {
+                        // An indirect call can reach any function in the image,
+                        // including one that collects.
+                        setAdd(callPositions, position)
+                        setAdd(collectPositions, position)
+                    }
+                    case _ -> {}
+                }
+                instructionIndex = instructionIndex + 1
+            }
+        }
+        blockIndex = blockIndex + 1
+    }
+    var pollPositions = emptySet()
+    if (pollLoopHeaders) {
+        let heads = backwardEdgeHeads(func, controlFlow)
+        for ((header, _present) in heads) {
+            setAdd(callPositions, blockStart[header])
+            setAdd(collectPositions, blockStart[header])
+            setAdd(pollPositions, blockStart[header])
+        }
+    }
+    var returnPositions = emptySet()
+    if (callAtReturn) {
+        blockIndex = 0
+        while (blockIndex < blockCount) {
+            if (controlFlow.reachable[blockIndex]) {
+                match (func.blocks[blockIndex].term) {
+                    case IrTerm.Return(_) -> {
+                        let position = blockStart[blockIndex] + len(func.blocks[blockIndex].instrs) + 1
+                        setAdd(returnPositions, position)
+                    }
+                    case _ -> {}
+                }
+            }
+            blockIndex = blockIndex + 1
+        }
+    }
+    var returnList: List<int> = []
+    for ((position, _present) in returnPositions) {
+        returnList.push(position)
+    }
+    sortInts(returnList)
+    // A poll runs at the block entry, and a value that is live into the header
+    // has its first live point at that same boundary. The strict "inside" test
+    // would skip it, so polls are tested inclusively at both ends. A value
+    // defined by the header's first instruction still starts after the poll.
+    var pollList: List<int> = []
+    for ((position, _present) in pollPositions) {
+        pollList.push(position)
+    }
+    sortInts(pollList)
+
+    var callList: List<int> = []
+    for ((position, _present) in callPositions) {
+        callList.push(position)
+    }
+    sortInts(callList)
+    var collectList: List<int> = []
+    for ((position, _present) in collectPositions) {
+        collectList.push(position)
+    }
+    sortInts(collectList)
+
+    // One pass over the reachable function records every definition and use,
+    // plus the entry and exit boundaries the dataflow proved live. The old
+    // shape rescanned the whole function once per value and called
+    // `instrUses` for every (value, instruction) pair, which is quadratic in
+    // a large inlined function.
+    var slotOf = {0: 0}
+    slotOf.remove(0)
+    var firstOf: List<int> = []
+    var lastOf: List<int> = []
+    var usesOf: List<int> = []
+    blockIndex = 0
+    while (blockIndex < blockCount) {
+        if (controlFlow.reachable[blockIndex]) {
+            let block = func.blocks[blockIndex]
+            let start = blockStart[blockIndex]
+            var instructionIndex = 0
+            while (instructionIndex < len(block.instrs)) {
+                let position = start + 1 + instructionIndex
+                let instruction = block.instrs[instructionIndex]
+                var countedHere: List<int> = []
+                for (value in instrUses(instruction)) {
+                    let slot = rangeSlot(slotOf, firstOf, lastOf, usesOf, positionCount, value)
+                    var alreadyCounted = false
+                    for (prior in countedHere) {
+                        if (prior == slot) {
+                            alreadyCounted = true
+                        }
+                    }
+                    if (!alreadyCounted) {
+                        usesOf[slot] = usesOf[slot] + 1
+                        countedHere.push(slot)
+                    }
+                    if (position < firstOf[slot]) {
+                        firstOf[slot] = position
+                    }
+                    if (position > lastOf[slot]) {
+                        lastOf[slot] = position
+                    }
+                }
+                let destination = instrDef(instruction)
+                if (destination >= 0) {
+                    let slot = rangeSlot(slotOf, firstOf, lastOf, usesOf, positionCount, destination)
+                    if (position < firstOf[slot]) {
+                        firstOf[slot] = position
+                    }
+                    if (position > lastOf[slot]) {
+                        lastOf[slot] = position
+                    }
+                }
+                instructionIndex = instructionIndex + 1
+            }
+            let termPosition = start + len(block.instrs) + 1
+            for (value in termUses(block.term)) {
+                let slot = rangeSlot(slotOf, firstOf, lastOf, usesOf, positionCount, value)
+                usesOf[slot] = usesOf[slot] + 1
+                if (termPosition < firstOf[slot]) {
+                    firstOf[slot] = termPosition
+                }
+                if (termPosition > lastOf[slot]) {
+                    lastOf[slot] = termPosition
+                }
+            }
+            for ((value, _present) in liveIn[blockIndex]) {
+                let slot = rangeSlot(slotOf, firstOf, lastOf, usesOf, positionCount, value)
+                if (start < firstOf[slot]) {
+                    firstOf[slot] = start
+                }
+            }
+            for ((value, _present) in liveOut[blockIndex]) {
+                let slot = rangeSlot(slotOf, firstOf, lastOf, usesOf, positionCount, value)
+                if (termPosition > lastOf[slot]) {
+                    lastOf[slot] = termPosition
+                }
+            }
+        }
+        blockIndex = blockIndex + 1
+    }
+    var values: List<int> = []
+    for ((value, _slot) in slotOf) {
+        values.push(value)
+    }
+    sortInts(values)
+
+    var ranges: List<LiveRange> = []
+    for (value in values) {
+        let slot = slotOf[value]
+        let firstPos = firstOf[slot]
+        let lastPos = lastOf[slot]
+        let useCount = usesOf[slot]
+        if (lastPos >= firstPos) {
+            let pollCross = crossesAtOrInside(pollList, firstPos, lastPos)
+            ranges.push(LiveRange(
+                value,
+                firstPos,
+                lastPos,
+                useCount,
+                crossesAny(callList, firstPos, lastPos) || crossesAnyInclusive(returnList, firstPos, lastPos) || pollCross,
+                crossesAny(collectList, firstPos, lastPos) || crossesAnyInclusive(returnList, firstPos, lastPos) || pollCross
+            ))
+        }
+    }
+
+    Liveness(ranges, callList, collectList, positionCount)
+}

@@ -192,8 +192,11 @@ function Get-TreeHash([string[]]$dirs) {
 # ported drivers import, and the Rust compiler binary that produces the oracles).
 $batteryPrepDirs = @("compiler", "cli", "runtime", "stdlib", "tests\pickle")
 
-# Source trees embedded in the AOT drivers (compiler + cli + stdlib imports).
-$batteryDriverDirs = @("compiler", "cli", "stdlib")
+# Source trees embedded in the AOT drivers (compiler + cli + runtime + stdlib
+# imports). The runtime prelude is compiled into every driver, so a runtime edit
+# must invalidate the driver stamp; omitting it reused a driver from before the
+# collector fix and timed the behavior lane out on the old collector.
+$batteryDriverDirs = @("compiler", "cli", "runtime", "stdlib")
 
 function Get-PrepHash { Get-TreeHash $batteryPrepDirs }
 
