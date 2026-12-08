@@ -320,6 +320,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uppercase names match. Programs that disable automatic collection now
   actually run with collection disabled on Windows.
 
+- Automatic garbage collection no longer makes compiler builds several times
+  slower. Maps are charged their reserved block at registration and sweep, the
+  collection target follows the live set, live growth and bytes allocated
+  (capped at 2 GiB) with time feedback, and serial sweep releases skip the
+  arena chunk lookup. A build of `cli/test.pkl` takes 93.1 s with automatic
+  collection versus 92.1 s with collection off.
+
 ### Notes
 
 - 0.3.0 exports scalars, strings, and raw pointers. Lists, maps, classes, and
