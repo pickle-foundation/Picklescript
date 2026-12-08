@@ -76,7 +76,7 @@ and the showcase functions. Tests that touch the filesystem use
 
 - `[package]` carries the name, version, and repository.
 - `[paths]` sets `packages`, `cache`, and `registry` locations.
-- `[registry] default` points at `https://picklescript.dpdns.org/api`.
+- `[registry] default` points at `https://picklescript.xyz/api`.
 - `[dependencies]` pins three sample packages.
 
 The app's `manifest` command reads `examples/workbench/picklescript.toml` when
