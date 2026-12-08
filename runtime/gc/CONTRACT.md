@@ -28,6 +28,27 @@ The collector is a non-moving mark-and-sweep collector.
 - Collection is synchronous on a mutator thread. The allocation threshold, an
   explicit `pickle_gc_collect`, or a safepoint poll can trigger it. There is no
   asynchronous collector that moves objects under a running mutator.
+- The automatic trigger asks `abiEngineAdaptiveNext` after every cycle. The
+  next threshold is the surviving registered bytes plus an interval: the
+  largest of the 8 MiB floor, the live set, twice the live growth since the
+  previous cycle, and twice the bytes allocated during the cycle, with the
+  interval capped at 2 GiB. The trigger therefore always sits above the live
+  set, and a high-churn workload grows its interval geometrically instead of
+  collecting at the floor forever.
+- `abiEngineTimeAdjusted` then applies measured cost. When the previous cycle
+  took more than one eighth of the mutator time that bought it, the interval
+  grows by the observed ratio, doubled, capped at sixteen times and at the
+  2 GiB interval cap. Byte pressure alone cannot price a cycle: the compiler
+  keeps most of its graph in list and map spans, which register no object of
+  their own, so a header-only byte count stays near the floor while each cycle
+  traces gigabytes of span words. A cycle under the target keeps the byte
+  policy's own answer, so the interval falls back once a heavy phase ends.
+  `PKL_GC_THRESHOLD` pins the threshold and `PKL_NO_AUTO_GC` disables
+  automatic collection.
+- The membership set used by the mark walk and the mark worklist are reused
+  across cycles. The set retires old slots by bumping an epoch stamp, so a
+  reused table never reports a previous cycle's member and no per-cycle clear
+  is required.
 
 If the heap ever becomes moving, every root source, every raw pointer held in a
 global or native section, and every cached register copy must change in the
