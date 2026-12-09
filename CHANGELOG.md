@@ -278,6 +278,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The range analysis carries a temp's interval across a branch join and widens
+  only on back edges. An inner-loop latch that increments a temp its header
+  loaded used to read unknown once the body forked, which left the inner
+  counter unbounded and kept the lower-bound compare in the body. The worklist
+  now carries just the temps a block can read before defining them, and the
+  bound a loop test proves is used when a header widens, so the next increment
+  does not wrap and throw the lower bound away. `range_test.pkl` pins the fork
+  join and the nested-loop guard.
+
+- The range pass settles in one slot fixpoint. The restart rounds and their
+  dominator queries are gone, and a block only carries the temps its successor
+  reads before defining them. The pass over `compiler/midend/irop.pkl` fell
+  from 223 s to about 4 s, and a compiler self-build with the pass enabled
+  takes about 124 s instead of 145 s.
+
 - Automatic collection now bounds the garbage it tolerates by the live set
   instead of letting the interval grow to the 2 GiB cap. The managed arena
   never returns a chunk to the OS, so the interval a cycle tolerates is arena

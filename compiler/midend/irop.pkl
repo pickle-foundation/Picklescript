@@ -212,11 +212,29 @@ fn oTyOfUn(types: Map<int, IrTy>, d: int, op: IrUnOp, v: int) {
     }
 }
 
-fn oTyOfBin(types: Map<int, IrTy>, d: int, op: IrBinOp, a: int) {
+/// A block list is not a definition order: a loop body can sit before the
+/// latch that defines its operands. Take the type from whichever side is
+/// already a scalar, and only fall back to the left operand or a pointer when
+/// neither side is known yet.
+fn oTyOfBin(types: Map<int, IrTy>, d: int, op: IrBinOp, a: int, b: int) {
     if (oIsCmp(op)) {
         types[d] = IrTy.Bool
+        return
+    }
+    if (types.has(a) && (types[a] == IrTy.Int || types[a] == IrTy.Float)) {
+        types[d] = types[a]
+        return
+    }
+    if (types.has(b) && (types[b] == IrTy.Int || types[b] == IrTy.Float)) {
+        types[d] = types[b]
+        return
+    }
+    if (types.has(a)) {
+        types[d] = types[a]
+    } else if (types.has(b)) {
+        types[d] = types[b]
     } else {
-        types[d] = oDefTy(types, a)
+        types[d] = IrTy.Ptr
     }
 }
 
@@ -236,7 +254,7 @@ fn oTypesOf(m: IrModule, f: IrFunc) -> Map<int, IrTy> {
             match (ins) {
                 case IrInstr.Const(d, c) -> oSetTy(types, d, oConstTy(c))
                 case IrInstr.UnOp(d, op, v) -> oTyOfUn(types, d, op, v)
-                case IrInstr.BinOp(d, op, a, b2) -> oTyOfBin(types, d, op, a)
+                case IrInstr.BinOp(d, op, a, b2) -> oTyOfBin(types, d, op, a, b2)
                 case IrInstr.Copy(d, v) -> oSetTy(types, d, oDefTy(types, v))
                 case IrInstr.Itof(d, v) -> oSetTy(types, d, IrTy.Float)
                 case IrInstr.Ftoi(d, v) -> oSetTy(types, d, IrTy.Int)
@@ -1125,6 +1143,22 @@ fn oBitsEq(a: List<int>, b: List<int>) -> bool {
         wi = wi + 1
     }
     true
+}
+
+/// Number of set bits in a dominator bitmap. Used to order blocks so a
+/// dominator always comes before the blocks it dominates: the dominator set of
+/// a strict dominator is a strict subset, so its count is strictly smaller.
+/// Clearing the lowest set bit terminates for negative words too.
+fn oBitsCount(bits: List<int>) -> int {
+    var total = 0
+    for (word in bits) {
+        var value = word
+        while (value != 0) {
+            value = value & (value - 1)
+            total = total + 1
+        }
+    }
+    total
 }
 
 /// One bit per block, set when `who` dominates `target`. Block ids are dense
@@ -2692,6 +2726,35 @@ fn oRangeCopyMap(ranges: Map<int, ORange>) -> Map<int, ORange> {
     out
 }
 
+/// Intersect two range maps. A key missing from `base` is taken from `extra`;
+/// a key present in both keeps the overlap. Disjoint ranges remove the key,
+/// because the two facts cannot both hold on a feasible path.
+fn oRangeMergeMaps(base: Map<int, ORange>, extra: Map<int, ORange>) -> Map<int, ORange> {
+    var out = oRangeCopyMap(base)
+    for (key in extra.keys()) {
+        if (!out.has(key)) {
+            out[key] = extra[key]
+        } else {
+            let left = out[key]
+            let right = extra[key]
+            var low = left.low
+            if (right.low > low) {
+                low = right.low
+            }
+            var high = left.high
+            if (right.high < high) {
+                high = right.high
+            }
+            if (low <= high) {
+                out[key] = ORange(low, high)
+            } else {
+                out.remove(key)
+            }
+        }
+    }
+    out
+}
+
 fn oRangeValue(temps: Map<int, ORange>, value: int) -> ORange {
     if (temps.has(value)) {
         return temps[value]
@@ -3044,9 +3107,9 @@ class ORangeState {
 }
 
 /// Per-block entry state for the fixpoint: slot ranges and the ranges of temps
-/// defined before the block. Temps are only carried across a single-predecessor
-/// edge, where the predecessor dominates the successor and the value cannot
-/// have been replaced on another path.
+/// defined before the block. A temp is single assignment, so its range at a
+/// join is the hull of the ranges on the incoming edges; values a dominator
+/// proves are intersected in from `oRangeSeedTemps` after the fixpoint.
 class ORangeFlow {
     var slots: Map<int, Map<int, ORange>>
     var temps: Map<int, Map<int, ORange>>
@@ -3126,6 +3189,55 @@ fn oRangeBlockUses(f: IrFunc) -> Map<int, Map<int, bool>> {
         out[block.id] = used
     }
     out
+}
+
+/// Temps a block may read before defining them. The edge worklist only carries
+/// these, so a per-block temp map stays small instead of accumulating every
+/// temp any path ever reached.
+fn oRangeLiveIn(f: IrFunc, cfg: OLicmCfg,
+                blockUses: Map<int, Map<int, bool>>) -> Map<int, Map<int, bool>> {
+    var liveIn = Map<int, Map<int, bool>>()
+    var changed = true
+    while (changed) {
+        changed = false
+        for (block in f.blocks) {
+            var live = Map<int, bool>()
+            let used = blockUses[block.id]
+            for (temp in used.keys()) {
+                live[temp] = true
+            }
+            for (succ in cfg.succ[block.id]) {
+                if (liveIn.has(succ)) {
+                    for (temp in liveIn[succ].keys()) {
+                        live[temp] = true
+                    }
+                }
+            }
+            for (ins in block.instrs) {
+                let dst = oDstOf(ins)
+                if (dst >= 0) {
+                    live.remove(dst)
+                }
+            }
+            var same = false
+            if (liveIn.has(block.id)) {
+                let previous = liveIn[block.id]
+                same = len(previous) == len(live)
+                if (same) {
+                    for (temp in live.keys()) {
+                        if (!previous.has(temp)) {
+                            same = false
+                        }
+                    }
+                }
+            }
+            if (!same) {
+                liveIn[block.id] = live
+                changed = true
+            }
+        }
+    }
+    liveIn
 }
 
 fn oRangeInvalidateAddressed(st: ORangeState) {
@@ -3237,6 +3349,72 @@ fn oRangeStep(f: IrFunc, st: ORangeState, ins: IrInstr, types: Map<int, IrTy>) {
     }
 }
 
+/// Ranges a dominator definition proves at each block entry. The worklist
+/// reaches a block through its edges, so a value computed in a branch that
+/// joins a loop back edge can arrive with a weaker range than the definition
+/// guarantees. A temp is single-assignment, so the range computed at its
+/// definition holds in every block that definition dominates. Walk blocks in
+/// dominator order, keep each definition range, and return it per block; the
+/// rewrite intersects it with the edge-carried values.
+fn oRangeSeedTemps(f: IrFunc, cfg: OLicmCfg, flow: ORangeFlow,
+                   types: Map<int, IrTy>, addrs: OAddrs, tracked: Map<int, bool>,
+                   blockUses: Map<int, Map<int, bool>>,
+                   dom: List<List<int>>) -> Map<int, Map<int, ORange>> {
+    var order = List<int>()
+    for (b in f.blocks) {
+        order.push(b.id)
+    }
+    var oi = 1
+    while (oi < len(order)) {
+        let current = order[oi]
+        let currentSize = oBitsCount(dom[current])
+        var back = oi - 1
+        while (back >= 0 && oBitsCount(dom[order[back]]) > currentSize) {
+            order[back + 1] = order[back]
+            back = back - 1
+        }
+        order[back + 1] = current
+        oi = oi + 1
+    }
+    var defRanges = Map<int, ORange>()
+    var defBlock = Map<int, int>()
+    var proven = Map<int, Map<int, ORange>>()
+    for (blockId in order) {
+        let block = f.blocks[blockId]
+        let used = blockUses[blockId]
+        var provenTemps = Map<int, ORange>()
+        for (temp in used.keys()) {
+            if (defRanges.has(temp) && oDominates(dom, defBlock[temp], blockId)) {
+                provenTemps[temp] = defRanges[temp]
+            }
+        }
+        if (len(provenTemps) > 0) {
+            proven[blockId] = provenTemps
+        }
+        var entryTemps = oRangeCopyMap(provenTemps)
+        if (flow.temps.has(blockId)) {
+            entryTemps = oRangeMergeMaps(entryTemps, flow.temps[blockId])
+        }
+        var entrySlots = Map<int, ORange>()
+        if (flow.slots.has(blockId)) {
+            entrySlots = flow.slots[blockId]
+        }
+        let st = ORangeState(entrySlots, entryTemps, addrs.taken, tracked)
+        for (ins in block.instrs) {
+            oRangeStep(f, st, ins, types)
+            let dst = oDstOf(ins)
+            if (dst >= 0 && st.temps.has(dst)) {
+                let range = st.temps[dst]
+                if (!oRangeIsFull(range) && !oRangeIsEmpty(range)) {
+                    defRanges[dst] = range
+                    defBlock[dst] = blockId
+                }
+            }
+        }
+    }
+    proven
+}
+
 fn oRangeNarrowSlot(st: ORangeState, slots: Map<int, ORange>, value: int, low: int, high: int) {
     for (slot in st.slotValue.keys()) {
         if (st.slotValue[slot] == value) {
@@ -3258,7 +3436,10 @@ fn oRangeNarrowSlot(st: ORangeState, slots: Map<int, ORange>, value: int, low: i
 }
 
 fn oRangeNarrowTemp(temps: Map<int, ORange>, value: int, low: int, high: int) {
-    let current = oRangeValue(temps, value)
+    if (!temps.has(value)) {
+        return
+    }
+    let current = temps[value]
     if (oRangeIsEmpty(current)) {
         return
     }
@@ -3273,15 +3454,20 @@ fn oRangeNarrowTemp(temps: Map<int, ORange>, value: int, low: int, high: int) {
     temps[value] = ORange(narrowedLow, narrowedHigh)
 }
 
-fn oRangeNarrowValue(st: ORangeState, slots: Map<int, ORange>, temps: Map<int, ORange>, value: int, low: int, high: int) {
+/// Narrow both the slot and the temp. The temp is the load the fact compared,
+/// and a later block may reuse it (a loop latch increments the header load), so
+/// the edge has to carry the narrowed value or the back edge widens the counter
+/// to full and the guard fold is lost.
+fn oRangeNarrowValue(st: ORangeState, slots: Map<int, ORange>, temps: Map<int, ORange>,
+                     value: int, low: int, high: int) {
     oRangeNarrowSlot(st, slots, value, low, high)
     oRangeNarrowTemp(temps, value, low, high)
 }
 
-/// Narrow the slot and the temp the branch compared. A guard block can test a
-/// temp its predecessor loaded, so the edge fact has to travel on the temp as
-/// well as through the slot. Only the true edge is narrowed: it is the half the
-/// guard fold depends on, and the false edge would need the opposite
+/// Narrow the slot the branch compared on its true edge. The block state maps
+/// a slot to the temp that loaded it, so a guard on a temp still tightens the
+/// slot its successor will load. Only the true edge is narrowed: it is the half
+/// the guard fold depends on, and the false edge would need the opposite
 /// inequalities for no gain here.
 fn oRangeNarrowFact(st: ORangeState, slots: Map<int, ORange>, temps: Map<int, ORange>, fact: ORangeFact) {
     let left = oRangeValue(st.temps, fact.left)
@@ -3375,10 +3561,154 @@ fn oRangeJoinMaps(old: Map<int, ORange>, fresh: Map<int, ORange>) -> Map<int, OR
     out
 }
 
+/// Add the bound a header test proves for the slot loaded into `temp`. The
+/// bound is absolute, not intersected with the current range, so it can pull a
+/// slow counter straight to its real limit.
+fn oRangeCapSlot(st: ORangeState, caps: Map<int, ORange>, temp: int, low: int, high: int) {
+    for (slot in st.slotValue.keys()) {
+        if (st.slotValue[slot] == temp) {
+            caps[slot] = ORange(low, high)
+        }
+    }
+}
+
+/// True when `target` is reachable from `start` without entering `avoid`. With
+/// `avoid` set to a loop header this is the natural loop test for one backedge:
+/// the body successor can reach the latch without re-entering the header, while
+/// an exit edge can only come back through the header or an outer loop.
+fn oRangeReachesAvoiding(cfg: OLicmCfg, start: int, target: int, avoid: int) -> bool {
+    if (start == avoid) {
+        return false
+    }
+    if (start == target) {
+        return true
+    }
+    var seen = Map<int, bool>()
+    var work = List<int>()
+    work.push(start)
+    seen[start] = true
+    while (len(work) > 0) {
+        let node = work.pop()
+        for (succ in cfg.succ[node]) {
+            if (succ == avoid) {
+                continue
+            }
+            if (succ == target) {
+                return true
+            }
+            if (!seen.has(succ)) {
+                seen[succ] = true
+                work.push(succ)
+            }
+        }
+    }
+    false
+}
+
+/// Bounds the header test proves on the edge that continues the loop. The
+/// continuing edge is the one from which the header is reachable again, so the
+/// body and every latch path leave the header that way and the test holds on
+/// all of them. An edge direction that does not continue the loop is not a
+/// widening target: a body on the other side can walk the counter away from
+/// the bound.
+fn oRangeHeaderCaps(st: ORangeState, term: IrTerm, continuing: int) -> Map<int, ORange> {
+    var caps = Map<int, ORange>()
+    match (term) {
+        case IrTerm.BranchIf(cond, thenId, elseId) -> {
+            if (thenId != elseId && continuing >= 0 && st.facts.has(cond)) {
+                let fact = st.facts[cond]
+                let left = oRangeValue(st.temps, fact.left)
+                let right = oRangeValue(st.temps, fact.right)
+                let followsTrue = continuing == thenId
+                if (continuing != thenId && continuing != elseId) {
+                    return caps
+                }
+                match (fact.op) {
+                    case IrBinOp.Lt -> {
+                        if (followsTrue) {
+                            if (oRangeIsConst(right) && right.low > oRangeMin()) {
+                                oRangeCapSlot(st, caps, fact.left, oRangeMin(), right.low - 1)
+                            }
+                            if (oRangeIsConst(left) && left.low < oRangeMax()) {
+                                oRangeCapSlot(st, caps, fact.right, left.low + 1, oRangeMax())
+                            }
+                        } else {
+                            if (oRangeIsConst(right)) {
+                                oRangeCapSlot(st, caps, fact.left, right.low, oRangeMax())
+                            }
+                            if (oRangeIsConst(left)) {
+                                oRangeCapSlot(st, caps, fact.right, oRangeMin(), left.high)
+                            }
+                        }
+                    }
+                    case IrBinOp.Le -> {
+                        if (followsTrue) {
+                            if (oRangeIsConst(right)) {
+                                oRangeCapSlot(st, caps, fact.left, oRangeMin(), right.low)
+                            }
+                            if (oRangeIsConst(left)) {
+                                oRangeCapSlot(st, caps, fact.right, left.low, oRangeMax())
+                            }
+                        } else {
+                            if (oRangeIsConst(right) && right.low < oRangeMax()) {
+                                oRangeCapSlot(st, caps, fact.left, right.low + 1, oRangeMax())
+                            }
+                            if (oRangeIsConst(left) && left.high > oRangeMin()) {
+                                oRangeCapSlot(st, caps, fact.right, oRangeMin(), left.high - 1)
+                            }
+                        }
+                    }
+                    case IrBinOp.Gt -> {
+                        if (followsTrue) {
+                            if (oRangeIsConst(right) && right.low < oRangeMax()) {
+                                oRangeCapSlot(st, caps, fact.left, right.low + 1, oRangeMax())
+                            }
+                            if (oRangeIsConst(left) && left.low > oRangeMin()) {
+                                oRangeCapSlot(st, caps, fact.right, oRangeMin(), left.low - 1)
+                            }
+                        } else {
+                            if (oRangeIsConst(right)) {
+                                oRangeCapSlot(st, caps, fact.left, oRangeMin(), right.high)
+                            }
+                            if (oRangeIsConst(left)) {
+                                oRangeCapSlot(st, caps, fact.right, left.low, oRangeMax())
+                            }
+                        }
+                    }
+                    case IrBinOp.Ge -> {
+                        if (followsTrue) {
+                            if (oRangeIsConst(right)) {
+                                oRangeCapSlot(st, caps, fact.left, right.low, oRangeMax())
+                            }
+                            if (oRangeIsConst(left)) {
+                                oRangeCapSlot(st, caps, fact.right, oRangeMin(), left.low)
+                            }
+                        } else {
+                            if (oRangeIsConst(right) && right.low > oRangeMin()) {
+                                oRangeCapSlot(st, caps, fact.left, oRangeMin(), right.low - 1)
+                            }
+                            if (oRangeIsConst(left) && left.low < oRangeMax()) {
+                                oRangeCapSlot(st, caps, fact.right, left.low + 1, oRangeMax())
+                            }
+                        }
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        case _ -> {}
+    }
+    caps
+}
+
 /// Widen only the bound that moved. A counter that climbs without a limit gets
 /// `high = i64::MAX`, which is still precise enough for a `>= 0` proof, unlike
-/// collapsing the whole interval.
-fn oRangeWidenState(old: Map<int, ORange>, fresh: Map<int, ORange>) -> Map<int, ORange> {
+/// collapsing the whole interval. When the header test names a finite bound,
+/// the widening jumps to that bound plus one instead: the latch can step just
+/// past the body bound, and stopping there keeps the next increment from
+/// wrapping into a full range, which would lose the lower bound.
+fn oRangeWidenState(old: Map<int, ORange>, fresh: Map<int, ORange>,
+                    caps: Map<int, ORange>) -> Map<int, ORange> {
     var out = Map<int, ORange>()
     for (slot in fresh.keys()) {
         let after = fresh[slot]
@@ -3386,11 +3716,25 @@ fn oRangeWidenState(old: Map<int, ORange>, fresh: Map<int, ORange>) -> Map<int, 
             let before = old[slot]
             var low = after.low
             if (after.low < before.low) {
-                low = oRangeMin()
+                if (caps.has(slot) && caps[slot].low > oRangeMin()) {
+                    var target = caps[slot].low - 1
+                    if (target < low) {
+                        low = target
+                    }
+                } else {
+                    low = oRangeMin()
+                }
             }
             var high = after.high
             if (after.high > before.high) {
-                high = oRangeMax()
+                if (caps.has(slot) && caps[slot].high < oRangeMax()) {
+                    var target = caps[slot].high + 1
+                    if (target > high) {
+                        high = target
+                    }
+                } else {
+                    high = oRangeMax()
+                }
             }
             out[slot] = ORange(low, high)
         } else {
@@ -3415,12 +3759,24 @@ fn oRangeMapsEqual(left: Map<int, ORange>, right: Map<int, ORange>) -> bool {
     true
 }
 
+class ORangeLoops {
+    var headers: Map<int, bool>
+    var backedges: Map<int, Map<int, bool>>
+
+    constructor() {
+        this.headers = Map<int, bool>()
+        this.backedges = Map<int, Map<int, bool>>()
+    }
+}
+
 /// A block needs a widening join only when it closes a cycle. The depth-first
-/// walk marks every edge into a block still on the stack, which is the back
-/// edge set for a reducible or irreducible graph alike, and widening at those
-/// targets is enough to settle every loop.
-fn oRangeLoopHeaders(f: IrFunc, cfg: OLicmCfg) -> Map<int, bool> {
-    var headers = Map<int, bool>()
+/// walk marks every edge into a block still on the stack. That is the back-edge
+/// set for a reducible or irreducible graph alike. A header needs a widening
+/// join, but only on the back edges into it: a forward edge can jump a long way
+/// when an earlier pass tightens a bound, and widening that jump would throw
+/// away the bound the loop test just proved.
+fn oRangeLoopInfo(f: IrFunc, cfg: OLicmCfg) -> ORangeLoops {
+    var loops = ORangeLoops()
     var color = Map<int, int>()
     var stack = List<int>()
     for (b in f.blocks) {
@@ -3440,7 +3796,11 @@ fn oRangeLoopHeaders(f: IrFunc, cfg: OLicmCfg) -> Map<int, bool> {
                     break
                 }
                 if (color[succ] == 1) {
-                    headers[succ] = true
+                    loops.headers[succ] = true
+                    if (!loops.backedges.has(node)) {
+                        loops.backedges[node] = Map<int, bool>()
+                    }
+                    loops.backedges[node][succ] = true
                 }
             }
             if (!descended) {
@@ -3449,7 +3809,7 @@ fn oRangeLoopHeaders(f: IrFunc, cfg: OLicmCfg) -> Map<int, bool> {
             }
         }
     }
-    headers
+    loops
 }
 
 /// Slots whose range can change an outcome: a load of the slot reaches an
@@ -3556,16 +3916,14 @@ fn oRangeTrackedSlots(f: IrFunc) -> Map<int, bool> {
     tracked
 }
 
-/// Forward fixpoint: the entry state of each block is the join of the refined
-/// exit states of its predecessors. `visits` turns the join into a widening
-/// join after a few rounds so a loop header with an unconstrained counter
-/// settles instead of walking one integer at a time.
-fn oRangeAnalyze(f: IrFunc, addrs: OAddrs, types: Map<int, IrTy>) -> ORangeFlow {
+/// Entry state for a fresh fixpoint pass: every tracked slot starts unknown,
+/// except a bool which starts in its two-value range. `addrs.taken` slots start
+/// unknown even when the slot looks constant, because the address escaped.
+fn oRangeInitFlow(f: IrFunc, tracked: Map<int, bool>, addrs: OAddrs) -> ORangeFlow {
     var flow = ORangeFlow()
     if (len(f.blocks) == 0) {
         return flow
     }
-    let tracked = oRangeTrackedSlots(f)
     var seed = Map<int, ORange>()
     var slotIndex = 0
     while (slotIndex < len(f.slots)) {
@@ -3582,10 +3940,21 @@ fn oRangeAnalyze(f: IrFunc, addrs: OAddrs, types: Map<int, IrTy>) -> ORangeFlow 
         seed[slot] = oRangeFull()
     }
     flow.slots[f.entry] = seed
-    flow.temps[f.entry] = Map<int, ORange>()
-    let cfg = oCfgOf(f)
-    let headers = oRangeLoopHeaders(f, cfg)
-    let blockUses = oRangeBlockUses(f)
+    flow
+}
+
+/// Forward fixpoint: the entry state of each block is the join of the refined
+/// exit states of its predecessors. `visits` turns the join into a widening
+/// join after a few rounds so a loop header with an unconstrained counter
+/// settles instead of walking one integer at a time.
+///
+/// A temp is single assignment, so it only has to travel until the block that
+/// reads it. Filtering each edge map to the successor's live-in set keeps the
+/// maps small instead of letting them accumulate every temp any path reached.
+fn oRangeWorklist(f: IrFunc, cfg: OLicmCfg, loops: ORangeLoops,
+                  flow: ORangeFlow, tracked: Map<int, bool>, addrs: OAddrs,
+                  types: Map<int, IrTy>, liveIn: Map<int, Map<int, bool>>,
+                  dom: List<List<int>>) {
     var visits = Map<int, int>()
     var queued = Map<int, bool>()
     var work = List<int>()
@@ -3602,7 +3971,7 @@ fn oRangeAnalyze(f: IrFunc, addrs: OAddrs, types: Map<int, IrTy>) -> ORangeFlow 
         let block = f.blocks[blockId]
         var entryTemps = Map<int, ORange>()
         if (flow.temps.has(blockId)) {
-            entryTemps = flow.temps[blockId]
+            entryTemps = oRangeCopyMap(flow.temps[blockId])
         }
         let st = ORangeState(flow.slots[blockId], entryTemps, addrs.taken, tracked)
         for (ins in block.instrs) {
@@ -3614,30 +3983,60 @@ fn oRangeAnalyze(f: IrFunc, addrs: OAddrs, types: Map<int, IrTy>) -> ORangeFlow 
             if (flow.slots.has(succ)) {
                 fresh = oRangeJoinMaps(flow.slots[succ], edge.slots)
             }
+            var tempEdge = Map<int, ORange>()
+            if (liveIn.has(succ)) {
+                for (temp in liveIn[succ].keys()) {
+                    if (edge.temps.has(temp)) {
+                        tempEdge[temp] = edge.temps[temp]
+                    }
+                }
+            }
+            if (flow.temps.has(succ)) {
+                tempEdge = oRangeJoinMaps(flow.temps[succ], tempEdge)
+            }
             if (visits.has(succ)) {
                 visits[succ] = visits[succ] + 1
             } else {
                 visits[succ] = 1
             }
-            if (visits[succ] > 5 && headers.has(succ) && flow.slots.has(succ)) {
-                fresh = oRangeWidenState(flow.slots[succ], fresh)
+            let isBackedge = loops.backedges.has(blockId) && loops.backedges[blockId].has(succ)
+            var widened = false
+            var tempCaps = Map<int, ORange>()
+            if (visits[succ] > 5 && isBackedge && loops.headers.has(succ) && flow.slots.has(succ)) {
+                let headerState = ORangeState(fresh, tempEdge, addrs.taken, tracked)
+                for (ins in f.blocks[succ].instrs) {
+                    oRangeStep(f, headerState, ins, types)
+                }
+                var continuing = -1
+                var inside = 0
+                for (step in cfg.succ[succ]) {
+                    if (oRangeReachesAvoiding(cfg, step, blockId, succ)) {
+                        continuing = step
+                        inside = inside + 1
+                    }
+                }
+                var caps = Map<int, ORange>()
+                if (inside == 1 && oDominates(dom, succ, blockId)) {
+                    caps = oRangeHeaderCaps(headerState, f.blocks[succ].term, continuing)
+                }
+                for (slot in caps.keys()) {
+                    if (headerState.slotValue.has(slot)) {
+                        tempCaps[headerState.slotValue[slot]] = caps[slot]
+                    }
+                }
+                fresh = oRangeWidenState(flow.slots[succ], fresh, caps)
+                widened = true
             }
             var slotsSame = false
             if (flow.slots.has(succ)) {
                 slotsSame = oRangeMapsEqual(flow.slots[succ], fresh)
             }
-            var tempEdge = Map<int, ORange>()
-            if (len(cfg.pred[succ]) == 1) {
-                let used = blockUses[succ]
-                for (temp in edge.temps.keys()) {
-                    let range = edge.temps[temp]
-                    if (used.has(temp) && !oRangeIsFull(range)) {
-                        tempEdge[temp] = range
-                    }
-                }
-            }
             var tempsSame = false
             if (flow.temps.has(succ)) {
+                tempsSame = oRangeMapsEqual(flow.temps[succ], tempEdge)
+            }
+            if (widened && !tempsSame) {
+                tempEdge = oRangeWidenState(flow.temps[succ], tempEdge, tempCaps)
                 tempsSame = oRangeMapsEqual(flow.temps[succ], tempEdge)
             }
             if (!slotsSame) {
@@ -3652,6 +4051,35 @@ fn oRangeAnalyze(f: IrFunc, addrs: OAddrs, types: Map<int, IrTy>) -> ORangeFlow 
                     queued[succ] = true
                 }
             }
+        }
+    }
+}
+
+/// Run one slot fixpoint pass, then seed the dominator temp ranges the rewrite
+/// reads. The worklist carries live-in temps along its edges, so a constant or
+/// a load that bounds a loop is already available at the header. The seed only
+/// recovers temps whose definition dominates a block but whose edge value was
+/// widened, and the rewrite intersects the two.
+fn oRangeAnalyze(f: IrFunc, addrs: OAddrs, types: Map<int, IrTy>) -> ORangeFlow {
+    if (len(f.blocks) == 0) {
+        return ORangeFlow()
+    }
+    let tracked = oRangeTrackedSlots(f)
+    let cfg = oCfgOf(f)
+    let dom = oDomSets(f, cfg)
+    let loops = oRangeLoopInfo(f, cfg)
+    let blockUses = oRangeBlockUses(f)
+    let liveIn = oRangeLiveIn(f, cfg, blockUses)
+    var flow = oRangeInitFlow(f, tracked, addrs)
+    oRangeWorklist(f, cfg, loops, flow, tracked, addrs, types, liveIn, dom)
+    let proven = oRangeSeedTemps(f, cfg, flow, types, addrs, tracked, blockUses, dom)
+    for (block in f.blocks) {
+        if (proven.has(block.id)) {
+            var entry = Map<int, ORange>()
+            if (flow.temps.has(block.id)) {
+                entry = flow.temps[block.id]
+            }
+            flow.temps[block.id] = oRangeMergeMaps(entry, proven[block.id])
         }
     }
     flow
