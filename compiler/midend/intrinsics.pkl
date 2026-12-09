@@ -37,6 +37,10 @@ const LIST_CAP_MASK: int = 0x0FFFFFFFFFFFFFFF
 /// `MANAGED_MAX_BUMP` in runtime/gc/abi_raw.pkl: a larger request goes to the
 /// heap instead of the bump arena.
 const MANAGED_MAX_BUMP: int = 262144
+/// `MANAGED_BIN_LIMIT` in runtime/gc/abi_raw.pkl: a size up to this gets an
+/// exact 8-byte free bucket; larger spans share power-of-two buckets and need
+/// the runtime's size-checked walk.
+const MANAGED_BIN_LIMIT: int = 8192
 /// Byte offset of an int, char or bool box payload (`PAYLOAD_WORD` 3).
 const BOX_PAYLOAD_OFFSET: int = 24
 /// `SMALL_BOX_CAP` in runtime/object/abi_box.pkl: slot `v` holds the canonical
@@ -60,16 +64,19 @@ const STR_SHORT_BYTES: int = 40
 const STR_SHORT_TERM_BYTES: int = 48
 const STR_SHORT_LIMIT: int = 8
 
-/// The three cells `abiManagedAlloc`'s bump path reads and writes.
+/// The cells `abiManagedAlloc`'s bump path reads and writes, plus the head
+/// array of the size buckets it has to consult before bumping.
 class AllocGlobals {
     var used: int
     var capacity: int
     var base: int
+    var freeHeads: int
 
-    constructor(used: int, capacity: int, base: int) {
+    constructor(used: int, capacity: int, base: int, freeHeads: int) {
         this.used = used
         this.capacity = capacity
         this.base = base
+        this.freeHeads = freeHeads
     }
 }
 
@@ -127,15 +134,16 @@ fn hasCallee(irModule: IrModule, symbol: string) -> bool {
 }
 
 /// The runtime prelude defines these in every object that can reach the
-/// allocator. A module without all three keeps the call.
+/// allocator. A module without all four keeps the call.
 fn managedAllocGlobals(irModule: IrModule) -> AllocGlobals? {
     let used = findGlobal(irModule, "pkl_global_managedArenaUsed")
     let capacity = findGlobal(irModule, "pkl_global_managedArenaCap")
     let base = findGlobal(irModule, "pkl_global_managedArenaBase")
-    if (used < 0 || capacity < 0 || base < 0) {
+    let freeHeads = findGlobal(irModule, "pkl_global_managedFreeHeads")
+    if (used < 0 || capacity < 0 || base < 0 || freeHeads < 0) {
         return none
     }
-    AllocGlobals(used, capacity, base)
+    AllocGlobals(used, capacity, base, freeHeads)
 }
 
 /// One switch per intrinsic. New entries are added here before their expansion
@@ -1125,11 +1133,13 @@ fn expandListPush(func: IrFunc, block: IrBlock, instructionIndex: int, site: Int
     }
 }
 
-/// `abiManagedAlloc(size)`'s bump path: clamp to 8 bytes, round up, reject a
-/// request over `MANAGED_MAX_BUMP`, then take the next slice of the current
-/// chunk when it fits. Everything else stays the call, which also owns the
-/// free-list reuse and the fresh-chunk path. The globals are the ones the
-/// runtime body reads, so the two spellings cannot disagree about the arena.
+/// `abiManagedAlloc(size)`'s fast path: clamp to 8 bytes, round up, reject a
+/// request over `MANAGED_MAX_BUMP`, reuse a block from this size's free bucket
+/// when one is waiting, and otherwise take the next slice of the current chunk
+/// when it fits. A size above `MANAGED_BIN_LIMIT` shares a power-of-two bucket
+/// and needs the runtime's size-checked walk, so it stays a call, as does the
+/// fresh-chunk path. The globals are the ones the runtime body reads, so the
+/// two spellings cannot disagree about the arena.
 fn expandManagedAlloc(func: IrFunc, block: IrBlock, instructionIndex: int, site: IntrinsicSite, globals: AllocGlobals, state: ExpansionState) -> IrBlock {
     let split = splitBlock(block, instructionIndex)
     let sizeValue = site.arguments[0]
@@ -1140,6 +1150,9 @@ fn expandManagedAlloc(func: IrFunc, block: IrBlock, instructionIndex: int, site:
     let clampBlockId = state.blockId()
     let roundBlockId = state.blockId()
     let sizeJoinId = state.blockId()
+    let reuseBlockId = state.blockId()
+    let bucketBlockId = state.blockId()
+    let exactBlockId = state.blockId()
     let arenaBlockId = state.blockId()
     let bumpBlockId = state.blockId()
     let slowBlockId = state.blockId()
@@ -1175,7 +1188,47 @@ fn expandManagedAlloc(func: IrFunc, block: IrBlock, instructionIndex: int, site:
     sizeJoinInstrs.push(IrInstr.LoadSlot(size, sizeSlot))
     sizeJoinInstrs.push(IrInstr.Const(maxBump, IrConst.Int(MANAGED_MAX_BUMP)))
     sizeJoinInstrs.push(IrInstr.BinOp(tooBig, IrBinOp.Lt, maxBump, size))
-    let sizeJoinBlock = IrBlock(sizeJoinId, sizeJoinInstrs, IrTerm.BranchIf(tooBig, slowBlockId, arenaBlockId))
+    let sizeJoinBlock = IrBlock(sizeJoinId, sizeJoinInstrs, IrTerm.BranchIf(tooBig, slowBlockId, reuseBlockId))
+
+    // Reuse before bumping. The runtime body has always checked the free
+    // buckets first, but the inlined fast path did not: a program that freed a
+    // block and immediately asked for the same size got fresh chunk slices
+    // until the chunk overflowed, so the buckets only served the tail of each
+    // round and grew for the life of the process. An empty bucket still falls
+    // straight through to the bump.
+    let freeHeads = state.tempId()
+    let zero = state.tempId()
+    let coldHeads = state.tempId()
+    var reuseInstrs = List<IrInstr>()
+    reuseInstrs.push(IrInstr.LoadGlobal(freeHeads, globals.freeHeads, IrTy.Int))
+    reuseInstrs.push(IrInstr.Const(zero, IrConst.Int(0)))
+    reuseInstrs.push(IrInstr.BinOp(coldHeads, IrBinOp.Eq, freeHeads, zero))
+    let reuseBlock = IrBlock(reuseBlockId, reuseInstrs, IrTerm.BranchIf(coldHeads, arenaBlockId, bucketBlockId))
+
+    // Above the exact-bucket limit the sizes share power-of-two buckets, and
+    // `managedTake` has to walk one for a block that fits. Those requests go
+    // to the call; the round and exact checks above and below are what the
+    // bump path can answer without a size test.
+    let bucketLimit = state.tempId()
+    let wide = state.tempId()
+    var bucketInstrs = List<IrInstr>()
+    bucketInstrs.push(IrInstr.Const(bucketLimit, IrConst.Int(MANAGED_BIN_LIMIT)))
+    bucketInstrs.push(IrInstr.BinOp(wide, IrBinOp.Lt, bucketLimit, size))
+    let bucketBlock = IrBlock(bucketBlockId, bucketInstrs, IrTerm.BranchIf(wide, slowBlockId, exactBlockId))
+
+    // The rounded size is a multiple of 8, so bucket `size/8-1` starts at byte
+    // `size-8`. A non-zero head means the runtime body will hand a block back,
+    // so the bump must not run.
+    let headOffset = state.tempId()
+    let headAddress = state.tempId()
+    let head = state.tempId()
+    let occupied = state.tempId()
+    var exactInstrs = List<IrInstr>()
+    exactInstrs.push(IrInstr.BinOp(headOffset, IrBinOp.Sub, size, eight))
+    exactInstrs.push(IrInstr.BinOp(headAddress, IrBinOp.Add, freeHeads, headOffset))
+    exactInstrs.push(IrInstr.LoadRaw(head, headAddress, IrTy.Int))
+    exactInstrs.push(IrInstr.BinOp(occupied, IrBinOp.Ne, head, zero))
+    let exactBlock = IrBlock(exactBlockId, exactInstrs, IrTerm.BranchIf(occupied, slowBlockId, arenaBlockId))
 
     let used = state.tempId()
     let capacity = state.tempId()
@@ -1227,6 +1280,9 @@ fn expandManagedAlloc(func: IrFunc, block: IrBlock, instructionIndex: int, site:
     state.appended.push(clampBlock)
     state.appended.push(roundBlock)
     state.appended.push(sizeJoinBlock)
+    state.appended.push(reuseBlock)
+    state.appended.push(bucketBlock)
+    state.appended.push(exactBlock)
     state.appended.push(arenaBlock)
     state.appended.push(bumpBlock)
     state.appended.push(slowBlock)
@@ -1310,6 +1366,8 @@ fn expandBoxInt(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intri
     let resultSlot = allocateResultSlot(func, site.destination, IrTy.Ptr)
 
     let probeBlockId = state.blockId()
+    let reuseBlockId = state.blockId()
+    let exactBlockId = state.blockId()
     let missCheckId = state.blockId()
     let allocHitId = state.blockId()
     let allocSlowId = state.blockId()
@@ -1322,6 +1380,7 @@ fn expandBoxInt(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intri
     // in-range value can hit the cache. Each check is a 0/1 word, so bitwise
     // ors combine them into one exit test.
     let zero = state.tempId()
+    let size = state.tempId()
     let cacheLimit = state.tempId()
     let cacheTable = state.tempId()
     let negative = state.tempId()
@@ -1334,6 +1393,9 @@ fn expandBoxInt(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intri
     let leaveCache = state.tempId()
     block.instrs = split.prefix
     block.instrs.push(IrInstr.Const(zero, IrConst.Int(0)))
+    // The size lives in the entry block because both the bucket check and the
+    // slow call read it; those two paths do not share a defining block below.
+    block.instrs.push(IrInstr.Const(size, IrConst.Int(BOX_BYTES)))
     block.instrs.push(IrInstr.Const(cacheLimit, IrConst.Int(SMALL_BOX_CAP)))
     block.instrs.push(IrInstr.LoadGlobal(cacheTable, cacheGlobal, IrTy.Int))
     block.instrs.push(IrInstr.BinOp(negative, IrBinOp.Lt, value, zero))
@@ -1358,21 +1420,40 @@ fn expandBoxInt(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intri
     probeInstrs.push(IrInstr.BinOp(address, IrBinOp.Add, cacheTable, scaled))
     probeInstrs.push(IrInstr.LoadRaw(hit, address, IrTy.Ptr))
     probeInstrs.push(IrInstr.BinOp(miss, IrBinOp.Eq, hit, zero))
-    let probeBlock = IrBlock(probeBlockId, probeInstrs, IrTerm.BranchIf(miss, missCheckId, hitBlockId))
+    let probeBlock = IrBlock(probeBlockId, probeInstrs, IrTerm.BranchIf(miss, reuseBlockId, hitBlockId))
 
     var hitInstrs = List<IrInstr>()
     hitInstrs.push(IrInstr.StoreSlot(resultSlot, hit))
     let hitBlock = IrBlock(hitBlockId, hitInstrs, IrTerm.Branch(joinBlockId))
 
+    // A cache miss reuses a dead box from the 32-byte bucket before bumping.
+    // Without this the bump path handed out fresh slices and the bucket only
+    // served requests made after the current chunk filled.
+    let boxHeads = state.tempId()
+    let coldHeads = state.tempId()
+    var reuseInstrs = List<IrInstr>()
+    reuseInstrs.push(IrInstr.LoadGlobal(boxHeads, globals.freeHeads, IrTy.Int))
+    reuseInstrs.push(IrInstr.BinOp(coldHeads, IrBinOp.Eq, boxHeads, zero))
+    let reuseBlock = IrBlock(reuseBlockId, reuseInstrs, IrTerm.BranchIf(coldHeads, missCheckId, exactBlockId))
+
+    let headOffset = state.tempId()
+    let headAddress = state.tempId()
+    let head = state.tempId()
+    let occupied = state.tempId()
+    var exactInstrs = List<IrInstr>()
+    exactInstrs.push(IrInstr.Const(headOffset, IrConst.Int(BOX_BYTES - 8)))
+    exactInstrs.push(IrInstr.BinOp(headAddress, IrBinOp.Add, boxHeads, headOffset))
+    exactInstrs.push(IrInstr.LoadRaw(head, headAddress, IrTy.Int))
+    exactInstrs.push(IrInstr.BinOp(occupied, IrBinOp.Ne, head, zero))
+    let exactBlock = IrBlock(exactBlockId, exactInstrs, IrTerm.BranchIf(occupied, allocSlowId, missCheckId))
+
     // Miss: the same room check the allocator fast path uses, for a constant
-    // 32-byte request.
-    let size = state.tempId()
+    // 32-byte request. `size` is the entry-block constant.
     let used = state.tempId()
     let capacity = state.tempId()
     let nextUsed = state.tempId()
     let overflows = state.tempId()
     var missCheckInstrs = List<IrInstr>()
-    missCheckInstrs.push(IrInstr.Const(size, IrConst.Int(BOX_BYTES)))
     missCheckInstrs.push(IrInstr.LoadGlobal(used, globals.used, IrTy.Int))
     missCheckInstrs.push(IrInstr.LoadGlobal(capacity, globals.capacity, IrTy.Int))
     missCheckInstrs.push(IrInstr.BinOp(nextUsed, IrBinOp.Add, used, size))
@@ -1438,6 +1519,8 @@ fn expandBoxInt(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intri
 
     state.appended.push(probeBlock)
     state.appended.push(hitBlock)
+    state.appended.push(reuseBlock)
+    state.appended.push(exactBlock)
     state.appended.push(missCheckBlock)
     state.appended.push(allocHitBlock)
     state.appended.push(allocSlowBlock)

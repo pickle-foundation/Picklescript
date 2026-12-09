@@ -288,6 +288,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The inlined bump allocator now checks the exact-size free bucket before it
+  hands out a fresh slice. Every allocation site the compiler expands, class
+  and enum construction and the box bump included, used to ignore blocks the
+  runtime had already released into the size buckets, so a workload that
+  allocated and collected kept taking new 1 MiB chunks and never reused the
+  dead spans. A non-empty bucket now routes a request up to 8 KiB to the
+  runtime body, which pops the block; larger requests always take the body
+  because their buckets mix sizes and need its size-checked walk. A compiler
+  self-build of `cli/test.pkl` peaks near 4.8 GB instead of 8.4 GB, in 101 s
+  against 106 s for the same build on the merged compiler.
+
 - The range analysis carries a temp's interval across a branch join and widens
   only on back edges. An inner-loop latch that increments a temp its header
   loaded used to read unknown once the body forked, which left the inner
