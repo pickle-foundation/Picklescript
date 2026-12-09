@@ -1,0 +1,391 @@
+module compiler.gvn_test
+
+import * from compiler.midend.ir
+import { gvnEnabled, gvnOptimizeFunction, gvnOptimizeModule } from compiler.midend.irop
+
+// Fixtures for global value numbering. Each one pins a fact that has to survive
+// a block join or a barrier: a duplicate arithmetic result, a duplicate load,
+// a store that proves the load's value, a differing store that does not, and
+// the call/address-taken rules around the load cache.
+
+fn emptyModuleOf(f: IrFunc) -> IrModule {
+    var names = {"": 0}
+    names.remove("")
+    IrModule([f], [], names, List<List<int>>(), List<IrGlobal>())
+}
+
+fn returnedTemp(term: IrTerm) -> int {
+    match (term) {
+        case IrTerm.Return(value) -> {
+            match (value) {
+                case some(temp) -> temp
+                case none -> -1
+            }
+        }
+        case _ -> -1
+    }
+}
+
+fn hasBinOpDef(f: IrFunc, blockIndex: int, temp: int) -> bool {
+    for (ins in f.blocks[blockIndex].instrs) {
+        match (ins) {
+            case IrInstr.BinOp(dst, op, left, right) -> {
+                if (dst == temp) {
+                    return true
+                }
+            }
+            case _ -> {}
+        }
+    }
+    false
+}
+
+fn hasLoadSlotDef(f: IrFunc, blockIndex: int, temp: int) -> bool {
+    for (ins in f.blocks[blockIndex].instrs) {
+        match (ins) {
+            case IrInstr.LoadSlot(dst, slot) -> {
+                if (dst == temp) {
+                    return true
+                }
+            }
+            case _ -> {}
+        }
+    }
+    false
+}
+
+fn hasCallDef(f: IrFunc, blockIndex: int, temp: int) -> bool {
+    for (ins in f.blocks[blockIndex].instrs) {
+        match (ins) {
+            case IrInstr.Call(dst, callee, args) -> {
+                if (let some(callTemp) = dst) {
+                    if (callTemp == temp) {
+                        return true
+                    }
+                }
+            }
+            case _ -> {}
+        }
+    }
+    false
+}
+
+/// `a = 7; b = 3; if (flag) {} else {}; return a + b` with the sum computed in
+/// both the entry block and the join. The join's copy is the same expression on
+/// the same operands, so it must reuse the entry result.
+fn diamondSumFunc() -> IrFunc {
+    IrFunc("diamond_sum", "diamond_sum", List<IrParam>(), IrTy.Int, List<IrTy>(), 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(7)),
+            IrInstr.Const(1, IrConst.Int(3)),
+            IrInstr.BinOp(2, IrBinOp.Add, 0, 1),
+            IrInstr.Const(3, IrConst.Bool(true))
+        ], IrTerm.BranchIf(3, 1, 2)),
+        IrBlock(1, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(2, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(3, [
+            IrInstr.BinOp(4, IrBinOp.Add, 0, 1)
+        ], IrTerm.Return(4))
+    ], false, false, List<string>())
+}
+
+test fn a_duplicate_sum_across_a_join_reuses_the_entry_temp() {
+    let f = diamondSumFunc()
+    let m = emptyModuleOf(f)
+    expect(gvnOptimizeFunction(m, f)).toBe(true)
+    expect(hasBinOpDef(f, 3, 4)).toBe(false)
+    expect(returnedTemp(f.blocks[3].term)).toBe(2)
+}
+
+/// The same value can be materialised by a different temp in each block. The
+/// join's `5` and `7` are new constants, not the entry's temps, so the key has
+/// to canonicalise by value for the sum to match.
+fn duplicateConstantFunc() -> IrFunc {
+    IrFunc("duplicate_constant", "duplicate_constant", List<IrParam>(), IrTy.Int, List<IrTy>(), 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(5)),
+            IrInstr.Const(1, IrConst.Int(7)),
+            IrInstr.BinOp(2, IrBinOp.Add, 0, 1),
+            IrInstr.Const(3, IrConst.Bool(true))
+        ], IrTerm.BranchIf(3, 1, 2)),
+        IrBlock(1, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(2, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(3, [
+            IrInstr.Const(4, IrConst.Int(5)),
+            IrInstr.Const(5, IrConst.Int(7)),
+            IrInstr.BinOp(6, IrBinOp.Add, 4, 5)
+        ], IrTerm.Return(6))
+    ], false, false, List<string>())
+}
+
+test fn constants_with_the_same_value_spell_the_same_key() {
+    let f = duplicateConstantFunc()
+    let m = emptyModuleOf(f)
+    expect(gvnOptimizeFunction(m, f)).toBe(true)
+    expect(hasBinOpDef(f, 3, 6)).toBe(false)
+    expect(returnedTemp(f.blocks[3].term)).toBe(2)
+}
+
+/// `s = 5; if (flag) {} else {}; return s`. The entry load dominates both
+/// arms and neither arm writes the slot, so the join's load must reuse it.
+fn diamondLoadFunc() -> IrFunc {
+    IrFunc("diamond_load", "diamond_load", List<IrParam>(), IrTy.Int, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.LoadSlot(0, 0),
+            IrInstr.Const(1, IrConst.Bool(true))
+        ], IrTerm.BranchIf(1, 1, 2)),
+        IrBlock(1, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(2, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(3, [
+            IrInstr.LoadSlot(2, 0)
+        ], IrTerm.Return(2))
+    ], false, false, List<string>())
+}
+
+test fn a_redundant_load_across_a_join_reuses_the_dominating_load() {
+    let f = diamondLoadFunc()
+    let m = emptyModuleOf(f)
+    expect(gvnOptimizeFunction(m, f)).toBe(true)
+    expect(hasLoadSlotDef(f, 3, 2)).toBe(false)
+    expect(returnedTemp(f.blocks[3].term)).toBe(0)
+}
+
+/// `s = 5; if (flag) s = 9; else {}; return s`. The two paths carry different
+/// values for the slot, so the join cannot name either of them and the load has
+/// to stay.
+fn differingStoreJoinFunc() -> IrFunc {
+    IrFunc("differing_store_join", "differing_store_join", List<IrParam>(), IrTy.Int, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.LoadSlot(0, 0),
+            IrInstr.Const(1, IrConst.Bool(true))
+        ], IrTerm.BranchIf(1, 1, 2)),
+        IrBlock(1, [
+            IrInstr.Const(2, IrConst.Int(9)),
+            IrInstr.StoreSlot(0, 2)
+        ], IrTerm.Branch(3)),
+        IrBlock(2, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(3, [
+            IrInstr.LoadSlot(3, 0)
+        ], IrTerm.Return(3))
+    ], false, false, List<string>())
+}
+
+test fn differing_store_values_keep_the_join_load() {
+    let f = differingStoreJoinFunc()
+    let m = emptyModuleOf(f)
+    gvnOptimizeFunction(m, f)
+    expect(hasLoadSlotDef(f, 3, 3)).toBe(true)
+    expect(returnedTemp(f.blocks[3].term)).toBe(3)
+}
+
+/// `if (flag) s = 4; else s = 4; return s`. Both arms store the same temp, so
+/// the join can read that temp instead of reloading the slot.
+fn sameStoreJoinFunc() -> IrFunc {
+    IrFunc("same_store_join", "same_store_join", List<IrParam>(), IrTy.Int, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(4)),
+            IrInstr.Const(1, IrConst.Bool(true))
+        ], IrTerm.BranchIf(1, 1, 2)),
+        IrBlock(1, [
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(3)),
+        IrBlock(2, [
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(3)),
+        IrBlock(3, [
+            IrInstr.LoadSlot(2, 0)
+        ], IrTerm.Return(2))
+    ], false, false, List<string>())
+}
+
+test fn a_store_that_both_arms_agree_on_replaces_the_join_load() {
+    let f = sameStoreJoinFunc()
+    let m = emptyModuleOf(f)
+    expect(gvnOptimizeFunction(m, f)).toBe(true)
+    expect(hasLoadSlotDef(f, 3, 2)).toBe(false)
+    expect(returnedTemp(f.blocks[3].term)).toBe(0)
+}
+
+/// `s = 1; touch(); return s` with no slot address taken. A call cannot reach
+/// an unaddressed slot, so the load stays forwarded across it.
+fn callWithoutAddressFunc() -> IrFunc {
+    IrFunc("call_without_address", "call_without_address", List<IrParam>(), IrTy.Int, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(1)),
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.Call(1, Callee.Func(0), List<int>()),
+            IrInstr.LoadSlot(2, 0)
+        ], IrTerm.Return(2))
+    ], false, false, List<string>())
+}
+
+test fn a_call_does_not_kill_a_slot_without_an_escaped_address() {
+    let f = callWithoutAddressFunc()
+    let m = emptyModuleOf(f)
+    expect(gvnOptimizeFunction(m, f)).toBe(true)
+    expect(hasCallDef(f, 1, 1)).toBe(true)
+    expect(hasLoadSlotDef(f, 1, 2)).toBe(false)
+    expect(returnedTemp(f.blocks[1].term)).toBe(0)
+}
+
+/// The same shape with a second slot addressed. Once any local address escapes,
+/// a call may write through it, so every load has to be dropped even when this
+/// particular slot was never addressed.
+fn callWithAddressFunc() -> IrFunc {
+    IrFunc("call_with_address", "call_with_address", List<IrParam>(), IrTy.Int, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(1)),
+            IrInstr.StoreSlot(0, 0),
+            IrInstr.LocalAddr(1, 1)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.Call(2, Callee.Func(0), List<int>()),
+            IrInstr.LoadSlot(3, 0)
+        ], IrTerm.Return(3))
+    ], false, false, List<string>())
+}
+
+test fn a_call_drops_loads_when_another_slot_escaped() {
+    let f = callWithAddressFunc()
+    let m = emptyModuleOf(f)
+    gvnOptimizeFunction(m, f)
+    expect(hasLoadSlotDef(f, 1, 3)).toBe(true)
+    expect(returnedTemp(f.blocks[1].term)).toBe(3)
+}
+
+/// A raw store can write an escaped slot, so it has to drop every load fact
+/// even though no call appears between the store and the load.
+fn rawStoreKillFunc() -> IrFunc {
+    IrFunc("raw_store_kill", "raw_store_kill", List<IrParam>(), IrTy.Int, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(1)),
+            IrInstr.StoreSlot(0, 0),
+            IrInstr.LocalAddr(1, 1),
+            IrInstr.Const(2, IrConst.Int(0)),
+            IrInstr.StoreRaw(1, 2, IrTy.Int)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(3, 0)
+        ], IrTerm.Return(3))
+    ], false, false, List<string>())
+}
+
+test fn a_raw_store_drops_loads_when_a_slot_escaped() {
+    let f = rawStoreKillFunc()
+    let m = emptyModuleOf(f)
+    gvnOptimizeFunction(m, f)
+    expect(hasLoadSlotDef(f, 1, 3)).toBe(true)
+    expect(returnedTemp(f.blocks[1].term)).toBe(3)
+}
+
+/// A loop whose header reloads a slot the preheader stored, and whose latch
+/// never writes it. The first visit to the header only knows the preheader, so
+/// the unknown latch edge must not erase the store fact.
+fn loopCarriedLoadFunc() -> IrFunc {
+    IrFunc("loop_carried_load", "loop_carried_load", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Const(2, IrConst.Int(10)),
+            IrInstr.BinOp(3, IrBinOp.Lt, 1, 2)
+        ], IrTerm.BranchIf(3, 2, 3)),
+        IrBlock(2, List<IrInstr>(), IrTerm.Branch(1)),
+        IrBlock(3, List<IrInstr>(), IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn a_loop_header_reuses_a_preheader_store() {
+    let f = loopCarriedLoadFunc()
+    let m = emptyModuleOf(f)
+    expect(gvnOptimizeFunction(m, f)).toBe(true)
+    expect(hasLoadSlotDef(f, 1, 1)).toBe(false)
+}
+
+/// A loop whose latch stores a new value keeps the header load: the preheader
+/// names one temp and the back edge names another, so no single temp holds the
+/// slot at the header.
+fn loopKillFunc() -> IrFunc {
+    IrFunc("loop_kill", "loop_kill", List<IrParam>(), IrTy.Unit, [IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 0)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(1, 0),
+            IrInstr.Const(2, IrConst.Int(10)),
+            IrInstr.BinOp(3, IrBinOp.Lt, 1, 2)
+        ], IrTerm.BranchIf(3, 2, 3)),
+        IrBlock(2, [
+            IrInstr.Const(4, IrConst.Int(1)),
+            IrInstr.BinOp(5, IrBinOp.Add, 1, 4),
+            IrInstr.StoreSlot(0, 5)
+        ], IrTerm.Branch(1)),
+        IrBlock(3, List<IrInstr>(), IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn a_latch_store_with_a_different_value_keeps_the_header_load() {
+    let f = loopKillFunc()
+    let m = emptyModuleOf(f)
+    gvnOptimizeFunction(m, f)
+    expect(hasLoadSlotDef(f, 1, 1)).toBe(true)
+}
+
+/// A string slot read is never forwarded, not even inside one block: removing
+/// the load would hide the alias that the append-owned proof needs to see.
+fn stringLoadFunc() -> IrFunc {
+    IrFunc("string_load", "string_load", List<IrParam>(), IrTy.Unit, [IrTy.Str], 0, [
+        IrBlock(0, [
+            IrInstr.LoadSlot(0, 0),
+            IrInstr.LoadSlot(1, 0)
+        ], IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn a_string_slot_load_stays_a_real_load() {
+    let f = stringLoadFunc()
+    let m = emptyModuleOf(f)
+    gvnOptimizeFunction(m, f)
+    expect(hasLoadSlotDef(f, 0, 0)).toBe(true)
+    expect(hasLoadSlotDef(f, 0, 1)).toBe(true)
+}
+
+/// A comparison is numberable too, and its join copy must fold.
+fn diamondCompareFunc() -> IrFunc {
+    IrFunc("diamond_compare", "diamond_compare", List<IrParam>(), IrTy.Bool, List<IrTy>(), 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(7)),
+            IrInstr.Const(1, IrConst.Int(3)),
+            IrInstr.BinOp(2, IrBinOp.Lt, 0, 1),
+            IrInstr.Const(3, IrConst.Bool(true))
+        ], IrTerm.BranchIf(3, 1, 2)),
+        IrBlock(1, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(2, List<IrInstr>(), IrTerm.Branch(3)),
+        IrBlock(3, [
+            IrInstr.BinOp(4, IrBinOp.Lt, 0, 1)
+        ], IrTerm.Return(4))
+    ], false, false, List<string>())
+}
+
+test fn a_duplicate_comparison_across_a_join_reuses_the_entry_temp() {
+    let f = diamondCompareFunc()
+    let m = emptyModuleOf(f)
+    expect(gvnOptimizeFunction(m, f)).toBe(true)
+    expect(hasBinOpDef(f, 3, 4)).toBe(false)
+    expect(returnedTemp(f.blocks[3].term)).toBe(2)
+}
+
+/// The module entry point walks every function and applies the same gate.
+test fn the_module_entry_point_rewrites_when_the_gate_is_on() {
+    if (gvnEnabled()) {
+        let f = diamondSumFunc()
+        let m = emptyModuleOf(f)
+        gvnOptimizeModule(m)
+        expect(hasBinOpDef(m.funcs[0], 3, 4)).toBe(false)
+    }
+}

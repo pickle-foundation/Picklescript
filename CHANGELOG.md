@@ -276,6 +276,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zero comparison, or larger than 256 blocks or 512 slots, are left alone.
   `PKL_RANGE=0` turns the pass off.
 
+- A global value numbering pass runs before the range analysis and reuses a
+  value an earlier block already computed. Arithmetic repeats are found with a
+  dominator walk, so a result computed on a dominating path is not evaluated
+  again at a join. Non-string slot loads run a forward must-analysis instead,
+  because a store or an escaped address can kill the value; a load is reused
+  only when every predecessor agrees on the temp that produced it. String slot
+  loads are never forwarded. `PKL_GVN=0` turns the pass off. On a compiler
+  self-build the pass adds about 5 s, taking the build from about 107 s to
+  about 112 s.
+
 ### Fixed
 
 - The range analysis carries a temp's interval across a branch join and widens
