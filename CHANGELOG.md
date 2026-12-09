@@ -288,6 +288,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The lowering driver keeps the frontend result in its own call frame. The
+  merged AST and resolved tables used to sit in the lowering function's stack
+  slot until the object was written, so they stayed reachable through the
+  optimization passes and the backend. Returning only the emitter output lets
+  the collector reclaim that graph before lowering allocates its own. A
+  compiler self-build of `cli/test.pkl` peaks near 4.2 GB instead of 4.8 GB,
+  with the same wall time.
+
 - The inlined bump allocator now checks the exact-size free bucket before it
   hands out a fresh slice. Every allocation site the compiler expands, class
   and enum construction and the box bump included, used to ignore blocks the
