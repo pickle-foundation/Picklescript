@@ -278,3 +278,203 @@ test fn an_unknown_join_does_not_narrow_an_untracked_slot() {
     rangeOptimizeFunction(m, f)
     expect(hasBinOpDef(f, 3, 8)).toBe(true)
 }
+
+/// The index base is built in the loop preheader and used in the body, whose
+/// header has two predecessors. The base has to survive that join and reach
+/// the body guard, or every access in the body keeps its lower-bound compare.
+fn preheaderJoinFunc() -> IrFunc {
+    IrFunc("preheader_join", "preheader_join", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(100)),
+            IrInstr.StoreSlot(0, 0),
+            IrInstr.Const(1, IrConst.Int(0)),
+            IrInstr.StoreSlot(1, 1)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.Const(2, IrConst.Int(10)),
+            IrInstr.BinOp(3, IrBinOp.Mod, 2, 0),
+            IrInstr.BinOp(4, IrBinOp.Mul, 3, 0)
+        ], IrTerm.Branch(2)),
+        IrBlock(2, [
+            IrInstr.LoadSlot(5, 1),
+            IrInstr.BinOp(6, IrBinOp.Lt, 5, 0)
+        ], IrTerm.BranchIf(6, 3, 5)),
+        IrBlock(3, [
+            IrInstr.BinOp(7, IrBinOp.Add, 4, 2),
+            IrInstr.Const(8, IrConst.Int(0)),
+            IrInstr.BinOp(9, IrBinOp.Le, 8, 7),
+            IrInstr.Const(10, IrConst.Bool(true)),
+            IrInstr.BinOp(11, IrBinOp.BitAnd, 9, 10)
+        ], IrTerm.BranchIf(11, 4, 5)),
+        IrBlock(4, [
+            IrInstr.LoadSlot(12, 1),
+            IrInstr.Const(13, IrConst.Int(1)),
+            IrInstr.BinOp(14, IrBinOp.Add, 12, 13),
+            IrInstr.StoreSlot(1, 14)
+        ], IrTerm.Branch(2)),
+        IrBlock(5, List<IrInstr>(), IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn a_preheader_value_keeps_its_range_at_a_loop_join() {
+    let f = preheaderJoinFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(branchTarget(f.blocks[3].term)).toBe(4)
+    expect(hasBinOpDef(f, 3, 9)).toBe(false)
+    expect(hasBinOpDef(f, 3, 11)).toBe(false)
+}
+
+/// The header compares its counter against a constant that dominates the loop
+/// but is not the header's immediate predecessor. The constant has to reach
+/// the header through the join so the counter narrows to its real limit and
+/// the body index drops its lower-bound compare.
+fn slotBoundJoinFunc() -> IrFunc {
+    IrFunc("slot_bound_join", "slot_bound_join", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(120)),
+            IrInstr.Const(1, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 1)
+        ], IrTerm.Branch(1)),
+        IrBlock(1, List<IrInstr>(), IrTerm.Branch(2)),
+        IrBlock(2, [
+            IrInstr.LoadSlot(2, 0),
+            IrInstr.BinOp(3, IrBinOp.Lt, 2, 0)
+        ], IrTerm.BranchIf(3, 3, 5)),
+        IrBlock(3, [
+            IrInstr.Const(4, IrConst.Int(119)),
+            IrInstr.BinOp(5, IrBinOp.Add, 2, 4),
+            IrInstr.BinOp(6, IrBinOp.Mod, 5, 0),
+            IrInstr.Const(7, IrConst.Int(0)),
+            IrInstr.BinOp(8, IrBinOp.Le, 7, 6),
+            IrInstr.Const(9, IrConst.Bool(true)),
+            IrInstr.BinOp(10, IrBinOp.BitAnd, 8, 9)
+        ], IrTerm.BranchIf(10, 4, 5)),
+        IrBlock(4, [
+            IrInstr.Const(11, IrConst.Int(1)),
+            IrInstr.BinOp(12, IrBinOp.Add, 2, 11),
+            IrInstr.StoreSlot(0, 12)
+        ], IrTerm.Branch(2)),
+        IrBlock(5, List<IrInstr>(), IrTerm.Return(none))
+    ], false, false, List<string>())
+}
+
+test fn a_join_header_uses_a_dominator_constant_to_bound_the_counter() {
+    let f = slotBoundJoinFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(hasBinOpDef(f, 3, 8)).toBe(false)
+}
+
+/// An inner loop inside an outer one. The inner header loads its counter, the
+/// body forks and rejoins at the latch, and the latch increments the temp the
+/// header loaded. The temp has to survive the fork join or the increment reads
+/// unknown, the inner counter turns unbounded, and the body guard keeps its
+/// compare. The outer header also returns to the inner header, so the loop
+/// body cannot be found by plain reachability from a header successor.
+fn nestedJoinFunc() -> IrFunc {
+    IrFunc("nested_join", "nested_join", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(120)),
+            IrInstr.Const(1, IrConst.Int(0)),
+            IrInstr.StoreSlot(0, 1),
+            IrInstr.Const(2, IrConst.Int(160)),
+            IrInstr.Const(16, IrConst.Int(159))
+        ], IrTerm.Branch(1)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(3, 0),
+            IrInstr.BinOp(4, IrBinOp.Lt, 3, 0)
+        ], IrTerm.BranchIf(4, 2, 7)),
+        IrBlock(2, [
+            IrInstr.Const(5, IrConst.Int(0)),
+            IrInstr.StoreSlot(1, 5)
+        ], IrTerm.Branch(3)),
+        IrBlock(3, List<IrInstr>(), IrTerm.Branch(4)),
+        IrBlock(4, [
+            IrInstr.LoadSlot(6, 1),
+            IrInstr.BinOp(7, IrBinOp.Lt, 6, 2)
+        ], IrTerm.BranchIf(7, 5, 6)),
+        IrBlock(5, [
+            IrInstr.BinOp(8, IrBinOp.Add, 6, 16),
+            IrInstr.BinOp(9, IrBinOp.Mod, 8, 2),
+            IrInstr.Const(10, IrConst.Int(0)),
+            IrInstr.BinOp(11, IrBinOp.Le, 10, 9),
+            IrInstr.Const(18, IrConst.StrAddr(0)),
+            IrInstr.LoadRaw(19, 18, IrTy.Int),
+            IrInstr.Const(20, IrConst.Bool(true)),
+            IrInstr.BinOp(21, IrBinOp.BitAnd, 11, 20)
+        ], IrTerm.BranchIf(21, 8, 9)),
+        IrBlock(6, [
+            IrInstr.LoadSlot(12, 0),
+            IrInstr.Const(13, IrConst.Int(1)),
+            IrInstr.BinOp(14, IrBinOp.Add, 12, 13),
+            IrInstr.StoreSlot(0, 14)
+        ], IrTerm.Branch(1)),
+        IrBlock(7, List<IrInstr>(), IrTerm.Return(none)),
+        IrBlock(8, List<IrInstr>(), IrTerm.Branch(10)),
+        IrBlock(9, List<IrInstr>(), IrTerm.Branch(10)),
+        IrBlock(10, [
+            IrInstr.Const(15, IrConst.Int(1)),
+            IrInstr.BinOp(17, IrBinOp.Add, 6, 15),
+            IrInstr.StoreSlot(1, 17)
+        ], IrTerm.Branch(4))
+    ], false, false, List<string>())
+}
+
+test fn a_latch_temp_survives_a_fork_join_and_keeps_the_guard_folded() {
+    let f = nestedJoinFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(hasBinOpDef(f, 5, 11)).toBe(false)
+    expect(hasBinOpDef(f, 5, 21)).toBe(false)
+    expect(branchTarget(f.blocks[5].term)).toBe(8)
+    expect(hasBinOpDef(f, 10, 17)).toBe(true)
+}
+
+/// A block list is not a definition order. The loop latch here defines the
+/// index base and is listed after the body that reads it, so the body's add has
+/// an operand the type walk has not seen yet. The add still has to be typed as
+/// an integer or the guard below it keeps its lower-bound compare.
+fn forwardTypeFunc() -> IrFunc {
+    IrFunc("forward_type", "forward_type", List<IrParam>(), IrTy.Unit, [IrTy.Int, IrTy.Int], 0, [
+        IrBlock(0, [
+            IrInstr.Const(0, IrConst.Int(160)),
+            IrInstr.StoreSlot(0, 0),
+            IrInstr.Const(1, IrConst.Int(0)),
+            IrInstr.StoreSlot(1, 1)
+        ], IrTerm.Branch(3)),
+        IrBlock(1, [
+            IrInstr.LoadSlot(5, 1),
+            IrInstr.BinOp(6, IrBinOp.Lt, 5, 0)
+        ], IrTerm.BranchIf(6, 2, 4)),
+        IrBlock(2, [
+            IrInstr.BinOp(7, IrBinOp.Add, 2, 0),
+            IrInstr.Const(8, IrConst.Int(0)),
+            IrInstr.BinOp(9, IrBinOp.Le, 8, 7),
+            IrInstr.Const(10, IrConst.StrAddr(0)),
+            IrInstr.LoadRaw(11, 10, IrTy.Int),
+            IrInstr.Const(12, IrConst.Bool(true)),
+            IrInstr.BinOp(13, IrBinOp.BitAnd, 9, 12)
+        ], IrTerm.BranchIf(13, 5, 4)),
+        IrBlock(3, [
+            IrInstr.Const(3, IrConst.Int(10)),
+            IrInstr.Const(4, IrConst.Int(7)),
+            IrInstr.BinOp(2, IrBinOp.Mul, 3, 4)
+        ], IrTerm.Branch(1)),
+        IrBlock(4, List<IrInstr>(), IrTerm.Return(none)),
+        IrBlock(5, [
+            IrInstr.LoadSlot(14, 1),
+            IrInstr.Const(15, IrConst.Int(1)),
+            IrInstr.BinOp(16, IrBinOp.Add, 14, 15),
+            IrInstr.StoreSlot(1, 16)
+        ], IrTerm.Branch(1))
+    ], false, false, List<string>())
+}
+
+test fn a_later_listed_definition_still_types_the_guard() {
+    let f = forwardTypeFunc()
+    let m = emptyModuleOf(f)
+    expect(rangeOptimizeFunction(m, f)).toBe(true)
+    expect(hasBinOpDef(f, 2, 9)).toBe(false)
+    expect(hasBinOpDef(f, 2, 13)).toBe(false)
+}
