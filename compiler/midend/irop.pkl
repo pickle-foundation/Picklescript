@@ -651,6 +651,12 @@ fn oCseTag(op: IrBinOp) -> string {
         case IrBinOp.BitXor -> "x"
         case IrBinOp.Shl -> "l"
         case IrBinOp.Shr -> "r"
+        case IrBinOp.Eq -> "eq"
+        case IrBinOp.Ne -> "ne"
+        case IrBinOp.Lt -> "lt"
+        case IrBinOp.Le -> "le"
+        case IrBinOp.Gt -> "gt"
+        case IrBinOp.Ge -> "ge"
         case _ -> "?"
     }
 }
@@ -2618,6 +2624,689 @@ fn optimizeModule(m: IrModule) -> IrModule {
         while (fi < len(m.funcs)) {
             optimizeFunc(m, m.funcs[fi], fi)
             fi = fi + 1
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Global value numbering
+//
+// The local rewrite in `optimizeFunc` forwards a load or repeats an arithmetic
+// result only along a single-predecessor edge. At a join it starts over, so an
+// expression or a load that a dominating block already proved is evaluated
+// again. This pass handles the two kinds of value differently:
+//
+// - Arithmetic is pure and its operands are single-assignment temps, so any
+//   earlier occurrence in a dominating block holds the same value. A dominator
+//   walk replaces the later definition directly, with no dataflow map.
+// - A slot load is killed by a store or address-take of that slot, so a plain
+//   dominance test is not enough. Those facts run a forward must-analysis: a
+//   load is available at a block entry only when every predecessor has it with
+//   the same temp, and every load is killed by a call or raw store when the
+//   function has an address-taken slot.
+//
+// The rewrite replaces a duplicate definition with the earlier temp and lets
+// `oDceRound` remove the dead definition. String slot loads stay real: the x64
+// append-owned proof walks LoadSlot instructions, and forwarding one would let
+// an aliased buffer be mutated while the program still holds the old value.
+//
+// An expression another block cannot repeat is left out of the fact maps, and a
+// predecessor the load worklist has not reached yet is treated as carrying
+// every fact. That is the top element of the must lattice: skipping the unknown
+// edge lets a fact from the preheader survive the first visit to a loop header,
+// where an empty initial state would otherwise hide every loop-carried value.
+// ---------------------------------------------------------------------------
+
+/// `PKL_GVN` follows the same three-state convention as the other pass gates:
+/// unset and any non-zero value enable the pass, an explicit `0` disables it.
+fn gvnEnabled() -> bool {
+    sysEnvFlag("PKL_GVN") != 0
+}
+
+/// Huge functions are skipped for the same reason the range pass skips them:
+/// the per-block fact maps would cost more than the folds are worth.
+fn oGvnCandidate(f: IrFunc) -> bool {
+    len(f.blocks) > 0 && len(f.blocks) <= 256 && len(f.slots) <= 512
+}
+
+/// Map every integer constant temp to the first temp that materialised its
+/// value. Two `let w = 160` constants then spell the same operand id, and the
+/// key stays an integer.
+fn oGvnCanon(f: IrFunc) -> Map<int, int> {
+    var firstByValue = Map<int, int>()
+    var canon = Map<int, int>()
+    for (block in f.blocks) {
+        for (ins in block.instrs) {
+            if (let IrInstr.Const(dst, IrConst.Int(value)) = ins) {
+                if (!firstByValue.has(value)) {
+                    firstByValue[value] = dst
+                }
+                canon[dst] = firstByValue[value]
+            }
+        }
+    }
+    canon
+}
+
+/// Fact universe for one function. Only an expression another block can repeat
+/// is worth carrying, and only a slot that is touched at least twice can hand a
+/// value to a later access. Everything else would sit in every block's map for
+/// no rewrite.
+class OGvnPlan {
+    var arith: Map<int, int>
+    var slots: Map<int, int>
+
+    constructor() {
+        this.arith = Map<int, int>()
+        this.slots = Map<int, int>()
+    }
+}
+
+fn oGvnArithKey(op: IrBinOp, left: int, right: int, canon: Map<int, int>) -> int {
+    let code = oGvnOpCode(op)
+    if (code == 0) {
+        return 0
+    }
+    var low = oGvnOperandId(left, canon)
+    var high = oGvnOperandId(right, canon)
+    if (oGvnCommutes(op) && low > high) {
+        let swap = low
+        low = high
+        high = swap
+    }
+    let base = 1 << 27
+    ((code * base) + low) * base + high
+}
+
+fn oGvnOpCode(op: IrBinOp) -> int {
+    match (op) {
+        case IrBinOp.Add -> 1
+        case IrBinOp.Sub -> 2
+        case IrBinOp.Mul -> 3
+        case IrBinOp.BitAnd -> 4
+        case IrBinOp.BitOr -> 5
+        case IrBinOp.BitXor -> 6
+        case IrBinOp.Shl -> 7
+        case IrBinOp.Shr -> 8
+        case IrBinOp.Eq -> 9
+        case IrBinOp.Ne -> 10
+        case IrBinOp.Lt -> 11
+        case IrBinOp.Le -> 12
+        case IrBinOp.Gt -> 13
+        case IrBinOp.Ge -> 14
+        case _ -> 0
+    }
+}
+
+fn oGvnCommutes(op: IrBinOp) -> bool {
+    if (oCommutes(op)) {
+        return true
+    }
+    match (op) {
+        case IrBinOp.Eq -> true
+        case IrBinOp.Ne -> true
+        case _ -> false
+    }
+}
+
+fn oGvnOperandId(t: int, canon: Map<int, int>) -> int {
+    if (canon.has(t)) {
+        canon[t]
+    } else {
+        t
+    }
+}
+
+fn oGvnLoadKey(slot: int) -> int {
+    0 - (slot + 1)
+}
+
+fn oGvnCountOf(counts: Map<int, int>, key: int) -> int {
+    if (counts.has(key)) {
+        counts[key]
+    } else {
+        0
+    }
+}
+
+fn oGvnPlanOf(f: IrFunc, canon: Map<int, int>, addrs: OAddrs) -> OGvnPlan {
+    var plan = OGvnPlan()
+    for (block in f.blocks) {
+        for (ins in block.instrs) {
+            match (ins) {
+                case IrInstr.BinOp(dst, op, left, right) -> {
+                    let key = oGvnArithKey(op, left, right, canon)
+                    if (key > 0) {
+                        plan.arith[key] = oGvnCountOf(plan.arith, key) + 1
+                    }
+                }
+                case IrInstr.LoadSlot(dst, slot) -> {
+                    if (oGvnTrackSlot(f, addrs, slot)) {
+                        plan.slots[slot] = oGvnCountOf(plan.slots, slot) + 1
+                    }
+                }
+                case IrInstr.StoreSlot(slot, value) -> {
+                    if (oGvnTrackSlot(f, addrs, slot)) {
+                        plan.slots[slot] = oGvnCountOf(plan.slots, slot) + 1
+                    }
+                }
+                case _ -> oUnit()
+            }
+        }
+    }
+    plan
+}
+
+fn oGvnHasArith(plan: OGvnPlan) -> bool {
+    for (key in plan.arith.keys()) {
+        if (plan.arith[key] > 1) {
+            return true
+        }
+    }
+    false
+}
+
+fn oGvnHasSlots(plan: OGvnPlan) -> bool {
+    for (slot in plan.slots.keys()) {
+        if (plan.slots[slot] > 1) {
+            return true
+        }
+    }
+    false
+}
+
+class OGvnOcc {
+    var temp: int
+    var block: int
+    var index: int
+
+    constructor(temp: int, block: int, index: int) {
+        this.temp = temp
+        this.block = block
+        this.index = index
+    }
+}
+
+/// One load-dataflow event. Most instructions have no effect on slot facts, so
+/// the analysis walks this short list instead of every instruction on each
+/// visit. Kind 1 is a load, 2 a store, 4 a call or raw store that clears every
+/// load because some slot's address escaped.
+class OGvnEvent {
+    var kind: int
+    var slot: int
+    var temp: int
+
+    constructor(kind: int, slot: int, temp: int) {
+        this.kind = kind
+        this.slot = slot
+        this.temp = temp
+    }
+}
+
+fn oGvnEvents(f: IrFunc, plan: OGvnPlan, addrs: OAddrs) -> Map<int, List<OGvnEvent>> {
+    var out = Map<int, List<OGvnEvent>>()
+    for (block in f.blocks) {
+        var events = List<OGvnEvent>()
+        for (ins in block.instrs) {
+            match (ins) {
+                case IrInstr.LoadSlot(dst, slot) -> {
+                    if (oGvnTrackSlot(f, addrs, slot) && oGvnCountOf(plan.slots, slot) > 1) {
+                        events.push(OGvnEvent(1, slot, dst))
+                    }
+                }
+                case IrInstr.StoreSlot(slot, value) -> {
+                    if (oGvnTrackSlot(f, addrs, slot) && oGvnCountOf(plan.slots, slot) > 1) {
+                        events.push(OGvnEvent(2, slot, value))
+                    }
+                }
+                case IrInstr.StoreRaw(addr, value, ty) -> {
+                    if (addrs.any) {
+                        events.push(OGvnEvent(4, -1, -1))
+                    }
+                }
+                case IrInstr.Call(dst, callee, args) -> {
+                    if (addrs.any) {
+                        events.push(OGvnEvent(4, -1, -1))
+                    }
+                }
+                case IrInstr.CallInd(dst, fnAddr, params, ret, args) -> {
+                    if (addrs.any) {
+                        events.push(OGvnEvent(4, -1, -1))
+                    }
+                }
+                case _ -> oUnit()
+            }
+        }
+        out[block.id] = events
+    }
+    out
+}
+
+/// Group arithmetic definitions by key. The dominance rewrite only needs the
+/// occurrences of a key that appears more than once.
+fn oGvnArithOccurrences(f: IrFunc, canon: Map<int, int>, plan: OGvnPlan) -> Map<int, List<OGvnOcc>> {
+    var out = Map<int, List<OGvnOcc>>()
+    for (block in f.blocks) {
+        var index = 0
+        for (ins in block.instrs) {
+            if (let IrInstr.BinOp(dst, op, left, right) = ins) {
+                let key = oGvnArithKey(op, left, right, canon)
+                if (key > 0 && oGvnCountOf(plan.arith, key) > 1) {
+                    var list = List<OGvnOcc>()
+                    if (out.has(key)) {
+                        list = out[key]
+                    }
+                    list.push(OGvnOcc(dst, block.id, index))
+                    out[key] = list
+                }
+            }
+            index = index + 1
+        }
+    }
+    out
+}
+
+/// Earlier occurrence in the same block, or one in a dominating block. Pure
+/// arithmetic has no side effect and the operands are single-assignment temps,
+/// so any dominating copy holds the same value.
+fn oGvnOccEarlier(cand: OGvnOcc, occ: OGvnOcc, dom: List<List<int>>) -> bool {
+    if (cand.block == occ.block) {
+        return cand.index < occ.index
+    }
+    oDominates(dom, cand.block, occ.block)
+}
+
+fn oGvnArithReplace(f: IrFunc, dom: List<List<int>>, occurrences: Map<int, List<OGvnOcc>>) -> Map<int, int> {
+    var replace = Map<int, int>()
+    for (key in occurrences.keys()) {
+        let list = occurrences[key]
+        var oi = 0
+        while (oi < len(list)) {
+            let occ = list[oi]
+            // A block the entry does not dominate is unreachable, so it cannot
+            // feed or receive a value the program can observe.
+            if (oDominates(dom, f.entry, occ.block)) {
+                var ci = 0
+                while (ci < len(list)) {
+                    if (ci != oi && oGvnOccEarlier(list[ci], occ, dom)) {
+                        replace[occ.temp] = list[ci].temp
+                        break
+                    }
+                    ci = ci + 1
+                }
+            }
+            oi = oi + 1
+        }
+    }
+    replace
+}
+
+fn oGvnTrackSlot(f: IrFunc, addrs: OAddrs, slot: int) -> bool {
+    if (slot < 0 || slot >= len(f.slots)) {
+        return false
+    }
+    if (f.slots[slot] == IrTy.Str) {
+        return false
+    }
+    !addrs.taken.has(slot)
+}
+
+fn oGvnCopyMap(source: Map<int, int>) -> Map<int, int> {
+    var out = Map<int, int>()
+    for (key in source.keys()) {
+        out[key] = source[key]
+    }
+    out
+}
+
+fn oGvnClearLoads(avail: Map<int, int>) {
+    var dead = List<int>()
+    for (key in avail.keys()) {
+        if (key < 0) {
+            dead.push(key)
+        }
+    }
+    for (key in dead) {
+        avail.remove(key)
+    }
+}
+
+/// Apply one instruction to the load-fact map. Only slot traffic and the
+/// barriers that can write an escaped slot matter here; arithmetic is handled
+/// by the dominance rewrite.
+fn oGvnStep(ins: IrInstr, avail: Map<int, int>, f: IrFunc,
+            plan: OGvnPlan, types: Map<int, IrTy>, addrs: OAddrs) {
+    match (ins) {
+        case IrInstr.LoadSlot(dst, slot) -> {
+            let key = oGvnLoadKey(slot)
+            if (oGvnTrackSlot(f, addrs, slot) && oGvnCountOf(plan.slots, slot) > 1) {
+                if (!avail.has(key)) {
+                    avail[key] = dst
+                }
+            } else {
+                avail.remove(key)
+            }
+        }
+        case IrInstr.StoreSlot(slot, value) -> {
+            let key = oGvnLoadKey(slot)
+            avail.remove(key)
+            if (oGvnTrackSlot(f, addrs, slot) && oGvnCountOf(plan.slots, slot) > 1
+                && oDefTy(types, value) == f.slots[slot]) {
+                avail[key] = value
+            }
+        }
+        case IrInstr.LocalAddr(dst, slot) -> avail.remove(oGvnLoadKey(slot))
+        case IrInstr.StoreRaw(addr, value, ty) -> {
+            if (addrs.any) {
+                oGvnClearLoads(avail)
+            }
+        }
+        case IrInstr.Call(dst, callee, args) -> {
+            if (addrs.any) {
+                oGvnClearLoads(avail)
+            }
+        }
+        case IrInstr.CallInd(dst, fnAddr, params, ret, args) -> {
+            if (addrs.any) {
+                oGvnClearLoads(avail)
+            }
+        }
+        case _ -> oUnit()
+    }
+}
+
+fn oGvnTransfer(events: List<OGvnEvent>, incoming: Map<int, int>, f: IrFunc,
+                types: Map<int, IrTy>) -> Map<int, int> {
+    var out = oGvnCopyMap(incoming)
+    for (event in events) {
+        match (event.kind) {
+            case 1 -> {
+                let key = oGvnLoadKey(event.slot)
+                if (!out.has(key)) {
+                    out[key] = event.temp
+                }
+            }
+            case 2 -> {
+                let key = oGvnLoadKey(event.slot)
+                out.remove(key)
+                if (oDefTy(types, event.temp) == f.slots[event.slot]) {
+                    out[key] = event.temp
+                }
+            }
+            case 4 -> oGvnClearLoads(out)
+            case _ -> oUnit()
+        }
+    }
+    out
+}
+
+fn oGvnIntersect(left: Map<int, int>, right: Map<int, int>) -> Map<int, int> {
+    var out = Map<int, int>()
+    for (key in left.keys()) {
+        if (right.has(key) && right[key] == left[key]) {
+            out[key] = left[key]
+        }
+    }
+    out
+}
+
+fn oGvnMapsEqual(left: Map<int, int>, right: Map<int, int>) -> bool {
+    if (len(left) != len(right)) {
+        return false
+    }
+    for (key in left.keys()) {
+        if (!right.has(key) || right[key] != left[key]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reverse postorder over the reachable CFG. A forward dataflow settles much
+/// faster when a block is first seen after its forward predecessors, because a
+/// join then starts from every predecessor instead of from the top element.
+fn oGvnRpoOrder(f: IrFunc, cfg: OLicmCfg) -> List<int> {
+    var seen = Map<int, bool>()
+    var post = List<int>()
+    oGvnRpoVisit(f.entry, cfg, seen, post)
+    var order = List<int>()
+    var i = len(post) - 1
+    while (i >= 0) {
+        order.push(post[i])
+        i = i - 1
+    }
+    order
+}
+
+fn oGvnRpoVisit(blockId: int, cfg: OLicmCfg, seen: Map<int, bool>, post: List<int>) {
+    if (seen.has(blockId)) {
+        return
+    }
+    seen[blockId] = true
+    for (succ in cfg.succ[blockId]) {
+        oGvnRpoVisit(succ, cfg, seen, post)
+    }
+    post.push(blockId)
+}
+
+/// Forward must-analysis. A block joins the facts of the predecessors the
+/// worklist has already reached; an unreached predecessor constrains nothing,
+/// which is the top of the must lattice and keeps a preheader fact alive across
+/// a loop header's first visit. If the guard trips, the analysis result is not
+/// a fixpoint, so the caller starts over with no entry facts.
+fn oGvnAnalyze(f: IrFunc, cfg: OLicmCfg, events: Map<int, List<OGvnEvent>>,
+               types: Map<int, IrTy>) -> Map<int, Map<int, int>> {
+    var inMaps = Map<int, Map<int, int>>()
+    var outMaps = Map<int, Map<int, int>>()
+    var known = Map<int, bool>()
+    for (block in f.blocks) {
+        inMaps[block.id] = Map<int, int>()
+        outMaps[block.id] = Map<int, int>()
+    }
+    let order = oGvnRpoOrder(f, cfg)
+    var work = List<int>()
+    var queued = Map<int, bool>()
+    for (blockId in order) {
+        work.push(blockId)
+        queued[blockId] = true
+    }
+    var head = 0
+    var guard = 0
+    let cap = len(f.blocks) * 32 + 256
+    while (head < len(work) && guard < cap) {
+        guard = guard + 1
+        let blockId = work[head]
+        head = head + 1
+        queued.remove(blockId)
+        if (!cfg.pred.has(blockId)) {
+            continue
+        }
+        var incoming = Map<int, int>()
+        var haveIncoming = false
+        if (blockId == f.entry) {
+            haveIncoming = true
+        } else {
+            for (p in cfg.pred[blockId]) {
+                if (!known.has(p)) {
+                    continue
+                }
+                if (!haveIncoming) {
+                    incoming = oGvnCopyMap(outMaps[p])
+                    haveIncoming = true
+                } else {
+                    incoming = oGvnIntersect(incoming, outMaps[p])
+                }
+            }
+        }
+        if (!oGvnMapsEqual(inMaps[blockId], incoming)) {
+            inMaps[blockId] = incoming
+        }
+        let out = oGvnTransfer(events[blockId], incoming, f, types)
+        let firstVisit = !known.has(blockId)
+        known[blockId] = true
+        if (firstVisit || !oGvnMapsEqual(outMaps[blockId], out)) {
+            outMaps[blockId] = out
+            for (succ in cfg.succ[blockId]) {
+                if (!queued.has(succ)) {
+                    work.push(succ)
+                    queued[succ] = true
+                }
+            }
+        }
+    }
+    if (guard >= cap && head < len(work)) {
+        for (block in f.blocks) {
+            inMaps[block.id] = Map<int, int>()
+        }
+    }
+    inMaps
+}
+
+fn oGvnSubstInstr(ins: IrInstr, replace: Map<int, int>) -> IrInstr {
+    match (ins) {
+        case IrInstr.Const(dst, c) -> ins
+        case IrInstr.UnOp(dst, op, value) -> IrInstr.UnOp(dst, op, oResolve(replace, value))
+        case IrInstr.BinOp(dst, op, left, right) -> {
+            IrInstr.BinOp(dst, op, oResolve(replace, left), oResolve(replace, right))
+        }
+        case IrInstr.Copy(dst, value) -> IrInstr.Copy(dst, oResolve(replace, value))
+        case IrInstr.Itof(dst, value) -> IrInstr.Itof(dst, oResolve(replace, value))
+        case IrInstr.Ftoi(dst, value) -> IrInstr.Ftoi(dst, oResolve(replace, value))
+        case IrInstr.Chartoi(dst, value) -> IrInstr.Chartoi(dst, oResolve(replace, value))
+        case IrInstr.Itochar(dst, value) -> IrInstr.Itochar(dst, oResolve(replace, value))
+        case IrInstr.LoadSlot(dst, slot) -> ins
+        case IrInstr.StoreSlot(slot, value) -> IrInstr.StoreSlot(slot, oResolve(replace, value))
+        case IrInstr.LocalAddr(dst, slot) -> ins
+        case IrInstr.GlobalAddr(dst, id) -> ins
+        case IrInstr.LoadGlobal(dst, id, ty) -> ins
+        case IrInstr.StoreGlobal(id, value, ty) -> IrInstr.StoreGlobal(id, oResolve(replace, value), ty)
+        case IrInstr.LoadRaw(dst, addr, ty) -> IrInstr.LoadRaw(dst, oResolve(replace, addr), ty)
+        case IrInstr.StoreRaw(addr, value, ty) -> {
+            IrInstr.StoreRaw(oResolve(replace, addr), oResolve(replace, value), ty)
+        }
+        case IrInstr.Call(dst, callee, args) -> IrInstr.Call(dst, callee, oResolveList(replace, args))
+        case IrInstr.CallInd(dst, fnAddr, params, ret, args) -> {
+            IrInstr.CallInd(dst, oResolve(replace, fnAddr), params, ret, oResolveList(replace, args))
+        }
+    }
+}
+
+fn oGvnSubstTerm(term: IrTerm, replace: Map<int, int>) -> IrTerm {
+    match (term) {
+        case IrTerm.Branch(target) -> term
+        case IrTerm.BranchIf(cond, thenV, elseV) -> IrTerm.BranchIf(oResolve(replace, cond), thenV, elseV)
+        case IrTerm.Return(value) -> {
+            match (value) {
+                case some(t) -> {
+                    let moved: int? = oResolve(replace, t)
+                    IrTerm.Return(moved)
+                }
+                case none -> term
+            }
+        }
+        case IrTerm.Unreachable -> term
+    }
+}
+
+/// Earlier temp that already holds this definition, or -1. Only pure
+/// arithmetic and non-string loads are numbered; anything with a side effect or
+/// a mutable string identity stays put.
+fn oGvnLookup(ins: IrInstr, avail: Map<int, int>, plan: OGvnPlan,
+              f: IrFunc, addrs: OAddrs) -> int {
+    match (ins) {
+        case IrInstr.LoadSlot(dst, slot) -> {
+            let key = oGvnLoadKey(slot)
+            if (oGvnTrackSlot(f, addrs, slot) && oGvnCountOf(plan.slots, slot) > 1
+                && avail.has(key)) {
+                return avail[key]
+            }
+            -1
+        }
+        case _ -> -1
+    }
+}
+
+fn oGvnRewrite(f: IrFunc, inMaps: Map<int, Map<int, int>>, replace: Map<int, int>,
+               plan: OGvnPlan, types: Map<int, IrTy>, addrs: OAddrs) -> bool {
+    var changed = len(replace) > 0
+    for (block in f.blocks) {
+        var avail = Map<int, int>()
+        if (inMaps.has(block.id)) {
+            avail = oGvnCopyMap(inMaps[block.id])
+        }
+        for (ins in block.instrs) {
+            let dst = oDstOf(ins)
+            let earlier = oGvnLookup(ins, avail, plan, f, addrs)
+            if (dst >= 0 && earlier >= 0) {
+                let gen = oResolve(replace, earlier)
+                if (gen != dst) {
+                    replace[dst] = gen
+                    changed = true
+                }
+            }
+            oGvnStep(ins, avail, f, plan, types, addrs)
+        }
+    }
+    if (!changed) {
+        return false
+    }
+    for (block in f.blocks) {
+        var out = List<IrInstr>()
+        for (ins in block.instrs) {
+            let dst = oDstOf(ins)
+            if (!(dst >= 0 && replace.has(dst))) {
+                out.push(oGvnSubstInstr(ins, replace))
+            }
+        }
+        block.instrs = out
+        block.term = oGvnSubstTerm(block.term, replace)
+    }
+    true
+}
+
+fn gvnOptimizeFunction(m: IrModule, f: IrFunc) -> bool {
+    if (!oGvnCandidate(f)) {
+        return false
+    }
+    let addrs = oAddrTaken(f)
+    let canon = oGvnCanon(f)
+    let plan = oGvnPlanOf(f, canon, addrs)
+    let hasArith = oGvnHasArith(plan)
+    let hasSlots = oGvnHasSlots(plan)
+    if (!hasArith && !hasSlots) {
+        return false
+    }
+    let cfg = oCfgOf(f)
+    var replace = Map<int, int>()
+    if (hasArith) {
+        let dom = oDomSets(f, cfg)
+        let occurrences = oGvnArithOccurrences(f, canon, plan)
+        replace = oGvnArithReplace(f, dom, occurrences)
+    }
+    var inMaps = Map<int, Map<int, int>>()
+    var types = Map<int, IrTy>()
+    if (hasSlots) {
+        types = oTypesOf(m, f)
+        let events = oGvnEvents(f, plan, addrs)
+        inMaps = oGvnAnalyze(f, cfg, events, types)
+    }
+    let changed = oGvnRewrite(f, inMaps, replace, plan, types, addrs)
+    if (changed) {
+        oDceRound(f)
+    }
+    changed
+}
+
+/// The entry point the selectors call after intrinsic expansion. It runs before
+/// the range pass so range analysis sees the simplified instructions.
+fn gvnOptimizeModule(m: IrModule) -> IrModule {
+    if (!gvnEnabled()) {
+        return m
+    }
+    for (f in m.funcs) {
+        if (oGvnCandidate(f)) {
+            gvnOptimizeFunction(m, f)
         }
     }
     m
