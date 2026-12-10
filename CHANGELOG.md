@@ -296,6 +296,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   self-build the pass adds about 5 s, taking the build from about 107 s to
   about 112 s.
 
+- The range analysis keeps only the facts that narrow a slot and shares a
+  block's fact maps with its outgoing edges unless a branch narrows one. It
+  used to store a full range for every tracked slot and copy both maps for
+  every successor of every visit, which made the pass the largest single
+  allocation jump in a self-build. The analysis also returns before the
+  dead-code rebuild, so its maps are gone while the replacement instruction
+  lists are built. On a compiler self-build the adaptive peak drops from
+  3,187 MB to 2,889 MB and wall time from 106.2 s to 99.9 s.
+
 ### Fixed
 
 - A spread call into a function value emits a verifiable module. The arity
