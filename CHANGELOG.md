@@ -260,8 +260,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   managed arena for reuse instead of growing the process. Small blocks use
   exact-size bins and larger ones power-of-two bins up to 256 KiB; only
   main-chunk blocks enter the shared bins, per-thread chunks stay private,
-  strings are never recycled, and maps keep their separate allocation size
-  until that sizing gets its own soak.
+  strings are never recycled, and a map prices its block at its exact
+  allocation size.
+
+- Dead maps return their blocks to the arena as well. The sweep used to skip
+  the map class, so every dropped map left its 64-byte block stranded for the
+  life of the process; a compiler self-build held about 1 GB of them. The
+  sweep now releases a map block like any other builtin, and `mapNew` already
+  invalidates its last-lookup cache on entry, so an address a freed map used
+  to occupy is safe to hand out again. A pinned 64 MiB self-build peak drops
+  from 3,154 MB to 2,130 MB with wall time flat. Reusing a block that is
+  larger than the request now returns the unused tail to its own bucket
+  instead of losing the difference.
 
 - Windows artifacts import `RtlMoveMemory` and `RtlFillMemory` from KERNEL32
   for the memory primitives instead of the Universal CRT. A generated
