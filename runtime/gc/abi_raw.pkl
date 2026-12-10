@@ -369,8 +369,12 @@ var managedFreeHeads: int = 0
 var parallelMode: int = 0
 
 /// Serialises chunk-list mutation and the release walk. Chunk allocation is a
-/// once-per-megabyte event, and the release walk runs only during collection,
-/// so this lock is never on the allocation fast path.
+/// once-per-megabyte event; the release walk runs on a cache miss, both from
+/// the collector's sweep and from a mutator that just grew a list or a map.
+/// Every holder runs inside a critical section (`shadowCriticalEnter`), because
+/// the walk loops with a safepoint poll: parking there would leave this lock
+/// held while the collector waits at its barrier, and the sweep would then
+/// block on a lock whose owner can never run again.
 var managedChunkLock: int = 0
 
 fn abiRawParallelMode() -> int {
@@ -670,10 +674,18 @@ fn abiManagedRelease(addr: int, size: int) {
     }
     // Chunk allocation can prepend to the list from another thread, so the
     // walk and the append share one lock. This runs only on a cache miss.
+    //
+    // The walk loops with a safepoint poll on every iteration, so it must run
+    // inside a runtime-internal critical section: a poll that parks here would
+    // leave `managedChunkLock` held while the collector waits for this thread
+    // at the barrier, and the collector's own sweep then blocks on the same
+    // lock. The critical depth makes `abiGcPoll` return without parking; the
+    // thread parks at its next poll after the lock is released.
     var lockAddr = 0
     unsafe {
         lockAddr = (&managedChunkLock) as int
     }
+    shadowCriticalEnter()
     rawLockAcquire(lockAddr)
     var chunk = managedArenaChunk
     while (chunk != 0) {
@@ -687,6 +699,7 @@ fn abiManagedRelease(addr: int, size: int) {
         if (addr >= chunk && addr < chunk + span) {
             managedLastChunk = chunk
             rawLockRelease(lockAddr)
+            shadowCriticalExit()
             if ((csize & MANAGED_MAIN_FLAG) != 0) {
                 managedGive(addr, size)
             }
@@ -695,6 +708,7 @@ fn abiManagedRelease(addr: int, size: int) {
         chunk = next
     }
     rawLockRelease(lockAddr)
+    shadowCriticalExit()
     abiRawFree(addr)
 }
 

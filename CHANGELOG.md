@@ -323,6 +323,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A mutator that returned a dead span to the managed arena during a collection
+  can no longer leave the collector waiting forever. `abiManagedRelease` walks
+  the chunk list under `managedChunkLock`, and that loop carries a safepoint
+  poll; a mutator that parked there kept the lock held while the collector
+  waited for it at the barrier, so the sweep blocked on a lock whose owner
+  could never be woken. The walk now runs inside a runtime-internal critical
+  section, where a poll returns instead of parking, and the thread parks at its
+  next poll after the lock is released. This was the intermittent
+  `abi_safepoint_test` timeout seen under load.
+
 - A spread call into a function value emits a verifiable module. The arity
   check on the spread list ended its panic arm with a branch into the block
   that performs the call, so the elements unboxed on the success arm were
