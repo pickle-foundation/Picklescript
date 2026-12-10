@@ -1,6 +1,7 @@
 module compiler.link.coff
 
 import { ObjOut, Reloc, ObjFunc } from compiler.backend.arch
+import { CoffObj, CoffSection, CoffSym, CoffRel } from compiler.link.objread
 
 fn pad16(bs: List<int>) {
     while ((len(bs) & 0xF) != 0) {
@@ -219,116 +220,197 @@ fn writeSymBlob(blob: List<int>, at: int, longOff: int, rec: SymRec) {
     blob[at + 17] = 0
 }
 
-fn coffObjFor(m: IrModule, out: ObjOut) -> List<int> {
-    var text = [0]
-    text.pop()
-    var funcStart = [0]
-    funcStart.pop()
-    var relocs = [Reloc(0, "x", 1)]
-    relocs.pop()
-    var rdata = [0]
-    rdata.pop()
-    var strStart = [0]
-    strStart.pop()
-    var data = [0]
-    data.pop()
-    var globStart = [0]
-    globStart.pop()
+/// One module's section bytes, relocations and symbol records, before the COFF
+/// framing. Both the byte writer and the in-memory object path consume this,
+/// so they cannot disagree about symbol order, section order or relocation
+/// indices.
+class CoffBuild {
+    var text: List<int>
+    var relocs: List<Reloc>
+    var rdata: List<int>
+    var data: List<int>
+    var recs: List<SymRec>
+    var indexes: Map<string, int>
+    var hasRdata: bool
+    var hasData: bool
+
+    constructor() {
+        this.text = List<int>()
+        this.relocs = List<Reloc>()
+        this.rdata = List<int>()
+        this.data = List<int>()
+        this.recs = List<SymRec>()
+        this.indexes = Map<string, int>()
+        this.hasRdata = false
+        this.hasData = false
+    }
+}
+
+/// Lay out a module as one COFF image: .text from the emitted function bytes,
+/// .rdata for string descriptors, .data for globals, and the symbol records
+/// that relocations resolve against.
+fn coffBuildFor(m: IrModule, out: ObjOut) -> CoffBuild {
+    let build = CoffBuild()
+    var funcStart = List<int>()
+    var strStart = List<int>()
+    var globStart = List<int>()
 
     var i = 0
     while (i < len(out.funcs)) {
         let f = out.funcs[i]
-        funcStart.push(len(text))
+        funcStart.push(len(build.text))
         var j = 0
         while (j < len(f.bytes)) {
-            text.push(f.bytes[j])
+            build.text.push(f.bytes[j])
             j = j + 1
         }
-        pad16(text)
+        pad16(build.text)
         var r = 0
         while (r < len(f.relocs)) {
-            relocs.push(Reloc(funcStart[len(funcStart) - 1] + f.relocs[r].off, f.relocs[r].sym, f.relocs[r].type))
+            build.relocs.push(Reloc(funcStart[len(funcStart) - 1] + f.relocs[r].off, f.relocs[r].sym, f.relocs[r].type))
             r = r + 1
         }
         i = i + 1
     }
-    funcStart.push(len(text))
+    funcStart.push(len(build.text))
     let fm = fmodBytes()
     var k = 0
     while (k < len(fm)) {
-        text.push(fm[k])
+        build.text.push(fm[k])
         k = k + 1
     }
-    pad16(text)
+    pad16(build.text)
 
     var s = 0
     while (s < len(m.strings)) {
-        strStart.push(len(rdata))
-        pushStrDesc(rdata, m.strings[s])
-        pad16(rdata)
+        strStart.push(len(build.rdata))
+        pushStrDesc(build.rdata, m.strings[s])
+        pad16(build.rdata)
         s = s + 1
     }
 
-    var recs = List<SymRec>()
-    let indexes = Map<string, int>()
-    pushSym(recs, indexes, ".text", 1, 0, 3)
+    pushSym(build.recs, build.indexes, ".text", 1, 0, 3)
     if (len(m.strings) > 0) {
-        pushSym(recs, indexes, ".rdata", 2, 0, 3)
+        pushSym(build.recs, build.indexes, ".rdata", 2, 0, 3)
     }
     if (len(m.globals) > 0) {
-        pushSym(recs, indexes, ".data", 3, 0, 3)
+        pushSym(build.recs, build.indexes, ".data", 3, 0, 3)
     }
     var fi = 0
     while (fi < len(out.funcs)) {
-        if (!hasSym(indexes, out.funcs[fi].symbol)) {
-            pushSym(recs, indexes, out.funcs[fi].symbol, 1, funcStart[fi], 2)
+        if (!hasSym(build.indexes, out.funcs[fi].symbol)) {
+            pushSym(build.recs, build.indexes, out.funcs[fi].symbol, 1, funcStart[fi], 2)
         }
         fi = fi + 1
     }
-    pushSym(recs, indexes, "pickle_fmod", 1, funcStart[len(out.funcs)], 2)
+    pushSym(build.recs, build.indexes, "pickle_fmod", 1, funcStart[len(out.funcs)], 2)
     var gi = 0
     while (gi < len(m.globals)) {
         let g = m.globals[gi]
-        pad8(data)
-        globStart.push(len(data))
+        pad8(build.data)
+        globStart.push(len(build.data))
         var bytes = zeroGlobalBytes()
         if (let some(bs) = g.init) {
             bytes = bs
         }
         var q = 0
         while (q < len(bytes)) {
-            data.push(bytes[q])
+            build.data.push(bytes[q])
             q = q + 1
         }
-        pushSym(recs, indexes, g.symbol, 3, globStart[gi], 2)
+        pushSym(build.recs, build.indexes, g.symbol, 3, globStart[gi], 2)
         gi = gi + 1
     }
-    pad8(data)
+    pad8(build.data)
     var si = 0
     while (si < len(m.strings)) {
-        pushSym(recs, indexes, "pkl_strdesc_" + str(si), 2, strStart[si], 2)
-        pushSym(recs, indexes, "pkl_strdata_" + str(si), 2, strStart[si] + 32, 2)
+        pushSym(build.recs, build.indexes, "pkl_strdesc_" + str(si), 2, strStart[si], 2)
+        pushSym(build.recs, build.indexes, "pkl_strdata_" + str(si), 2, strStart[si] + 32, 2)
         si = si + 1
     }
     var ri = 0
-    while (ri < len(relocs)) {
-        if (!hasSym(indexes, relocs[ri].sym)) {
-            pushSym(recs, indexes, relocs[ri].sym, 0, 0, 2)
+    while (ri < len(build.relocs)) {
+        if (!hasSym(build.indexes, build.relocs[ri].sym)) {
+            pushSym(build.recs, build.indexes, build.relocs[ri].sym, 0, 0, 2)
         }
         ri = ri + 1
     }
+    build.hasRdata = len(m.strings) > 0
+    build.hasData = len(m.globals) > 0
+    build
+}
 
-    var longOffs = [0]
-    longOffs.pop()
-    let strTbl = buildStrTbl(recs, longOffs)
+/// The same sections the byte writer would produce, as a linkable object.
+///
+/// A self-build object is about 14 MB, and a byte list costs eight bytes per
+/// element, so serializing it and reading it back put a 112 MB blob and a
+/// second copy of every section at exactly the point where the build peak
+/// sits. Link the in-memory form directly instead.
+fn coffObjFromOut(target: string, m: IrModule, out: ObjOut) -> CoffObj {
+    let build = coffBuildFor(m, out)
+    let obj = CoffObj(target)
+    obj.machine = 0x8664
+    let text = CoffSection(".text")
+    text.raw = build.text
+    text.sizeRaw = len(build.text)
+    text.nReloc = len(build.relocs)
+    text.chars = 0x60500020
+    var r = 0
+    while (r < len(build.relocs)) {
+        let reloc = build.relocs[r]
+        text.relocs.push(CoffRel(reloc.off, build.indexes[reloc.sym], reloc.type))
+        r = r + 1
+    }
+    obj.secs.push(text)
+    if (build.hasRdata) {
+        let rdata = CoffSection(".rdata")
+        rdata.raw = build.rdata
+        rdata.sizeRaw = len(build.rdata)
+        rdata.chars = 0x40500040
+        obj.secs.push(rdata)
+    }
+    if (build.hasData) {
+        let data = CoffSection(".data")
+        data.raw = build.data
+        data.sizeRaw = len(build.data)
+        data.chars = 0xC0000040
+        obj.secs.push(data)
+    }
+    var s = 0
+    while (s < len(build.recs)) {
+        let rec = build.recs[s]
+        let sym = CoffSym()
+        sym.name = rec.name
+        sym.value = rec.value
+        sym.sec = rec.section
+        sym.scl = rec.cls
+        obj.syms.push(sym)
+        obj.mapIdx.push(s)
+        s = s + 1
+    }
+    obj.valid = true
+    obj
+}
 
-    var hasRdata = len(m.strings) > 0
-    var hasData = len(m.globals) > 0
+/// Serialize the module as COFF bytes. The persisted-object and split-link
+/// paths still need the file form; the ordinary build links the object above.
+fn coffObjFor(m: IrModule, out: ObjOut) -> List<int> {
+    let build = coffBuildFor(m, out)
+    var longOffs = List<int>()
+    let strTbl = buildStrTbl(build.recs, longOffs)
+
+    let text = build.text
+    let relocs = build.relocs
+    let rdata = build.rdata
+    let data = build.data
+    let recs = build.recs
+    let indexes = build.indexes
+
     var numSec = 1
-    if (hasRdata) {
+    if (build.hasRdata) {
         numSec = 2
     }
-    if (hasData) {
+    if (build.hasData) {
         numSec = 3
     }
 
@@ -340,8 +422,7 @@ fn coffObjFor(m: IrModule, out: ObjOut) -> List<int> {
     var strOff = symOff + 18 * len(recs)
     var outLen = strOff + len(strTbl)
 
-    var blob = [0]
-    blob.pop()
+    var blob = List<int>()
     var pad = 0
     while (pad < outLen) {
         blob.push(0)
@@ -360,10 +441,10 @@ fn coffObjFor(m: IrModule, out: ObjOut) -> List<int> {
     u16Blob(blob, 18, 0)
 
     writeSection(blob, 20, ".text", len(text), textRawOff, textRelocOff, len(relocs), c1)
-    if (hasRdata) {
+    if (build.hasRdata) {
         writeSection(blob, 60, ".rdata", len(rdata), rdataRawOff, 0, 0, c2)
     }
-    if (hasData) {
+    if (build.hasData) {
         // Read/write initialized data. `MEM_WRITE` is load-bearing: these
         // slots are targets of `storeglobal`, so a read-only mapping faults
         // on the first write even though `loadglobal` reads back fine.
