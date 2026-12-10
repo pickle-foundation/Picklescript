@@ -314,6 +314,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drops from 3,145 MB to 2,898 MB and wall time from 103.3 s to 99.4 s, with
   a byte-identical executable from both paths.
 
+- The compiler pins its collector threshold at 48 MiB. The IR passes churn
+  map and list spans that the collector's registered-allocation trigger does
+  not see, so the adaptive target let a compiler self-build peak near 2.9 GB.
+  The pin holds the largest in-repo build at 2,015 MB for about 28 s more wall
+  time. It applies only to the compiler process, an explicit
+  `PKL_GC_THRESHOLD` still wins, and the linked image is unchanged.
+
 ### Fixed
 
 - A spread call into a function value emits a verifiable module. The arity
