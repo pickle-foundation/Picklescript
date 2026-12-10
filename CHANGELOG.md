@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   integer call clobbers, register pins, shadow-root cells and the shared
   linear-scan placement of every virtual value. The text is deterministic, so
   two compilers or two allocator revisions can be diffed line by line.
-  `--target win` and `--target linux` select the ABI the matching build uses,
-  so a Linux dump reports SysV clobbers and pins rather than Win64 ones. The
+  `--target win` and `--target linux` select the ABI and the frontend
+  platform the matching build uses, so a Linux dump reports SysV clobbers and
+  pins and resolves `_posix` module variants instead of Win64 ones. The
   default is the host build target. The dump covers the x64 selector only, and
   an ARM64 target is rejected.
 
