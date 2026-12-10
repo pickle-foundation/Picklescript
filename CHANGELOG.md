@@ -288,6 +288,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The x64 and ARM64 selectors release each function's blocks as soon as its
+  bytes exist. A build that discards the module after lowering calls a
+  dedicated entry point, and direct calls read callee parameter and return
+  types from a signature table captured before the first release, so the
+  module's function list does not keep the whole program's instruction graph
+  alive through emission. Lowering the same module twice still works because
+  the ordinary entry points leave the blocks in place. A compiler self-build
+  of `cli/test.pkl` at a fixed 64 MiB collection threshold peaks near 3.15 GB
+  instead of 3.20 GB.
+
 - The lowering driver keeps the frontend result in its own call frame. The
   merged AST and resolved tables used to sit in the lowering function's stack
   slot until the object was written, so they stayed reachable through the

@@ -5,7 +5,7 @@ import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrB
 import { optimizeModule, gvnOptimizeModule, rangeOptimizeModule } from compiler.midend.irop
 import { sliceRange } from std.text.format
 import { SMALL_BOX_CAP } from runtime.object.abi_box
-import { AbiDesc, ABI_SYSV, ENTRY_SYMBOL, EXC_UNCAUGHT, LIB_SETUP_SYMBOL, SHADOW_HEADER_BYTES, CELL_BYTES, ObjFunc, ObjOut, Reloc, isManaged, isFloatTy, tyWidth, tyBytes, isCmp, magicDivConst, alignK, funcSymbolOf, isDirectRuntimeCall, i64MinBits, f64ToBits, computePollFree, moduleCallsSpawn } from compiler.backend.arch
+import { AbiDesc, ABI_SYSV, ENTRY_SYMBOL, EXC_UNCAUGHT, LIB_SETUP_SYMBOL, SHADOW_HEADER_BYTES, CELL_BYTES, ObjFunc, ObjOut, Reloc, isManaged, isFloatTy, tyWidth, tyBytes, isCmp, magicDivConst, alignK, funcSymbolOf, IrFuncSig, irFuncSigs, isDirectRuntimeCall, i64MinBits, f64ToBits, computePollFree, moduleCallsSpawn } from compiler.backend.arch
 import { constTy, callRet, defTy, inferTypes, instrTyDef } from compiler.midend.types
 import { externMayCollect, computeMayGC } from compiler.midend.effects
 import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
@@ -1304,6 +1304,9 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, all
 
 class X64Emitter {
     var m: IrModule
+    /// Parameter and return types of every function, captured before the
+    /// lowerer starts releasing each function's blocks after emission.
+    var calleeSigs: List<IrFuncSig>
     /// Which shared intrinsic fast paths the mid-end already expanded. The
     /// selector must not inline a call the expansion left to the runtime, or
     /// the slow arm grows a second inline fast path.
@@ -1447,6 +1450,7 @@ class X64Emitter {
 
     constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc, intrinsics: IntrinsicOptions, allocTemps: bool) {
         this.m = m
+        this.calleeSigs = List<IrFuncSig>()
         this.intrinsics = intrinsics
         this.abi = abi
         this.fun = fun
@@ -2698,11 +2702,11 @@ class X64Emitter {
                 var pt: IrTy = this.typeOfT(args[0])
                 match (callee) {
                     case Callee.Func(id) -> {
-                        let f = this.m.funcs[id]
-                        if (len(f.params) == 0) {
+                        let sig = this.calleeSigs[id]
+                        if (len(sig.params) == 0) {
                             return false
                         }
-                        pt = f.params[0].ty
+                        pt = sig.params[0]
                     }
                     case Callee.Extern(id) -> {
                         let e = this.m.externs[id]
@@ -7559,13 +7563,13 @@ class X64Emitter {
                 var ptys = List<IrTy>()
                 match (callee) {
                     case Callee.Func(id) -> {
-                        let f = this.m.funcs[id]
+                        let sig = this.calleeSigs[id]
                         sym = funcSymbolOf(this.m, id)
                         ptys = List<IrTy>()
-                        for (p in f.params) {
-                            ptys.push(p.ty)
+                        for (ty in sig.params) {
+                            ptys.push(ty)
                         }
-                        this.emitCall(sym, ptys, f.ret, d, args, true)
+                        this.emitCall(sym, ptys, sig.ret, d, args, true)
                     }
                     case Callee.Extern(id) -> {
                         let e = this.m.externs[id]
@@ -8137,11 +8141,27 @@ class X64Emitter {
 /// Temporaries get callee-saved register homes from the shared allocator by
 /// default. `PKL_X64_REGALLOC=0` restores memory-only placement; the `With`
 /// form pins either mode for tests.
+///
+/// Lowering leaves `m` intact so the caller can lower it again. The build path
+/// calls `x64LowerModuleExRelease`, which drops each function's blocks once
+/// they are emitted.
 fn x64LowerModuleEx(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: List<IrExport>) -> ObjOut? {
     x64LowerModuleExWith(m, diags, abi, exports, sysEnvFlag("PKL_X64_REGALLOC") != 0)
 }
 
 fn x64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: List<IrExport>, allocTemps: bool) -> ObjOut? {
+    x64LowerModuleExInner(m, diags, abi, exports, allocTemps, false)
+}
+
+/// Build-path form of `x64LowerModuleEx`: the caller owns `m` and drops it
+/// after this returns, so each function's blocks are released as soon as its
+/// bytes exist. A caller that lowers the same module twice must use
+/// `x64LowerModuleEx` instead.
+fn x64LowerModuleExRelease(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: List<IrExport>) -> ObjOut? {
+    x64LowerModuleExInner(m, diags, abi, exports, sysEnvFlag("PKL_X64_REGALLOC") != 0, true)
+}
+
+fn x64LowerModuleExInner(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, exports: List<IrExport>, allocTemps: bool, releaseBlocks: bool) -> ObjOut? {
     // Constant folding, load CSE, copy propagation and DCE first: the emitter
     // lowers every instruction literally, so removing the redundant ones here
     // is what keeps the generated code compact.
@@ -8164,9 +8184,14 @@ fn x64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, export
     var funcs = List<ObjFunc>()
     let pollFree = computePollFree(om)
     let spawnCapable = moduleCallsSpawn(om)
+    // The emitter reads a callee's parameter and return types for every direct
+    // call. Snapshot them once, so a build that releases each function's
+    // blocks after emission can still lower a call to a body that is gone.
+    let calleeSigs = irFuncSigs(om)
     var i = 0
     while (i < len(om.funcs)) {
         let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi, intrinsics, allocTemps)
+        e.calleeSigs = calleeSigs
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
         }
@@ -8182,6 +8207,9 @@ fn x64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, export
         if (failed) {
             return none
         }
+        if (releaseBlocks) {
+            om.funcs[i].blocks = List<IrBlock>()
+        }
         i = i + 1
     }
     ObjOut(funcs)
@@ -8189,6 +8217,11 @@ fn x64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, export
 
 fn x64LowerModule(m: IrModule, diags: DiagnosticSink, abi: AbiDesc) -> ObjOut? {
     x64LowerModuleEx(m, diags, abi, List<IrExport>())
+}
+
+/// Build-path form of `x64LowerModule`.
+fn x64LowerModuleRelease(m: IrModule, diags: DiagnosticSink, abi: AbiDesc) -> ObjOut? {
+    x64LowerModuleExRelease(m, diags, abi, List<IrExport>())
 }
 
 fn x64Dump(out: ObjOut) -> string {

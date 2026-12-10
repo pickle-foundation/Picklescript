@@ -1,9 +1,9 @@
 module compiler.isa.a64.sel
 
 import { Diagnostic, DiagnosticSink, Span } from compiler.support.diag
-import { Callee, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.midend.ir
+import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.midend.ir
 import { optimizeModule, gvnOptimizeModule, rangeOptimizeModule } from compiler.midend.irop
-import { ObjFunc, ObjOut, Reloc, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, computePollFree, moduleCallsSpawn, SHADOW_HEADER_BYTES, CELL_BYTES, f64ToBits, alignK, magicDivConst } from compiler.backend.arch
+import { ObjFunc, ObjOut, Reloc, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, IrFuncSig, irFuncSigs, computePollFree, moduleCallsSpawn, SHADOW_HEADER_BYTES, CELL_BYTES, f64ToBits, alignK, magicDivConst } from compiler.backend.arch
 import { constTy, callRet, defTy, inferTypes } from compiler.midend.types
 import { computeMayGC } from compiler.midend.effects
 import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
@@ -339,6 +339,9 @@ class A64ColdList {
 
 class A64Emitter {
     var m: IrModule
+    /// Parameter and return types of every function, captured before the
+    /// lowerer starts releasing each function's blocks after emission.
+    var calleeSigs: List<IrFuncSig>
     /// Which shared intrinsic fast paths the mid-end already expanded. The
     /// selector must not inline a call the expansion left to the runtime, or
     /// the slow arm grows a second inline fast path.
@@ -378,6 +381,7 @@ class A64Emitter {
 
     constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, intrinsics: IntrinsicOptions, allocRegisters: bool) {
         this.m = m
+        this.calleeSigs = List<IrFuncSig>()
         this.intrinsics = intrinsics
         this.fun = fun
         this.diags = diags
@@ -2382,12 +2386,12 @@ class A64Emitter {
             case IrInstr.Call(d, callee, args) -> {
                 match (callee) {
                     case Callee.Func(id) -> {
-                        let f = this.m.funcs[id]
+                        let sig = this.calleeSigs[id]
                         var ptys: List<IrTy> = []
-                        for (p in f.params) {
-                            ptys.push(p.ty)
+                        for (ty in sig.params) {
+                            ptys.push(ty)
                         }
-                        this.emitCall(funcSymbolOf(this.m, id), ptys, f.ret, d, args, true)
+                        this.emitCall(funcSymbolOf(this.m, id), ptys, sig.ret, d, args, true)
                     }
                     case Callee.Extern(id) -> {
                         let e = this.m.externs[id]
@@ -2546,11 +2550,27 @@ class A64Emitter {
 /// homes are the default; the switch is read once per module and exists as a
 /// rollback while the ARM64 adoption settles. `arm64LowerModuleExWith` lets
 /// tests exercise both placements in one process.
+///
+/// Lowering leaves `m` intact so the caller can lower it again. The build path
+/// calls `arm64LowerModuleExRelease`, which drops each function's blocks once
+/// they are emitted.
 fn arm64LowerModuleEx(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>) -> ObjOut? {
     arm64LowerModuleExWith(m, diags, exports, sysEnvFlag("PKL_A64_REGALLOC") != 0)
 }
 
 fn arm64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>, allocRegisters: bool) -> ObjOut? {
+    arm64LowerModuleExInner(m, diags, exports, allocRegisters, false)
+}
+
+/// Build-path form of `arm64LowerModuleEx`: the caller owns `m` and drops it
+/// after this returns, so each function's blocks are released as soon as its
+/// bytes exist. A caller that lowers the same module twice must use
+/// `arm64LowerModuleEx` instead.
+fn arm64LowerModuleExRelease(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>) -> ObjOut? {
+    arm64LowerModuleExInner(m, diags, exports, sysEnvFlag("PKL_A64_REGALLOC") != 0, true)
+}
+
+fn arm64LowerModuleExInner(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>, allocRegisters: bool, releaseBlocks: bool) -> ObjOut? {
     let om = optimizeModule(m)
     // The shared list fast paths run on the optimized module, before the plan
     // and the verifier see it. Switches are read once per module.
@@ -2566,10 +2586,15 @@ fn arm64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, exports: List<IrEx
     }
     let pollFree = computePollFree(om)
     let spawnCapable = moduleCallsSpawn(om)
+    // Snapshot callee signatures before dropping any blocks: the emitter reads
+    // them for direct calls, and the module's function list must not keep every
+    // instruction graph alive through emission.
+    let calleeSigs = irFuncSigs(om)
     var funcs = List<ObjFunc>()
     var functionIndex = 0
     while (functionIndex < len(om.funcs)) {
         let emitter = A64Emitter(om, om.funcs[functionIndex], diags, mayGC, pollFree, spawnCapable, intrinsics, allocRegisters)
+        emitter.calleeSigs = calleeSigs
         if (abiBytes.has(om.funcs[functionIndex].symbol)) {
             emitter.abiByteParams = abiBytes[om.funcs[functionIndex].symbol]
         }
@@ -2582,6 +2607,9 @@ fn arm64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, exports: List<IrEx
                 return none
             }
         }
+        if (releaseBlocks) {
+            om.funcs[functionIndex].blocks = List<IrBlock>()
+        }
         functionIndex = functionIndex + 1
     }
     ObjOut(funcs)
@@ -2589,4 +2617,9 @@ fn arm64LowerModuleExWith(m: IrModule, diags: DiagnosticSink, exports: List<IrEx
 
 fn arm64LowerModule(m: IrModule, diags: DiagnosticSink) -> ObjOut? {
     arm64LowerModuleEx(m, diags, List<IrExport>())
+}
+
+/// Build-path form of `arm64LowerModule`.
+fn arm64LowerModuleRelease(m: IrModule, diags: DiagnosticSink) -> ObjOut? {
+    arm64LowerModuleExRelease(m, diags, List<IrExport>())
 }
