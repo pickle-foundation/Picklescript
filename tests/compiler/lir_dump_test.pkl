@@ -1,0 +1,135 @@
+module compiler.lir_dump_test
+
+import { IrTy, IrConst, IrInstr, IrTerm, IrBlock, IrFunc, IrModule, IrExtern, Callee } from compiler.midend.ir
+import { analyzeWithDump, dumpRegs, planDump } from compiler.isa.x64.sel
+import { sortedIntKeys } from compiler.backend.regalloc
+import { computeMayGC } from compiler.midend.effects
+import { win64Abi, sysvAbi, x64AbiForTarget } from compiler.isa.x64.desc
+import { buildPlatformForTarget } from cli.commands.buildcmd
+
+fn demoExtern(ret: IrTy) -> IrExtern {
+    IrExtern("pickle_support_tick", List<IrTy>(), ret)
+}
+
+fn demoModule(slots: List<IrTy>, body: List<IrInstr>) -> IrModule {
+    var funcs: List<IrFunc> = []
+    let blocks = [IrBlock(0, body, IrTerm.Return(none))]
+    funcs.push(IrFunc("demo", "pkl_demo", List<IrParam>(), IrTy.Unit, slots, 0, blocks, false, false, List<string>()))
+    let externs: List<IrExtern> = [demoExtern(IrTy.Str)]
+    var bindings = {"s": 0}
+    bindings.remove("s")
+    IrModule(funcs, externs, bindings, List<List<int>>(), List<IrGlobal>())
+}
+
+/// A managed temp live across a collecting call keeps its shadow cell, and an
+/// unmanaged temp in the same position is a candidate for a callee-saved
+/// register, so the dump has one root line and one placement line at least.
+fn demoBody() -> List<IrInstr> {
+    [
+        IrInstr.LoadSlot(1, 0),
+        IrInstr.Call(2, Callee.Extern(0), List<int>()),
+        IrInstr.Call(none, Callee.Extern(0), [1]),
+        IrInstr.Const(3, IrConst.Int(9)),
+        IrInstr.Call(4, Callee.Extern(0), List<int>()),
+        IrInstr.Call(none, Callee.Extern(0), [3])
+    ]
+}
+
+fn demoSlots() -> List<IrTy> {
+    [IrTy.Str, IrTy.Int]
+}
+
+describe("lower plan dump", {
+    test("is byte-identical across two analyses", {
+        let irModule = demoModule(demoSlots(), demoBody())
+        let abi = win64Abi()
+        let first = analyzeWithDump(irModule, irModule.funcs[0], computeMayGC(irModule), abi, true, true)
+        let second = analyzeWithDump(irModule, irModule.funcs[0], computeMayGC(irModule), abi, true, true)
+        expect(planDump(irModule.funcs[0], first, abi)).toBe(planDump(irModule.funcs[0], second, abi))
+    })
+
+    test("starts with the function and the ABI call clobbers", {
+        let irModule = demoModule(demoSlots(), demoBody())
+        let plan = analyzeWithDump(irModule, irModule.funcs[0], computeMayGC(irModule), win64Abi(), true, true)
+        let text = planDump(irModule.funcs[0], plan, win64Abi())
+        expect(text.startsWith("func pkl_demo\n")).toBe(true)
+        expect(text.contains("  frame ncells=" + str(plan.ncells))).toBe(true)
+        expect(text.contains(" shadowed=")).toBe(true)
+        expect(text).toContain("  clobber int=r0,r1,r2,r8,r9,r10,r11\n")
+    })
+
+    test("prints one root line per shadow cell", {
+        let irModule = demoModule(demoSlots(), demoBody())
+        let plan = analyzeWithDump(irModule, irModule.funcs[0], computeMayGC(irModule), win64Abi(), true, true)
+        let text = planDump(irModule.funcs[0], plan, win64Abi())
+        for ((value, cell) in plan.tempCell) {
+            expect(text).toContain("  root v" + str(value) + " cell=" + str(cell) + "\n")
+        }
+        var slot = 0
+        while (slot < len(plan.slotCell)) {
+            if (plan.slotCell[slot] >= 0) {
+                expect(text).toContain("  root s" + str(slot) + " cell=" + str(plan.slotCell[slot]) + "\n")
+            }
+            slot = slot + 1
+        }
+    })
+
+    test("prints every placement chosen by the allocator", {
+        let irModule = demoModule(demoSlots(), demoBody())
+        let plan = analyzeWithDump(irModule, irModule.funcs[0], computeMayGC(irModule), win64Abi(), true, true)
+        let text = planDump(irModule.funcs[0], plan, win64Abi())
+        expect(len(plan.regOf) > 0).toBe(true)
+        for ((value, reg) in plan.regOf) {
+            expect(text).toContain("  v" + str(value) + " int ")
+            expect(text).toContain(" -> r" + str(reg) + "\n")
+        }
+        expect(text).toContain("alloc pkl_demo\n")
+        expect(text).toContain("  saved=")
+    })
+
+    test("without allocation the dump keeps the frame and roots only", {
+        let irModule = demoModule(demoSlots(), demoBody())
+        let plan = analyzeWithDump(irModule, irModule.funcs[0], computeMayGC(irModule), win64Abi(), false, false)
+        let text = planDump(irModule.funcs[0], plan, win64Abi())
+        expect(text.contains("alloc ")).toBe(false)
+        expect(text).toContain("  root ")
+    })
+
+    test("map keys print in ascending order", {
+        var values = {9: 0, 2: 0, 5: 0}
+        expect(sortedIntKeys(values)).toBe([2, 5, 9])
+    })
+
+    test("selects the ABI by build target", {
+        match (x64AbiForTarget("win")) {
+            case some(abi) -> expect(abi.name).toBe("win64")
+            case none -> expect(true).toBe(false)
+        }
+        match (x64AbiForTarget("linux")) {
+            case some(abi) -> expect(abi.name).toBe("sysv")
+            case none -> expect(true).toBe(false)
+        }
+        match (x64AbiForTarget("linux-arm64")) {
+            case some(_) -> expect(true).toBe(false)
+            case none -> expect(true).toBe(true)
+        }
+        match (x64AbiForTarget("macos")) {
+            case some(_) -> expect(true).toBe(false)
+            case none -> expect(true).toBe(true)
+        }
+    })
+
+    test("a Linux dump uses the SysV call clobbers", {
+        let irModule = demoModule(demoSlots(), demoBody())
+        let plan = analyzeWithDump(irModule, irModule.funcs[0], computeMayGC(irModule), sysvAbi(), true, true)
+        let text = planDump(irModule.funcs[0], plan, sysvAbi())
+        expect(text).toContain("  clobber int=" + dumpRegs(sysvAbi().callerSaved) + "\n")
+        expect(text.contains("  clobber int=" + dumpRegs(win64Abi().callerSaved) + "\n")).toBe(false)
+    })
+
+    test("resolves imports with the platform of the selected target", {
+        expect(buildPlatformForTarget("win")).toBe("win")
+        expect(buildPlatformForTarget("linux")).toBe("posix")
+        expect(buildPlatformForTarget("linux-arm64")).toBe("posix")
+    })
+})
