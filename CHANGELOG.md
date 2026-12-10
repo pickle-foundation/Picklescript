@@ -305,6 +305,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists are built. On a compiler self-build the adaptive peak drops from
   3,187 MB to 2,889 MB and wall time from 106.2 s to 99.9 s.
 
+- An ordinary `pklc build` links the emission result directly instead of
+  serializing it to COFF bytes and reading it straight back. The in-memory
+  object carries the same section bytes, symbol records and relocations, so
+  the linked image is unchanged. Persisted objects and split links still use
+  the byte form. A compiler self-build avoids a 14 MB object blob and a second
+  copy of every section at the highest point of the build: the adaptive peak
+  drops from 3,145 MB to 2,898 MB and wall time from 103.3 s to 99.4 s, with
+  a byte-identical executable from both paths.
+
 ### Fixed
 
 - A spread call into a function value emits a verifiable module. The arity
