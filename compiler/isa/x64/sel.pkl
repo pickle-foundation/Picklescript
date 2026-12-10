@@ -12,7 +12,7 @@ import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
 import { IntrinsicOptions, MANAGED_BIN_LIMIT, expandIntrinsicCallsWith, readIntrinsicOptions } from compiler.midend.intrinsics
 import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
 import { computeLiveness } from compiler.backend.liveness
-import { AllocInterval, REG_CLASS_INT, allocate, verifyAllocation } from compiler.backend.regalloc
+import { AllocInterval, REG_CLASS_INT, allocate, allocationDump, sortedIntKeys, verifyAllocation } from compiler.backend.regalloc
 import { abiArgLocs, stackParamBase, abiExportSymbols, abiByteParamIndices } from compiler.backend.abi
 import { intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt, x64AllocDesc } from compiler.isa.x64.desc
 import { CB, HexBuf, hex2 } from compiler.isa.x64.enc
@@ -150,6 +150,10 @@ class FnPlan {
     /// included. A comparison read exactly once by its block's `BranchIf` is
     /// fused into the branch instead of materialising a 0/1 bool.
     var tempUses: Map<int, int>
+    /// The shared allocator's deterministic placement text, filled only when a
+    /// caller asks for the lower-plan dump. Empty on the build path, which
+    /// never reads it.
+    var allocDump: string
 
     constructor(
         ncells: int,
@@ -885,6 +889,13 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
 /// set is the live set with that cell removed; argument temps are consumed by
 /// the call and are rooted by the callee's own frame.
 fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, allocTemps: bool) -> FnPlan {
+    analyzeWithDump(m, fun, mayGC, abi, allocTemps, false)
+}
+
+/// `analyze` with the option to retain the allocator's placement text, which
+/// `planDump` prints. Only the CLI dump asks for it: the text is never built on
+/// the build path, so the extra field costs one empty string per function.
+fn analyzeWithDump(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, allocTemps: bool, recordAlloc: bool) -> FnPlan {
     var slotCell: List<int> = []
     var i = 0
     while (i < len(fun.slots)) {
@@ -1231,6 +1242,7 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, all
     var regOf = {0: 0}
     regOf.remove(0)
     var allocErrors: List<string> = []
+    var allocText = ""
     if (allocTemps) {
         let live = computeLiveness(m, fun, mayGC, true, true)
         var intervals: List<AllocInterval> = []
@@ -1253,6 +1265,9 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, all
         let desc = x64AllocDesc(abi, saveRegs)
         let allocation = allocate(intervals, desc)
         allocErrors = verifyAllocation(intervals, desc, allocation)
+        if (recordAlloc) {
+            allocText = allocationDump(fun.symbol, intervals, allocation)
+        }
         for ((value, reg) in allocation.regOf) {
             regOf[value] = reg
         }
@@ -1299,7 +1314,55 @@ fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, all
     plan.floatPinSave = floatPinSave
     plan.regOf = regOf
     plan.allocErrors = allocErrors
+    plan.allocDump = allocText
     plan
+}
+
+fn dumpRegs(registers: List<int>) -> string {
+    var text = ""
+    var first = true
+    for (reg in registers) {
+        if (!first) {
+            text = text + ","
+        }
+        text = text + "r" + str(reg)
+        first = false
+    }
+    text
+}
+
+/// One function's lower plan: frame shape, the integer call clobbers, pin and
+/// shadow-cell assignments, and the linear-scan placement. Functions are
+/// printed in module order and every id in ascending order, so two runs of the
+/// same module and compiler produce byte-identical text.
+fn planDump(fun: IrFunc, plan: FnPlan, abi: AbiDesc) -> string {
+    let shadowed = if (plan.shadowed) { "yes" } else { "no" }
+    var text = "func " + fun.symbol + "\n"
+    text = text + "  frame ncells=" + str(plan.ncells)
+        + " shadow=" + str(plan.shadowBytes)
+        + " shadowed=" + shadowed
+        + " k=" + str(plan.totalK) + "\n"
+    text = text + "  clobber int=" + dumpRegs(abi.callerSaved) + "\n"
+    for (slot in sortedIntKeys(plan.slotReg)) {
+        text = text + "  pin s" + str(slot) + " -> r" + str(plan.slotReg[slot]) + "\n"
+    }
+    for (slot in sortedIntKeys(plan.floatSlotReg)) {
+        text = text + "  fpin s" + str(slot) + " -> d" + str(plan.floatSlotReg[slot]) + "\n"
+    }
+    var index = 0
+    while (index < len(plan.slotCell)) {
+        if (plan.slotCell[index] >= 0) {
+            text = text + "  root s" + str(index) + " cell=" + str(plan.slotCell[index]) + "\n"
+        }
+        index = index + 1
+    }
+    for (value in sortedIntKeys(plan.tempCell)) {
+        text = text + "  root v" + str(value) + " cell=" + str(plan.tempCell[value]) + "\n"
+    }
+    if (plan.allocDump != "") {
+        text = text + plan.allocDump
+    }
+    text
 }
 
 class X64Emitter {

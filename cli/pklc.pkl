@@ -9,7 +9,7 @@ import { Resolver } from compiler.semantic.resolvebag
 import { checkProgram } from compiler.semantic.checkcore
 import { frontendChecked, setWorkspaceRoot } from compiler.front
 import { emitIr } from compiler.lower.emit
-import { irModuleStr, irxModuleStr } from compiler.midend.ir
+import { IrModule, irModuleStr, irxModuleStr } from compiler.midend.ir
 import { optimizeModule, gvnOptimizeModule, rangeOptimizeModule } from compiler.midend.irop
 import { expandIntrinsicCallsWith, readIntrinsicOptions } from compiler.midend.intrinsics
 import { computeMayGC } from compiler.midend.effects
@@ -30,7 +30,7 @@ import { abiStrFromF64 } from runtime.object.abi_float
 import { abiShadowPush, abiShadowPop } from runtime.gc.abi_shadow
 import { abiClassRegister, abiClassName } from runtime.object.abi_class_extra
 import { abiRuntimeInit } from runtime.abi_runtime
-import { sysEnvPresent } from runtime.system.abi_sys
+import { sysEnvPresent, sysEnvFlag } from runtime.system.abi_sys
 import { abiGcSetThreshold } from runtime.gc.abi_gc
 import { abiStaticGet, abiStaticSet } from runtime.object.abi_statics
 import { abiArgs, abiRunCmd } from runtime.system.abi_process
@@ -49,6 +49,8 @@ import { abiTupleNew, abiTupleLen, abiTupleSetField, abiTupleField } from runtim
 // source tree like every other runtime body.
 import { abiClassAddInterface } from runtime.object.abi_classpred
 import { abiStreamOpenAppend } from runtime.io.abi_stream
+import { analyzeWithDump, planDump } from compiler.isa.x64.sel
+import { win64Abi } from compiler.isa.x64.desc
 import { resolve } from compiler.semantic.resolvecore
 import { runPackageCommand, removeTree, replaceText, lowerText, startsWithText, endsWithText, indexOfText } from cli.pkg.package
 import { runTestFile } from cli.test.testlib
@@ -225,26 +227,62 @@ fn irxSource(fileName: string, src: string, cfg: CacheConfig?) -> string {
 }
 
 /// The module the backends actually lower: optimized, with the shared intrinsic
-/// fast paths expanded. Blocks are walked in order and values by id, so the text
-/// is deterministic and a verifier failure can be diffed.
-fn mirSource(fileName: string, src: string) -> string {
-    let diags = DiagnosticSink()
+/// fast paths expanded. The scanner and the selectors share this one pipeline,
+/// so a dump shows exactly the form a build consumes.
+fn optimizedModule(fileName: string, src: string, diags: DiagnosticSink) -> IrModule? {
     if (let some(out) = frontendChecked(fileName, src, diags)) {
-        if (let some(m) = emitIr(out.program, out.resolved, diags)) {
-            let optimized = optimizeModule(m)
+        if (let some(emittedIr) = emitIr(out.program, out.resolved, diags)) {
+            let optimized = optimizeModule(emittedIr)
             expandIntrinsicCallsWith(optimized, readIntrinsicOptions())
             gvnOptimizeModule(optimized)
             rangeOptimizeModule(optimized)
             let mayGC = computeMayGC(optimized)
             if (mirVerifyEnabled() && !verifyOrReport(optimized, diags, mayGC)) {
-                report(diags, fileName)
-                return "mirfail"
+                return none
             }
-            return irModuleStr(optimized)
+            return optimized
         }
     }
-    report(diags, fileName)
-    "mirfail"
+    none
+}
+
+/// Deterministic text MIR: blocks are walked in order and values by id, so a
+/// verifier failure can be diffed.
+fn mirSource(fileName: string, src: string) -> string {
+    let diags = DiagnosticSink()
+    match (optimizedModule(fileName, src, diags)) {
+        case some(optimized) -> irModuleStr(optimized)
+        case none -> {
+            report(diags, fileName)
+            "mirfail"
+        }
+    }
+}
+
+/// The lower plan the x64 selector compiles, per function: frame shape, the
+/// integer call clobbers, register pins, shadow-root cells and the shared
+/// allocator's placement of every virtual value. Functions stay in module order
+/// and every id is printed in ascending order, so two runs produce the same
+/// bytes and a placement change is a plain diff.
+fn lirSource(fileName: string, src: string) -> string {
+    let diags = DiagnosticSink()
+    match (optimizedModule(fileName, src, diags)) {
+        case some(optimized) -> {
+            let abi = win64Abi()
+            let allocTemps = sysEnvFlag("PKL_X64_REGALLOC") != 0
+            let mayGC = computeMayGC(optimized)
+            var text = "abi " + abi.name + "\n"
+            for (fun in optimized.funcs) {
+                let plan = analyzeWithDump(optimized, fun, mayGC, abi, allocTemps, allocTemps)
+                text = text + planDump(fun, plan, abi)
+            }
+            text
+        }
+        case none -> {
+            report(diags, fileName)
+            "lirfail"
+        }
+    }
 }
 
 fn defaultCacheDir() -> string {
@@ -546,9 +584,10 @@ fn runIrCmd(argv: List<string>) {
     }
 }
 
-/// Print the lower form the selectors compile. `--dump` is the only mode; it is
-/// accepted explicitly because that is the documented spelling.
-fn runMirCmd(argv: List<string>) {
+/// Parse the file argument shared by the diagnostic lower commands. `--dump`
+/// is the only mode; it is accepted explicitly because that is the documented
+/// spelling.
+fn dumpFileName(argv: List<string>, command: string) -> string? {
     var fileName = ""
     var i = 1
     while (i < len(argv)) {
@@ -559,21 +598,55 @@ fn runMirCmd(argv: List<string>) {
         i = i + 1
     }
     if (fileName == "") {
-        println("error: `mir` needs a file")
-        exit(1)
+        println("error: `" + command + "` needs a file")
+        return none
     }
-    match (read_file(fileName)) {
+    fileName
+}
+
+fn runMirCmd(argv: List<string>) {
+    match (dumpFileName(argv, "mir")) {
         case none -> {
-            println("error: cannot read " + fileName)
             exit(1)
         }
-        case some(src) -> {
-            let text = mirSource(fileName, src)
-            if (text == "mirfail") {
-                exit(1)
+        case some(fileName) -> {
+            match (read_file(fileName)) {
+                case none -> {
+                    println("error: cannot read " + fileName)
+                    exit(1)
+                }
+                case some(src) -> {
+                    let text = mirSource(fileName, src)
+                    if (text == "mirfail") {
+                        exit(1)
+                    }
+                    // `irModuleStr` ends with a blank line, matching `pklc ir`.
+                    print(text + "\n")
+                }
             }
-            // `irModuleStr` ends with a blank line, matching `pklc ir`.
-            print(text + "\n")
+        }
+    }
+}
+
+fn runLirCmd(argv: List<string>) {
+    match (dumpFileName(argv, "lir")) {
+        case none -> {
+            exit(1)
+        }
+        case some(fileName) -> {
+            match (read_file(fileName)) {
+                case none -> {
+                    println("error: cannot read " + fileName)
+                    exit(1)
+                }
+                case some(src) -> {
+                    let text = lirSource(fileName, src)
+                    if (text == "lirfail") {
+                        exit(1)
+                    }
+                    print(text)
+                }
+            }
         }
     }
 }
@@ -1713,7 +1786,7 @@ fn pklcHelp() {
     println("  pklc help                          show this help")
     println("")
     println("Compiler diagnostics:")
-    println("  pklc lex|ir|irx|mir|explain|history|builds ...")
+    println("  pklc lex|ir|irx|mir|lir|explain|history|builds ...")
     println("")
     println("A bare .pkl path is treated as 'run'.")
 }
@@ -1831,6 +1904,10 @@ fn main() {
     }
     if (cmd == "mir") {
         runMirCmd(argv)
+        return
+    }
+    if (cmd == "lir") {
+        runLirCmd(argv)
         return
     }
     if (hasSuffix(cmd, ".pkl") || abiFileExists(pklcAbs(pklcCallerDir(), cmd))) {

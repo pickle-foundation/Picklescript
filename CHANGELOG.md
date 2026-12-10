@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pklc lir --dump` prints the lower plan per function: frame shape, the
+  integer call clobbers, register pins, shadow-root cells and the shared
+  linear-scan placement of every virtual value. The text is deterministic, so
+  two compilers or two allocator revisions can be diffed line by line.
+
 - Native library artifacts. `pklc build --dll` requires `--target win` and
   writes a PE DLL; `pklc build --so` requires `--target linux` or
   `--target linux-arm64` and writes an ELF shared object. The default output is
