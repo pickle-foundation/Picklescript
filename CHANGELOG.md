@@ -298,6 +298,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A spread call into a function value emits a verifiable module. The arity
+  check on the spread list ended its panic arm with a branch into the block
+  that performs the call, so the elements unboxed on the success arm were
+  used at a join they did not dominate, and MIR verification rejected the
+  function. The panic arm now ends with `unreachable`, which both backends
+  emit as a trap. The named-target trampoline and enum constructor spread
+  paths take the same change. Spread calls into a function value, a named
+  target, and an enum variant all lower and verify.
+
 - The x64 and ARM64 selectors release each function's blocks as soon as its
   bytes exist. A build that discards the module after lowering calls a
   dedicated entry point, and direct calls read callee parameter and return
