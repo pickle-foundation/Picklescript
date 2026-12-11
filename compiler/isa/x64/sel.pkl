@@ -12,12 +12,22 @@ import { externMayCollect, computeMayGC } from compiler.midend.effects
 import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
 import { IntrinsicOptions, MANAGED_BIN_LIMIT, expandIntrinsicCallsWith, readIntrinsicOptions } from compiler.midend.intrinsics
 import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
-import { computeLiveness } from compiler.backend.liveness
+import { computeLiveness, extendLast } from compiler.backend.liveness
 import { AllocInterval, REG_CLASS_INT, allocate, allocationDump, sortedIntKeys, verifyAllocation } from compiler.backend.regalloc
 import { abiArgLocs, stackParamBase, abiExportSymbols, abiByteParamIndices } from compiler.backend.abi
-import { intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, floatPinRegAt, pinRegAt, x64AllocDesc } from compiler.isa.x64.desc
+import { intArgReg, MAX_FLOAT_PINS, PIN_MIN_USES, PIN_MANAGED_LEAF, PIN_LIMIT, floatPinRegAt, pinRegAt, x64AllocDesc } from compiler.isa.x64.desc
 import { CB, HexBuf, hex2 } from compiler.isa.x64.enc
-import { sysEnvFlag } from runtime.system.abi_sys
+import { sysEnvFlag, sysEnvInt } from runtime.system.abi_sys
+
+/// Slot pins requested for this module: `PKL_X64_PIN_LIMIT` when set, else the
+/// measured default. Read once per module so the environment block is not
+/// rebuilt for every function.
+fn x64PinLimit() -> int {
+    if (sysEnvFlag("PKL_X64_PIN_LIMIT") != -1) {
+        return sysEnvInt("PKL_X64_PIN_LIMIT")
+    }
+    PIN_LIMIT
+}
 
 /// Commutative integer operators: safe to swap operands so a constant lands on
 /// the right-hand side and folds into the immediate field.
@@ -151,6 +161,11 @@ class FnPlan {
     /// included. A comparison read exactly once by its block's `BranchIf` is
     /// fused into the branch instead of materialising a 0/1 bool.
     var tempUses: Map<int, int>
+    /// `analyzeAppendOwned` results. Computed before allocation because the
+    /// two-link fusion re-reads the first link's operands at the second call,
+    /// so their live ranges have to cover it. See `extendLast`.
+    var appendOwned: Map<int, bool>
+    var appendFuse: Map<int, List<int>>
     /// The shared allocator's deterministic placement text, filled only when a
     /// caller asks for the lower-plan dump. Empty on the build path, which
     /// never reads it.
@@ -593,6 +608,25 @@ fn reachesAppendBlock(m: IrModule, fun: IrFunc, start: int, s: int, loadSlotOf: 
     false
 }
 
+/// Whether the instructions strictly between `firstIdx` and `lastIdx` in
+/// `blockId` contain no call. The two-link append fusion re-reads the first
+/// link's operands at the second link, so a call in the gap would run while
+/// they are still live. The append proof does not model that, so it declines
+/// to fuse rather than widen the root plan; the chain still lowers to
+/// sequential in-place appends.
+fn noCallBetween(fun: IrFunc, blockId: int, firstIdx: int, lastIdx: int) -> bool {
+    var index = firstIdx + 1
+    while (index < lastIdx) {
+        match (fun.blocks[blockId].instrs[index]) {
+            case IrInstr.Call(_, _, _) -> { return false }
+            case IrInstr.CallInd(_, _, _, _, _) -> { return false }
+            case _ -> {}
+        }
+        index = index + 1
+    }
+    true
+}
+
 /// Follow a concat result through single-use concat consumers until it is
 /// stored. The chain is only accepted when it stays in one block and stores
 /// back to `s`, with no other access to `s` between the root load and the
@@ -701,7 +735,9 @@ fn appendChain(
 /// `pickle_str_append_owned`, plus the two-link chains that may lower to one
 /// fused `pickle_str_append_two`. `fuse` maps the *first* concat's destination
 /// to `[root, piece]`; the emitter skips that call and emits the fused call at
-/// the second link.
+/// the second link. A chain is only fused when no call sits between the two
+/// links: the fused call reads the skipped operands later, and a call in the
+/// gap would run while they are still live.
 class AppendPlan {
     var owned: Map<int, bool>
     var fuse: Map<int, List<int>>
@@ -742,12 +778,15 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
     concatArg1.remove(0)
     var concatBlock = {0: 0}
     concatBlock.remove(0)
+    var concatIdx = {0: 0}
+    concatIdx.remove(0)
     var arg0Set = {0: false}
     arg0Set.remove(0)
     var constStr = {0: false}
     constStr.remove(0)
     var any = false
     for (blk in fun.blocks) {
+        var insIdx = 0
         for (ins in blk.instrs) {
             match (ins) {
                 case IrInstr.LoadSlot(d, s) -> {
@@ -773,6 +812,7 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
                                 concatArg0[dd] = args[0]
                                 concatArg1[dd] = args[1]
                                 concatBlock[dd] = blk.id
+                                concatIdx[dd] = insIdx
                                 arg0Set[args[0]] = true
                             }
                             case none -> {}
@@ -781,6 +821,7 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
                 }
                 case _ -> {}
             }
+            insIdx = insIdx + 1
         }
     }
     if (!any) {
@@ -861,7 +902,8 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
                                 for (ct in ch) {
                                     owned[ct] = true
                                 }
-                                if (len(ch) == 2 && concatArg1.has(ch[0])) {
+                                if (len(ch) == 2 && concatArg1.has(ch[0])
+                                    && noCallBetween(fun, concatBlock[ch[0]], concatIdx[ch[0]], concatIdx[ch[1]])) {
                                     fuse[ch[0]] = [concatArg0[ch[0]], concatArg1[ch[0]]]
                                 }
                             }
@@ -889,14 +931,14 @@ fn analyzeAppendOwned(m: IrModule, fun: IrFunc, types: Map<int, IrTy>, tempUses:
 /// slots and temps that own cells. A call defines its result, so the live-across
 /// set is the live set with that cell removed; argument temps are consumed by
 /// the call and are rooted by the callee's own frame.
-fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, allocTemps: bool) -> FnPlan {
-    analyzeWithDump(m, fun, mayGC, abi, allocTemps, false)
+fn analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, allocTemps: bool, pinLimit: int) -> FnPlan {
+    analyzeWithDump(m, fun, mayGC, abi, allocTemps, false, pinLimit)
 }
 
 /// `analyze` with the option to retain the allocator's placement text, which
 /// `planDump` prints. Only the CLI dump asks for it: the text is never built on
 /// the build path, so the extra field costs one empty string per function.
-fn analyzeWithDump(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, allocTemps: bool, recordAlloc: bool) -> FnPlan {
+fn analyzeWithDump(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiDesc, allocTemps: bool, recordAlloc: bool, pinLimit: int) -> FnPlan {
     var slotCell: List<int> = []
     var i = 0
     while (i < len(fun.slots)) {
@@ -1108,7 +1150,13 @@ fn analyzeWithDump(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiD
         i = i + 1
     }
     var picking = true
-    let maxPins = len(abi.calleeSaved)
+    var maxPins = pinLimit
+    if (maxPins > len(abi.calleeSaved)) {
+        maxPins = len(abi.calleeSaved)
+    }
+    if (maxPins < 0) {
+        maxPins = 0
+    }
     while (picking && len(saveRegs) < maxPins) {
         var best = 0 - 1
         var bestUses = 0
@@ -1244,8 +1292,23 @@ fn analyzeWithDump(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiD
     regOf.remove(0)
     var allocErrors: List<string> = []
     var allocText = ""
+    let appendPlan = analyzeAppendOwned(m, fun, types, tempUses)
     if (allocTemps) {
         let live = computeLiveness(m, fun, mayGC, true, true)
+        // A fused two-link append skips the first call but passes its two
+        // operands to the call at the second link. Their ranges end at the
+        // skipped call, which would let the allocator reuse their homes for a
+        // temp defined in the gap (the trailing literal is exactly that temp).
+        for ((firstLink, parts) in appendPlan.fuse) {
+            match (live.rangeOf(firstLink)) {
+                case some(range) -> {
+                    for (part in parts) {
+                        extendLast(live, part, range.lastPos)
+                    }
+                }
+                case none -> {}
+            }
+        }
         var intervals: List<AllocInterval> = []
         for (range in live.ranges) {
             let ty = types[range.value]
@@ -1316,6 +1379,8 @@ fn analyzeWithDump(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, abi: AbiD
     plan.regOf = regOf
     plan.allocErrors = allocErrors
     plan.allocDump = allocText
+    plan.appendOwned = appendPlan.owned
+    plan.appendFuse = appendPlan.fuse
     plan
 }
 
@@ -1513,7 +1578,7 @@ class X64Emitter {
     /// `pickle_str_append_two` call with both pieces.
     var appendFuse: Map<int, List<int>>
 
-    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc, intrinsics: IntrinsicOptions, allocTemps: bool) {
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool, abi: AbiDesc, intrinsics: IntrinsicOptions, allocTemps: bool, pinLimit: int) {
         this.m = m
         this.calleeSigs = List<IrFuncSig>()
         this.intrinsics = intrinsics
@@ -1527,13 +1592,12 @@ class X64Emitter {
         this.mayGC = mayGC
         this.pollFree = pollFree
         this.spawnCapable = spawnCapable
-        this.plan = analyze(m, fun, mayGC, abi, allocTemps)
+        this.plan = analyze(m, fun, mayGC, abi, allocTemps, pinLimit)
         for (message in this.plan.allocErrors) {
             this.fail(message)
         }
-        let ap = analyzeAppendOwned(m, fun, this.plan.types, this.plan.tempUses)
-        this.appendOwned = ap.owned
-        this.appendFuse = ap.fuse
+        this.appendOwned = this.plan.appendOwned
+        this.appendFuse = this.plan.appendFuse
         this.cb = CB()
         this.fixes = [BranchFix(0, 0)]
         this.fixes.pop()
@@ -8253,9 +8317,10 @@ fn x64LowerModuleExInner(m: IrModule, diags: DiagnosticSink, abi: AbiDesc, expor
     // call. Snapshot them once, so a build that releases each function's
     // blocks after emission can still lower a call to a body that is gone.
     let calleeSigs = irFuncSigs(om)
+    let pinLimit = x64PinLimit()
     var i = 0
     while (i < len(om.funcs)) {
-        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi, intrinsics, allocTemps)
+        let e = X64Emitter(om, om.funcs[i], diags, mayGC, pollFree, spawnCapable, abi, intrinsics, allocTemps, pinLimit)
         e.calleeSigs = calleeSigs
         if (abiBytes.has(om.funcs[i].symbol)) {
             e.abiByteParams = abiBytes[om.funcs[i].symbol]
