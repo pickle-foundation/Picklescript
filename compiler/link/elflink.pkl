@@ -2,6 +2,7 @@ module compiler.link.elflink
 
 import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64, pushU8, pushU16, pushU32, pushU64 } from compiler.link.elf
 import { A64Buf, COND_NE, branchInRange } from compiler.isa.a64.enc
+import { Rv64Buf, rvU, rvI, BC_EQ, BC_NE, ZERO, RA, SP, T0, T1, T2, T3, A0, A1, A2, A3, A4, A5, A6, A7 } from compiler.isa.rv64.enc
 
 /// Link one `compiler.link.elf` relocatable object into a freestanding Linux
 /// executable.
@@ -89,17 +90,19 @@ class LinkStub {
 /// machine number, the entry stub, the byte offsets inside it that call the
 /// runtime hooks, and the linker-supplied stubs. Keeping this in one value
 /// means the object parser, section layout and symbol resolution stay shared
-/// between x86-64 and ARM64.
+/// between x86-64, ARM64 and riscv64.
 class LinkArch {
     var machine: int
     var arm64: bool
+    var riscv64: bool
     var start: List<int>
     var startPatches: List<int>
     var stubs: List<LinkStub>
 
-    constructor(machine: int, arm64: bool, start: List<int>, startPatches: List<int>, stubs: List<LinkStub>) {
+    constructor(machine: int, arm64: bool, riscv64: bool, start: List<int>, startPatches: List<int>, stubs: List<LinkStub>) {
         this.machine = machine
         this.arm64 = arm64
+        this.riscv64 = riscv64
         this.start = start
         this.startPatches = startPatches
         this.stubs = stubs
@@ -204,6 +207,9 @@ fn pushName(tab: List<int>, s: string) -> int {
 fn interpPath(arch: LinkArch) -> string {
     if (arch.arm64) {
         return "/lib/ld-linux-aarch64.so.1"
+    }
+    if (arch.riscv64) {
+        return "/lib/ld-linux-riscv64-lp64d.so.1"
     }
     "/lib64/ld-linux-x86-64.so.2"
 }
@@ -378,6 +384,36 @@ fn patchArm64AddLo12(b: List<int>, field: int, s: int, addend: int) {
     let imm = (s + addend) & 0xFFF
     let w = rdU32(b, field)
     wrU32(b, field, (w & 0xFFC003FF) | (imm << 10))
+}
+
+/// Patch the high twenty bits of an `auipc` with a PC-relative delta. The
+/// stored field is `(delta + 0x800) >> 12`, so the low twelve bits of the
+/// matching `jalr` or `addi` reconstruct the exact delta. Returns false when
+/// the page delta does not fit the signed 20-bit field.
+fn patchRiscvHi20(b: List<int>, field: int, delta: int) -> bool {
+    let hi = (delta + 0x800) >> 12
+    if (hi < (0 - 0x80000) || hi > 0x7FFFF) {
+        return false
+    }
+    let w = rdU32(b, field)
+    wrU32(b, field, (w & 0xFFF) | ((hi & 0xFFFFF) << 12))
+    true
+}
+
+/// Patch the signed twelve-bit immediate of the I-type word that completes a
+/// `auipc` pair.
+fn patchRiscvLo12(b: List<int>, field: int, delta: int) {
+    let w = rdU32(b, field)
+    wrU32(b, field, (w & 0xFFFFF) | ((delta & 0xFFF) << 20))
+}
+
+/// Patch an `auipc`/`jalr` call pair at `at` from the delta to its target.
+fn patchRiscvCall(b: List<int>, at: int, delta: int) -> bool {
+    if (!patchRiscvHi20(b, at, delta)) {
+        return false
+    }
+    patchRiscvLo12(b, at + 4, delta)
+    true
 }
 
 /// Enforce the ADRP/ADD contract before either is applied: an `adrp`
@@ -901,6 +937,192 @@ fn threadSpawnStubArm64() -> List<int> {
     b.bytes
 }
 
+/// riscv64 `_start`: clear the frame pointer and link register, call the three
+/// runtime hooks, then `exit_group(0)`. Each hook call is an `auipc`/`jalr`
+/// pair; the three pairs start at offsets 8, 16 and 24 and the linker patches
+/// both words of each pair from the symbol table it resolves later.
+fn startBytesRiscv64() -> List<int> {
+    let b = Rv64Buf()
+    b.mv(S0, ZERO)
+    b.mv(RA, ZERO)
+    b.word(rvU(0, RA, 0x17))
+    b.word(rvI(0, RA, 0, RA, 0x67))
+    b.word(rvU(0, RA, 0x17))
+    b.word(rvI(0, RA, 0, RA, 0x67))
+    b.word(rvU(0, RA, 0x17))
+    b.word(rvI(0, RA, 0, RA, 0x67))
+    b.li12(A0, 0)
+    b.li12(A7, 94)
+    b.ecall()
+    b.ebreak()
+    b.bytes
+}
+
+/// riscv64 `pkl_syscall(nr, a1..a6)`:
+///
+///   mv a7, a0      nr
+///   mv a0, a1      a1
+///   mv a1, a2      a2
+///   mv a2, a3      a3
+///   mv a3, a4      a4
+///   mv a4, a5      a5
+///   mv a5, a6      a6
+///   ecall
+///   ret
+///
+/// LP64D passes the seven Pickle arguments in `a0..a6`; the kernel wants the
+/// number in `a7` and the arguments in `a0..a5`, so this is a rotation upward
+/// that never overwrites a value before it is moved.
+fn syscallStubRiscv64() -> List<int> {
+    let b = Rv64Buf()
+    b.mv(A7, A0)
+    b.mv(A0, A1)
+    b.mv(A1, A2)
+    b.mv(A2, A3)
+    b.mv(A3, A4)
+    b.mv(A4, A5)
+    b.mv(A5, A6)
+    b.ecall()
+    b.ret()
+    b.bytes
+}
+
+/// riscv64 `pkl_cas(addr, expected, value)`: `lr.d.aq` / `sc.d.rl` retry loop.
+/// Returns the word that was in `addr`; the caller compares it with
+/// `expected`, exactly like the x86-64 `lock cmpxchg` stub.
+fn casStubRiscv64() -> List<int> {
+    let b = Rv64Buf()
+    b.mv(T0, A0)
+    let retry = b.size()
+    b.lrD(A0, T0)
+    b.bcondSkip(BC_NE, A0, A1)
+    let toDone = b.jal(ZERO)
+    b.scD(T1, A2, T0)
+    b.bcondSkip(BC_EQ, T1, ZERO)
+    let toRetry = b.jal(ZERO)
+    let done = b.size()
+    b.ret()
+    b.patchJal(toDone, done)
+    b.patchJal(toRetry, retry)
+    b.bytes
+}
+
+/// riscv64 `memcpy(dst, src, n)`: a byte loop. `t0` keeps the original
+/// destination because the loop advances `a0`; LP64D returns it in `a0`.
+fn memcpyStubRiscv64() -> List<int> {
+    let b = Rv64Buf()
+    b.mv(T0, A0)
+    let loop = b.size()
+    b.bcondSkip(BC_NE, A2, ZERO)
+    let toDone = b.jal(ZERO)
+    b.lbu(T1, A1, 0)
+    b.sb(T1, A0, 0)
+    b.addi(A0, A0, 1)
+    b.addi(A1, A1, 1)
+    b.addi(A2, A2, -1)
+    let toLoop = b.jal(ZERO)
+    let done = b.size()
+    b.mv(A0, T0)
+    b.ret()
+    b.patchJal(toDone, done)
+    b.patchJal(toLoop, loop)
+    b.bytes
+}
+
+/// riscv64 `memset(dst, value, n)`: a byte loop, with the original destination
+/// preserved in `t0`.
+fn memsetStubRiscv64() -> List<int> {
+    let b = Rv64Buf()
+    b.mv(T0, A0)
+    let loop = b.size()
+    b.bcondSkip(BC_NE, A2, ZERO)
+    let toDone = b.jal(ZERO)
+    b.sb(A1, A0, 0)
+    b.addi(A0, A0, 1)
+    b.addi(A2, A2, -1)
+    let toLoop = b.jal(ZERO)
+    let done = b.size()
+    b.mv(A0, T0)
+    b.ret()
+    b.patchJal(toDone, done)
+    b.patchJal(toLoop, loop)
+    b.bytes
+}
+
+/// riscv64 `pkl_thread_spawn(code, env)`: map an 8 MiB stack, stash the entry
+/// pair at its top, and `clone` a thread that shares the address space. RISC-V
+/// uses the generic clone argument order, unlike the backwards AArch64 one:
+/// `clone(flags, stack, parent_tid, child_tid, tls)`.
+///
+/// Handle layout matches the x86-64 and ARM64 stubs so the Pickle runtime
+/// above it is architecture-neutral:
+///
+///   [0] tid (also ctid; kernel-cleared on exit)   [2] base   [3] size
+///
+/// `sysThreadWait` parks on word 0; `sysThreadClose` unmaps the base.
+fn threadSpawnStubRiscv64() -> List<int> {
+    let b = Rv64Buf()
+    b.mv(T0, A0)
+    b.mv(T1, A1)
+    // mmap(NULL, 8 MiB, RW, PRIVATE|ANON|STACK, -1, 0)
+    b.li(A0, 0)
+    b.li(A1, 0x800000)
+    b.li(A2, 3)
+    b.li(A3, 0x20022)
+    b.li(A4, -1)
+    b.li(A5, 0)
+    b.li(A7, 222)
+    b.ecall()
+    b.bcondSkip(BC_GE, A0, ZERO)
+    let toNoMap = b.jal(ZERO)
+    b.mv(T2, A0)
+    b.sd(ZERO, T2, 0)
+    b.sd(ZERO, T2, 8)
+    b.sd(T2, T2, 16)
+    b.li(T3, 0x800000)
+    b.sd(T3, T2, 24)
+    b.add(T3, T2, T3)
+    b.addi(T3, T3, -16)
+    b.sd(T0, T3, 0)
+    b.sd(T1, T3, 8)
+    // clone(0x1350F00, stackTop, &handle[0], &handle[0], 0)
+    b.li(A0, 0x1350F00)
+    b.addi(A1, T3, 16)
+    b.mv(A2, T2)
+    b.mv(A3, T2)
+    b.li(A4, 0)
+    b.li(A7, 220)
+    b.ecall()
+    b.bcondSkip(BC_NE, A0, ZERO)
+    let toChild = b.jal(ZERO)
+    b.bcondSkip(BC_GE, A0, ZERO)
+    let toUnmap = b.jal(ZERO)
+    b.mv(A0, T2)
+    b.ret()
+    let failUnmap = b.size()
+    b.mv(A0, T2)
+    b.li(A1, 0x800000)
+    b.li(A7, 215)
+    b.ecall()
+    b.li(A0, 0)
+    b.ret()
+    let failNoMap = b.size()
+    b.li(A0, 0)
+    b.ret()
+    let child = b.size()
+    b.ld(T0, T3, 0)
+    b.ld(A0, T3, 8)
+    b.jalr(RA, T0, 0)
+    b.li(A0, 0)
+    b.li(A7, 94)
+    b.ecall()
+    b.ebreak()
+    b.patchJal(toNoMap, failNoMap)
+    b.patchJal(toChild, child)
+    b.patchJal(toUnmap, failUnmap)
+    b.bytes
+}
+
 fn x64Arch() -> LinkArch {
     var stubs = List<LinkStub>()
     stubs.push(LinkStub("pkl_syscall", syscallStub()))
@@ -908,7 +1130,7 @@ fn x64Arch() -> LinkArch {
     stubs.push(LinkStub("pkl_thread_spawn", threadSpawnStub()))
     stubs.push(LinkStub("memcpy", memcpyStub()))
     stubs.push(LinkStub("memset", memsetStub()))
-    LinkArch(62, false, startBytes(), [7, 12, 17], stubs)
+    LinkArch(62, false, false, startBytes(), [7, 12, 17], stubs)
 }
 
 /// The ARM64 stub set. Every stub is native AArch64; none of the x86-64
@@ -920,7 +1142,24 @@ fn arm64Arch() -> LinkArch {
     stubs.push(LinkStub("pkl_thread_spawn", threadSpawnStubArm64()))
     stubs.push(LinkStub("memcpy", memcpyStubArm64()))
     stubs.push(LinkStub("memset", memsetStubArm64()))
-    LinkArch(183, true, startBytesArm64(), [8, 12, 16], stubs)
+    LinkArch(183, true, false, startBytesArm64(), [8, 12, 16], stubs)
+}
+
+/// The riscv64 stub set. Every stub is native RV64GC; none of the x86-64 or
+/// ARM64 machine code is reused.
+fn riscv64Arch() -> LinkArch {
+    var stubs = List<LinkStub>()
+    stubs.push(LinkStub("pkl_syscall", syscallStubRiscv64()))
+    stubs.push(LinkStub("pkl_cas", casStubRiscv64()))
+    stubs.push(LinkStub("pkl_thread_spawn", threadSpawnStubRiscv64()))
+    stubs.push(LinkStub("memcpy", memcpyStubRiscv64()))
+    stubs.push(LinkStub("memset", memsetStubRiscv64()))
+    LinkArch(243, false, true, startBytesRiscv64(), [8, 16, 24], stubs)
+}
+
+/// Link `obj` into a freestanding riscv64 executable.
+fn linkElfExeRiscv64(obj: List<int>) -> LinkOut {
+    return linkElfExeArch(obj, riscv64Arch())
 }
 
 /// Link `obj` into a freestanding x86-64 executable.
@@ -1311,6 +1550,22 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
             wrU32(prefix, at, (rdU32(prefix, at) & 0xFC000000) | (imm & 0x3FFFFFF))
             pi = pi + 1
         }
+    } else if (arch.riscv64) {
+        // Each patch site is an `auipc` word; the `jalr` that consumes its
+        // low immediate is the next word. Both are rewritten from the hook's
+        // offset from the `auipc` address.
+        let targets = [initAddr, mainAddr, flushAddr]
+        var pi = 0
+        while (pi < len(arch.startPatches)) {
+            let at = arch.startPatches[pi]
+            if (!inRange(len(prefix), at, 8)) {
+                return LinkOut(List<int>(), "riscv64 startup patch runs past _start", List<string>())
+            }
+            if (!patchRiscvCall(prefix, at, targets[pi] - (startAddr + at))) {
+                return LinkOut(List<int>(), "riscv64 startup branch is out of range", List<string>())
+            }
+            pi = pi + 1
+        }
     } else {
         let d1 = initAddr - (startAddr + 11)
         let d2 = mainAddr - (startAddr + 16)
@@ -1378,6 +1633,34 @@ fn linkElfExeArch(obj: List<int>, arch: LinkArch) -> LinkOut {
                 patchArm64AddLo12(text, field, s, addend)
             } else {
                 return LinkOut(List<int>(), "unsupported ARM64 relocation type " + str(typ), List<string>())
+            }
+        } else if (arch.riscv64) {
+            if (typ == 2) {
+                if ((off & 7) != 0 || !inRange(textSize, off, 8)) {
+                    return LinkOut(List<int>(), "absolute relocation runs past .text", List<string>())
+                }
+                wrU64(text, field, s + addend)
+            } else if (typ == 19) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 8)) {
+                    return LinkOut(List<int>(), "call relocation runs past .text", List<string>())
+                }
+                if (!patchRiscvCall(text, field, s + addend - p)) {
+                    return LinkOut(List<int>(), "call relocation is out of range", List<string>())
+                }
+            } else if (typ == 23) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "auipc relocation runs past .text", List<string>())
+                }
+                if (!patchRiscvHi20(text, field, s + addend - p)) {
+                    return LinkOut(List<int>(), "auipc relocation is out of range", List<string>())
+                }
+            } else if (typ == 24) {
+                if (off < 4 || (off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "lo12 relocation runs past .text", List<string>())
+                }
+                patchRiscvLo12(text, field, s + addend - (p - 4))
+            } else {
+                return LinkOut(List<int>(), "unsupported riscv64 relocation type " + str(typ), List<string>())
             }
         } else if (typ == 1) {
             if (!inRange(textSize, off, 8)) {
