@@ -124,6 +124,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   family to the kinds that remain enabled; an unset variant switch inherits the
   family switch.
 
+- A list a function builds itself with `pickle_list_new_raw` now proves its raw
+  scalar kind for the rest of that function, so reads, writes and appends on it
+  skip the runtime raw bit test and the tagged/boxed decode. The fast arm of a
+  read is the bounds check and one word load, a write stores the value word, and
+  an append checks room in the current span and bumps the length. Growth still
+  reaches the runtime body, which preserves the flag, and an index outside the
+  list still calls the same entry point. The proof covers copies and slots whose
+  every store agrees, refuses an address-taken slot, and never promotes a call
+  result or parameter, so a list it cannot prove keeps the general spelling.
+  `PKL_INTRINSIC_RAW_FAST=0` disables the proof.
+
 - Managed allocation now has the same shared fast path. A call to
   `abiManagedAlloc` whose module defines the arena cells becomes the bump
   sequence directly in MIR: clamp the request to 8 bytes, round it up, send

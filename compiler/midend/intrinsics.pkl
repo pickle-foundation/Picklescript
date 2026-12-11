@@ -162,6 +162,9 @@ class IntrinsicOptions {
     var strConcat: bool
     /// Bit 1 managed, bit 2 int, bit 4 bool, bit 8 char.
     var pushMask: int = 15
+    /// Emit the raw-only access shape when the function proves the list came
+    /// from `pickle_list_new_raw` and never had its address taken.
+    var trustedRaw: bool = true
 
     constructor(listGet: bool, listSet: bool, listPush: bool, managedAlloc: bool, unbox: bool, box: bool, strConcat: bool) {
         this.listGet = listGet
@@ -217,6 +220,7 @@ fn readIntrinsicOptions() -> IntrinsicOptions {
     } else {
         options.pushMask = 0
     }
+    options.trustedRaw = intrinsicEnabled("RAW_FAST")
     options
 }
 
@@ -226,6 +230,9 @@ class ExpansionState {
     var nextTemp: int
     var nextBlock: int
     var appended: List<IrBlock>
+    /// Raw scalar kind per original list temp, when the function proves one.
+    /// Expansion temps are never added, so the map is fixed for the pass.
+    var rawKinds: Map<int, int> = Map<int, int>()
 
     constructor(nextTemp: int, nextBlock: int) {
         this.nextTemp = nextTemp
@@ -282,6 +289,217 @@ fn blocksAreDense(func: IrFunc) -> bool {
         blockIndex = blockIndex + 1
     }
     true
+}
+
+/// The capacity word's scalar kind tag as a bit, so a slot can record every
+/// kind its stores could have produced. Zero means no raw list is possible.
+fn rawKindMask(kind: int) -> int {
+    if (kind == 0) {
+        return 1
+    }
+    if (kind == 1) {
+        return 2
+    }
+    if (kind == 2) {
+        return 4
+    }
+    0
+}
+
+/// The single kind a fact mask names, or -1 when it names none or several.
+fn rawKindFromMask(mask: int) -> int {
+    if (mask == 1) {
+        return 0
+    }
+    if (mask == 2) {
+        return 1
+    }
+    if (mask == 4) {
+        return 2
+    }
+    0 - 1
+}
+
+/// Temp facts from the constructor seeds, copies and slot loads. Every value
+/// has one definition, so a fact is written once and never widened.
+fn rawTempMasks(constructorMasks: Map<int, int>, copySources: Map<int, int>, loadSlots: Map<int, int>, slotMasks: Map<int, int>) -> Map<int, int> {
+    var masks = Map<int, int>()
+    for (temp in constructorMasks.keys()) {
+        masks[temp] = constructorMasks[temp]
+    }
+    var changed = true
+    while (changed) {
+        changed = false
+        for (temp in copySources.keys()) {
+            let source = copySources[temp]
+            if (masks.has(source) && !masks.has(temp)) {
+                masks[temp] = masks[source]
+                changed = true
+            }
+        }
+        for (temp in loadSlots.keys()) {
+            let slot = loadSlots[temp]
+            if (slotMasks.has(slot) && !masks.has(temp)) {
+                masks[temp] = slotMasks[slot]
+                changed = true
+            }
+        }
+    }
+    masks
+}
+
+/// Raw scalar kind per original list temp, when this function proves one.
+///
+/// `pickle_list_new_raw` stamps a scalar kind into the capacity word and no
+/// runtime path clears it: `requireCapacity` preserves the metadata bits and
+/// the generic entry points encode against the flag instead of converting the
+/// list. A temp that provably descends from that constructor, through copies
+/// and slots whose every store agrees, is therefore still a raw list of the
+/// same kind at each later access. The expansion uses this map to drop the
+/// runtime raw test and the tagged/boxed decode.
+///
+/// A slot's fact is the intersection of the kinds every store could leave
+/// there, starting from all three kinds. Starting high is what lets the
+/// double-buffer swap converge: `a` is only ever stored from `b` and the
+/// constructor, `b` only from `a` and the constructor, and the cycle keeps the
+/// shared kind instead of deleting both facts. A store of a temp with no fact
+/// clears the slot, so a call result, a parameter or an address-taken local
+/// never turns into a raw fact. The masks only lose bits, which bounds the
+/// fixpoint.
+fn rawListTempKinds(irModule: IrModule, func: IrFunc) -> Map<int, int> {
+    var kinds = Map<int, int>()
+    let rawExtern = findExtern(irModule, "pickle_list_new_raw")
+    if (rawExtern < 0) {
+        return kinds
+    }
+    // Most functions never call the constructor; skip the maps and fixpoint.
+    var hasRawCall = false
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            if (let IrInstr.Call(_, Callee.Extern(externId), _) = instruction) {
+                if (externId == rawExtern) {
+                    hasRawCall = true
+                }
+            }
+        }
+    }
+    if (!hasRawCall) {
+        return kinds
+    }
+    var constants = Map<int, int>()
+    var constructorMasks = Map<int, int>()
+    var copySources = Map<int, int>()
+    var loadSlots = Map<int, int>()
+    var addressed = Map<int, bool>()
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            if (let IrInstr.Const(temp, IrConst.Int(value)) = instruction) {
+                constants[temp] = value
+            }
+            if (let IrInstr.LocalAddr(_, slot) = instruction) {
+                addressed[slot] = true
+            }
+            if (let IrInstr.Copy(destination, source) = instruction) {
+                copySources[destination] = source
+            }
+            if (let IrInstr.LoadSlot(destination, slot) = instruction) {
+                loadSlots[destination] = slot
+            }
+        }
+    }
+    for (block in func.blocks) {
+        for (instruction in block.instrs) {
+            if (let IrInstr.Call(some(destination), Callee.Extern(externId), arguments) = instruction) {
+                if (externId == rawExtern && len(arguments) >= 2 && constants.has(arguments[1])) {
+                    let mask = rawKindMask(constants[arguments[1]])
+                    if (mask != 0) {
+                        constructorMasks[destination] = mask
+                    }
+                }
+            }
+        }
+    }
+    // Most functions never build a raw list, so stop before the slot fixpoint.
+    if (len(constructorMasks) == 0) {
+        return kinds
+    }
+
+    var slotMasks = Map<int, int>()
+    var slotIndex = 0
+    while (slotIndex < len(func.slots)) {
+        slotMasks[slotIndex] = 7
+        slotIndex = slotIndex + 1
+    }
+    var stable = false
+    var round = 0
+    while (!stable && round < len(func.slots) * 4 + 4) {
+        let tempMasks = rawTempMasks(constructorMasks, copySources, loadSlots, slotMasks)
+        var nextMasks = Map<int, int>()
+        slotIndex = 0
+        while (slotIndex < len(func.slots)) {
+            nextMasks[slotIndex] = 7
+            slotIndex = slotIndex + 1
+        }
+        for (block in func.blocks) {
+            for (instruction in block.instrs) {
+                if (let IrInstr.StoreSlot(slot, value) = instruction) {
+                    var mask = 0
+                    if (tempMasks.has(value)) {
+                        mask = tempMasks[value]
+                    }
+                    nextMasks[slot] = nextMasks[slot] & mask
+                }
+            }
+        }
+        for (slot in addressed.keys()) {
+            nextMasks[slot] = 0
+        }
+        stable = true
+        slotIndex = 0
+        while (slotIndex < len(func.slots)) {
+            if (slotMasks[slotIndex] != nextMasks[slotIndex]) {
+                stable = false
+            }
+            slotIndex = slotIndex + 1
+        }
+        slotMasks = nextMasks
+        round = round + 1
+    }
+    if (!stable) {
+        return kinds
+    }
+    let tempMasks = rawTempMasks(constructorMasks, copySources, loadSlots, slotMasks)
+    for (temp in tempMasks.keys()) {
+        let kind = rawKindFromMask(tempMasks[temp])
+        if (kind >= 0) {
+            kinds[temp] = kind
+        }
+    }
+    kinds
+}
+
+/// The raw kind a typed entry point stores in a list of its element spelling.
+fn rawKindForVariant(variant: string) -> int {
+    if (variant == "bool") {
+        return 1
+    }
+    if (variant == "char") {
+        return 2
+    }
+    if (variant == "int") {
+        return 0
+    }
+    0 - 1
+}
+
+/// Whether the access may assume the list is raw with the variant's kind.
+fn trustedRawList(state: ExpansionState, site: IntrinsicSite) -> bool {
+    let kind = rawKindForVariant(site.variant)
+    if (kind < 0) {
+        return false
+    }
+    let listValue = site.arguments[0]
+    state.rawKinds.has(listValue) && state.rawKinds[listValue] == kind
 }
 
 /// A runtime call that an expansion can replace. The callee is kept whole so the
@@ -509,7 +727,24 @@ class ListIndexGuard {
     }
 }
 
-fn appendListIndexGuard(state: ExpansionState, guard: List<IrInstr>, listValue: int, indexValue: int) -> ListIndexGuard {
+/// The bounds half of an indexed access: the length load and the two signed
+/// compares. A trusted raw access stops here; the general spelling also reads
+/// the capacity word for its raw flag.
+class ListBounds {
+    var inBounds: int
+    var length: int
+    var lengthAddress: int
+    var zero: int
+
+    constructor(inBounds: int, length: int, lengthAddress: int, zero: int) {
+        this.inBounds = inBounds
+        this.length = length
+        this.lengthAddress = lengthAddress
+        this.zero = zero
+    }
+}
+
+fn appendListBounds(state: ExpansionState, guard: List<IrInstr>, listValue: int, indexValue: int) -> ListBounds {
     let lengthOffset = state.tempId()
     let lengthAddress = state.tempId()
     let length = state.tempId()
@@ -517,10 +752,6 @@ fn appendListIndexGuard(state: ExpansionState, guard: List<IrInstr>, listValue: 
     let nonNegative = state.tempId()
     let inRange = state.tempId()
     let inBounds = state.tempId()
-    let capacityOffset = state.tempId()
-    let capacityAddress = state.tempId()
-    let capacity = state.tempId()
-    let rawList = state.tempId()
     guard.push(IrInstr.Const(lengthOffset, IrConst.Int(LIST_LEN_WORD * WORD_BYTES)))
     guard.push(IrInstr.BinOp(lengthAddress, IrBinOp.Add, listValue, lengthOffset))
     guard.push(IrInstr.LoadRaw(length, lengthAddress, IrTy.Int))
@@ -530,14 +761,23 @@ fn appendListIndexGuard(state: ExpansionState, guard: List<IrInstr>, listValue: 
     guard.push(IrInstr.BinOp(nonNegative, IrBinOp.Le, zero, indexValue))
     guard.push(IrInstr.BinOp(inRange, IrBinOp.Lt, indexValue, length))
     guard.push(IrInstr.BinOp(inBounds, IrBinOp.BitAnd, nonNegative, inRange))
+    ListBounds(inBounds, length, lengthAddress, zero)
+}
+
+fn appendListIndexGuard(state: ExpansionState, guard: List<IrInstr>, listValue: int, indexValue: int) -> ListIndexGuard {
+    let bounds = appendListBounds(state, guard, listValue, indexValue)
+    let capacityOffset = state.tempId()
+    let capacityAddress = state.tempId()
+    let capacity = state.tempId()
+    let rawList = state.tempId()
     guard.push(IrInstr.Const(capacityOffset, IrConst.Int(LIST_CAP_WORD * WORD_BYTES)))
     guard.push(IrInstr.BinOp(capacityAddress, IrBinOp.Add, listValue, capacityOffset))
     guard.push(IrInstr.LoadRaw(capacity, capacityAddress, IrTy.Int))
     // A raw list stores bare scalar words in its span, so it cannot hand a slot
     // back as a managed pointer and cannot accept one. Its capacity word has the
     // sign bit set; the runtime body applies the stored scalar kind.
-    guard.push(IrInstr.BinOp(rawList, IrBinOp.Lt, capacity, zero))
-    ListIndexGuard(inBounds, rawList, length, lengthAddress, zero)
+    guard.push(IrInstr.BinOp(rawList, IrBinOp.Lt, capacity, bounds.zero))
+    ListIndexGuard(bounds.inBounds, rawList, bounds.length, bounds.lengthAddress, bounds.zero)
 }
 
 /// The append guard: the length must stay below the capacity (the capacity word
@@ -559,7 +799,32 @@ class ListPushGuard {
     }
 }
 
-fn appendListPushGuard(state: ExpansionState, guard: List<IrInstr>, listValue: int) -> ListPushGuard {
+/// The shared half of an append guard: current length and the masked capacity.
+/// A trusted raw append drops the raw flag test, so it can skip the zero temp
+/// the general spelling compares the capacity word against.
+class ListRoom {
+    var length: int
+    var lengthAddress: int
+    var capacity: int
+    var capacityWord: int
+    var zero: int
+
+    constructor(length: int, lengthAddress: int, capacity: int, capacityWord: int, zero: int) {
+        this.length = length
+        this.lengthAddress = lengthAddress
+        this.capacity = capacity
+        this.capacityWord = capacityWord
+        this.zero = zero
+    }
+}
+
+fn appendHasRoom(state: ExpansionState, guard: List<IrInstr>, room: ListRoom) -> int {
+    let hasRoom = state.tempId()
+    guard.push(IrInstr.BinOp(hasRoom, IrBinOp.Lt, room.length, room.capacity))
+    hasRoom
+}
+
+fn appendListRoom(state: ExpansionState, guard: List<IrInstr>, listValue: int, needZero: bool) -> ListRoom {
     let lengthOffset = state.tempId()
     let lengthAddress = state.tempId()
     let length = state.tempId()
@@ -568,9 +833,7 @@ fn appendListPushGuard(state: ExpansionState, guard: List<IrInstr>, listValue: i
     let capacityWord = state.tempId()
     let capacityMask = state.tempId()
     let capacity = state.tempId()
-    let zero = state.tempId()
-    let rawList = state.tempId()
-    let hasRoom = state.tempId()
+    var zero = 0 - 1
     guard.push(IrInstr.Const(lengthOffset, IrConst.Int(LIST_LEN_WORD * WORD_BYTES)))
     guard.push(IrInstr.BinOp(lengthAddress, IrBinOp.Add, listValue, lengthOffset))
     guard.push(IrInstr.LoadRaw(length, lengthAddress, IrTy.Int))
@@ -579,10 +842,19 @@ fn appendListPushGuard(state: ExpansionState, guard: List<IrInstr>, listValue: i
     guard.push(IrInstr.LoadRaw(capacityWord, capacityAddress, IrTy.Int))
     guard.push(IrInstr.Const(capacityMask, IrConst.Int(LIST_CAP_MASK)))
     guard.push(IrInstr.BinOp(capacity, IrBinOp.BitAnd, capacityWord, capacityMask))
-    guard.push(IrInstr.Const(zero, IrConst.Int(0)))
-    guard.push(IrInstr.BinOp(rawList, IrBinOp.Lt, capacityWord, zero))
-    guard.push(IrInstr.BinOp(hasRoom, IrBinOp.Lt, length, capacity))
-    ListPushGuard(hasRoom, rawList, length, lengthAddress, zero)
+    if (needZero) {
+        zero = state.tempId()
+        guard.push(IrInstr.Const(zero, IrConst.Int(0)))
+    }
+    ListRoom(length, lengthAddress, capacity, capacityWord, zero)
+}
+
+fn appendListPushGuard(state: ExpansionState, guard: List<IrInstr>, listValue: int) -> ListPushGuard {
+    let room = appendListRoom(state, guard, listValue, true)
+    let rawList = state.tempId()
+    guard.push(IrInstr.BinOp(rawList, IrBinOp.Lt, room.capacityWord, room.zero))
+    let hasRoom = appendHasRoom(state, guard, room)
+    ListPushGuard(hasRoom, rawList, room.length, room.lengthAddress, room.zero)
 }
 
 /// A raw list slot holds one full word, but a bool temp only owns its low byte
@@ -711,6 +983,144 @@ fn appendReadJoin(split: BlockSplit, destination: int?, resultSlot: int, wantBoo
         joinInstrs.push(instruction)
     }
     joinInstrs
+}
+
+/// A read from a list the function proved raw: the span already holds the
+/// value, so the guard is the bounds check alone and the fast arm loads one
+/// word. An out-of-bounds index still falls to the runtime body.
+fn expandTrustedRawListGet(func: IrFunc, block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let indexValue = site.arguments[1]
+    let resultSlot = allocateResultSlot(func, site.destination, IrTy.Int)
+
+    var guard = List<IrInstr>()
+    let bounds = appendListBounds(state, guard, listValue, indexValue)
+
+    let fastBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, indexValue)
+    let element = state.tempId()
+    fastInstrs.push(IrInstr.LoadRaw(element, elementAddress, IrTy.Int))
+    if (resultSlot >= 0) {
+        fastInstrs.push(IrInstr.StoreSlot(resultSlot, element))
+    }
+
+    let returned = state.tempId()
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(returned, site.callee, site.arguments))
+    if (resultSlot >= 0) {
+        slowInstrs.push(IrInstr.StoreSlot(resultSlot, returned))
+    }
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+    block.term = IrTerm.BranchIf(bounds.inBounds, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    let joinBlock = IrBlock(joinBlockId, appendReadJoin(split, site.destination, resultSlot, site.variant == "bool", bounds.zero, state), split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+/// A write to a list the function proved raw. The value goes into the span
+/// unchanged (bool and char widen their word first), and only an out-of-bounds
+/// index needs the runtime body.
+fn expandTrustedRawListSet(block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let indexValue = site.arguments[1]
+    let storedValue = site.arguments[2]
+
+    var guard = List<IrInstr>()
+    let bounds = appendListBounds(state, guard, listValue, indexValue)
+
+    let fastBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, indexValue)
+    let storeValue = appendWordValue(state, fastInstrs, storedValue, site.variant)
+    fastInstrs.push(IrInstr.StoreRaw(elementAddress, storeValue, IrTy.Int))
+
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(none, site.callee, site.arguments))
+
+    var joinInstrs = List<IrInstr>()
+    appendUnitResult(site.destination, joinInstrs)
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+    block.term = IrTerm.BranchIf(bounds.inBounds, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
+}
+
+/// An append to a list the function proved raw. Room in the current span is
+/// the only fast condition; growth, which preserves the raw flag, stays in the
+/// runtime body.
+fn expandTrustedRawListPush(block: IrBlock, split: BlockSplit, site: IntrinsicSite, state: ExpansionState) -> IrBlock {
+    let listValue = site.arguments[0]
+    let storedValue = site.arguments[1]
+
+    var guard = List<IrInstr>()
+    let room = appendListRoom(state, guard, listValue, false)
+    let hasRoom = appendHasRoom(state, guard, room)
+
+    let fastBlockId = state.blockId()
+    let slowBlockId = state.blockId()
+    let joinBlockId = state.blockId()
+
+    var fastInstrs = List<IrInstr>()
+    let data = appendDataPointer(state, fastInstrs, listValue)
+    let elementAddress = appendElementAddress(state, fastInstrs, data, room.length)
+    let storeValue = appendWordValue(state, fastInstrs, storedValue, site.variant)
+    fastInstrs.push(IrInstr.StoreRaw(elementAddress, storeValue, IrTy.Int))
+    let one = state.tempId()
+    let nextLength = state.tempId()
+    fastInstrs.push(IrInstr.Const(one, IrConst.Int(1)))
+    fastInstrs.push(IrInstr.BinOp(nextLength, IrBinOp.Add, room.length, one))
+    fastInstrs.push(IrInstr.StoreRaw(room.lengthAddress, nextLength, IrTy.Int))
+
+    var slowInstrs = List<IrInstr>()
+    slowInstrs.push(IrInstr.Call(none, site.callee, site.arguments))
+
+    var joinInstrs = List<IrInstr>()
+    appendUnitResult(site.destination, joinInstrs)
+    for (instruction in split.remainder) {
+        joinInstrs.push(instruction)
+    }
+
+    block.instrs = split.prefix
+    for (instruction in guard) {
+        block.instrs.push(instruction)
+    }
+    block.term = IrTerm.BranchIf(hasRoom, fastBlockId, slowBlockId)
+    let fastBlock = IrBlock(fastBlockId, fastInstrs, IrTerm.Branch(joinBlockId))
+    let slowBlock = IrBlock(slowBlockId, slowInstrs, IrTerm.Branch(joinBlockId))
+    let joinBlock = IrBlock(joinBlockId, joinInstrs, split.terminator)
+    state.appended.push(fastBlock)
+    state.appended.push(slowBlock)
+    state.appended.push(joinBlock)
+    joinBlock
 }
 
 /// A managed read takes the fast arm when the list already stores managed
@@ -843,6 +1253,8 @@ fn expandListGet(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intr
     let split = splitBlock(block, instructionIndex)
     if (site.variant == "managed") {
         expandManagedListGet(func, block, split, site, state)
+    } else if (trustedRawList(state, site)) {
+        expandTrustedRawListGet(func, block, split, site, state)
     } else {
         expandScalarListGet(func, block, split, site, state)
     }
@@ -985,6 +1397,8 @@ fn expandListSet(func: IrFunc, block: IrBlock, instructionIndex: int, site: Intr
     let split = splitBlock(block, instructionIndex)
     if (site.variant == "managed") {
         expandManagedListSet(block, split, site, state)
+    } else if (trustedRawList(state, site)) {
+        expandTrustedRawListSet(block, split, site, state)
     } else {
         expandScalarListSet(block, split, site, state)
     }
@@ -1128,6 +1542,8 @@ fn expandListPush(func: IrFunc, block: IrBlock, instructionIndex: int, site: Int
     let split = splitBlock(block, instructionIndex)
     if (site.variant == "managed") {
         expandManagedListPush(block, split, site, state)
+    } else if (trustedRawList(state, site)) {
+        expandTrustedRawListPush(block, split, site, state)
     } else {
         expandScalarListPush(block, split, site, state)
     }
@@ -1832,6 +2248,9 @@ fn expandFunc(irModule: IrModule, func: IrFunc, options: IntrinsicOptions, alloc
         return false
     }
     let state = ExpansionState(maxTempId(func) + 1, len(func.blocks))
+    if (options.trustedRaw) {
+        state.rawKinds = rawListTempKinds(irModule, func)
+    }
     var changed = false
     var blockIndex = 0
     while (blockIndex < len(func.blocks)) {
