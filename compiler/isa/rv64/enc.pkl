@@ -1,0 +1,561 @@
+module compiler.isa.rv64.enc
+
+import { Reloc } from compiler.backend.arch
+
+/// The RISC-V 64-bit instruction encoder.
+///
+/// This is the riscv64 counterpart of `compiler.isa.a64.enc`: a byte buffer
+/// that writes little-endian 32-bit instructions and records the relocation
+/// shapes the freestanding image needs. The deliverable has no assembler and
+/// no toolchain on either side, so every instruction is emitted here.
+///
+/// BASE ISA. RV64I plus M, F, D and A. The encoder never emits a compressed
+/// instruction, so every instruction is four bytes, `e_flags` stays zero and
+/// the linker may patch any word by offset.
+///
+/// RELOCATIONS. A call is `auipc ra, %pcrel_hi(sym)` followed by
+/// `jalr ra, ra, %pcrel_lo(sym)`; one `REL_RV_CALL` record names the pair and
+/// the linker fills both immediates. A symbol address is the same pair with a
+/// data register instead of `ra`, recorded as `REL_RV_HI20` plus
+/// `REL_RV_LO12`. Both pairs are PC-relative, so they stay valid at whatever
+/// base the loader picks; no absolute address lands in executable text.
+/// `REL_ABS64` remains for data slots and tests.
+///
+/// BRANCHES. A local unconditional branch is a `jal` with a placeholder. A
+/// conditional branch is an inverted `b<cond>` that skips one word followed by
+/// that `jal`, because the `b<cond>` reach is only plus or minus 4 KiB while
+/// the `jal` reach is plus or minus 1 MiB. Only the `jal` needs patching, so
+/// every fixup has one shape. `patchJal` reports an out-of-range target
+/// instead of wrapping the immediate.
+
+/// Register names. The numeric index is the one the encoding carries.
+const ZERO: int = 0
+const RA: int = 1
+const SP: int = 2
+const GP: int = 3
+const TP: int = 4
+const T0: int = 5
+const T1: int = 6
+const T2: int = 7
+const S0: int = 8
+const S1: int = 9
+const A0: int = 10
+const A1: int = 11
+const A2: int = 12
+const A3: int = 13
+const A4: int = 14
+const A5: int = 15
+const A6: int = 16
+const A7: int = 17
+const S2: int = 18
+const S3: int = 19
+const S4: int = 20
+const S5: int = 21
+const S6: int = 22
+const S7: int = 23
+const S8: int = 24
+const S9: int = 25
+const S10: int = 26
+const S11: int = 27
+const T3: int = 28
+const T4: int = 29
+const T5: int = 30
+const T6: int = 31
+
+/// Branch function codes.
+const BC_EQ: int = 0
+const BC_NE: int = 1
+const BC_LT: int = 4
+const BC_GE: int = 5
+const BC_LTU: int = 6
+const BC_GEU: int = 7
+
+/// Rounding modes. Only the two the backend uses are named.
+const RM_RNE: int = 0
+const RM_RTZ: int = 1
+
+/// Relocation kinds in an `ObjOut`. Kind 1 is the absolute-64 field shared
+/// with the other backends; the rest are riscv64 pairs. `compiler.link.elf`
+/// maps them to ELF relocation types at the object boundary.
+const REL_ABS64: int = 1
+const REL_RV_CALL: int = 10
+const REL_RV_HI20: int = 11
+const REL_RV_LO12: int = 12
+
+/// R-type word.
+fn rvR(funct7: int, rs2: int, rs1: int, funct3: int, rd: int, opcode: int) -> int {
+    ((funct7 & 0x7F) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15)
+        | ((funct3 & 7) << 12) | ((rd & 31) << 7) | (opcode & 0x7F)
+}
+
+/// I-type word. `imm` is the low twelve bits.
+fn rvI(imm: int, rs1: int, funct3: int, rd: int, opcode: int) -> int {
+    ((imm & 0xFFF) << 20) | ((rs1 & 31) << 15) | ((funct3 & 7) << 12)
+        | ((rd & 31) << 7) | (opcode & 0x7F)
+}
+
+/// S-type word.
+fn rvS(imm: int, rs2: int, rs1: int, funct3: int, opcode: int) -> int {
+    (((imm >> 5) & 0x7F) << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15)
+        | ((funct3 & 7) << 12) | ((imm & 0x1F) << 7) | (opcode & 0x7F)
+}
+
+/// B-type word. `imm` is a byte offset and must be even.
+fn rvB(imm: int, rs2: int, rs1: int, funct3: int) -> int {
+    let i = imm & 0x1FFF
+    (((i >> 12) & 1) << 31) | (((i >> 5) & 0x3F) << 25) | ((rs2 & 31) << 20)
+        | ((rs1 & 31) << 15) | ((funct3 & 7) << 12) | (((i >> 1) & 0xF) << 8)
+        | (((i >> 11) & 1) << 7) | 0x63
+}
+
+/// U-type word.
+fn rvU(imm: int, rd: int, opcode: int) -> int {
+    ((imm & 0xFFFFF) << 12) | ((rd & 31) << 7) | (opcode & 0x7F)
+}
+
+/// J-type word. `imm` is a byte offset and must be even.
+fn rvJ(imm: int, rd: int) -> int {
+    let i = imm & 0x1FFFFF
+    (((i >> 20) & 1) << 31) | (((i >> 1) & 0x3FF) << 21) | (((i >> 11) & 1) << 20)
+        | (((i >> 12) & 0xFF) << 12) | ((rd & 31) << 7) | 0x6F
+}
+
+class Rv64Buf {
+    var bytes: List<int>
+    var relocs: List<Reloc>
+
+    constructor() {
+        this.bytes = [0]
+        this.bytes.pop()
+        this.relocs = List<Reloc>()
+    }
+
+    fn size() -> int {
+        len(this.bytes)
+    }
+
+    fn u8(b: int) {
+        this.bytes.push(b & 0xFF)
+    }
+
+    fn word(w: int) {
+        this.u8(w)
+        this.u8(w >> 8)
+        this.u8(w >> 16)
+        this.u8(w >> 24)
+    }
+
+    fn wordAt(off: int) -> int {
+        this.bytes[off] | (this.bytes[off + 1] << 8) | (this.bytes[off + 2] << 16) | (this.bytes[off + 3] << 24)
+    }
+
+    fn setWord(off: int, w: int) {
+        this.bytes[off] = w & 0xFF
+        this.bytes[off + 1] = (w >> 8) & 0xFF
+        this.bytes[off + 2] = (w >> 16) & 0xFF
+        this.bytes[off + 3] = (w >> 24) & 0xFF
+    }
+
+    /// An eight-byte absolute address, filled by the linker.
+    fn abs64(sym: string) {
+        let off = this.size()
+        var i = 0
+        while (i < 8) {
+            this.u8(0)
+            i = i + 1
+        }
+        this.relocs.push(Reloc(off, sym, REL_ABS64))
+    }
+
+    /// `auipc ra, hi20(sym)`; `jalr ra, ra, lo12(sym)`. The linker fills both
+    /// immediates from one `REL_RV_CALL`.
+    fn callSym(sym: string) {
+        let off = this.size()
+        this.word(rvU(0, RA, 0x17))
+        this.word(rvI(0, RA, 0, RA, 0x67))
+        this.relocs.push(Reloc(off, sym, REL_RV_CALL))
+    }
+
+    /// `auipc rd, hi20(sym)`; `addi rd, rd, lo12(sym)`. The linker fills the
+    /// two immediates from the matching `REL_RV_HI20` and `REL_RV_LO12`.
+    fn loadAddr(rd: int, sym: string) {
+        let off = this.size()
+        this.word(rvU(0, rd, 0x17))
+        this.relocs.push(Reloc(off, sym, REL_RV_HI20))
+        this.word(rvI(0, rd, 0, rd, 0x13))
+        this.relocs.push(Reloc(off + 4, sym, REL_RV_LO12))
+    }
+
+    // ---- immediate and register moves ----
+
+    /// `addi rd, x0, imm`.
+    fn li12(rd: int, imm: int) {
+        this.word(rvI(imm, ZERO, 0, rd, 0x13))
+    }
+
+    /// Materialise a 64-bit constant in `rd`.
+    ///
+    /// The low thirty-two bits are built with `lui` plus `addiw`, which yields
+    /// the sign extension of that half. When the requested value is not that
+    /// sign extension the low half is zero-extended and the high half is
+    /// built the same way and shifted into place. A scratch register
+    /// (`t0`/`t1`, never `rd` itself) holds the high half.
+    fn li(rd: int, v: int) {
+        if (v == 0) {
+            this.li12(rd, 0)
+            return
+        }
+        if (v >= 0 - 2048 && v <= 2047) {
+            this.li12(rd, v)
+            return
+        }
+        let low32 = (v << 32) >> 32
+        let lo = (low32 << 52) >> 52
+        let hi = ((low32 - lo) >> 12) & 0xFFFFF
+        this.word(rvU(hi, rd, 0x37))
+        this.word(rvI(lo, rd, 0, rd, 0x1B))
+        if (v != low32) {
+            this.slli(rd, rd, 32)
+            this.srli(rd, rd, 32)
+            let high = (v >> 32) & 0xFFFFFFFF
+            if (high != 0) {
+                let scratch = if (rd == T0) { T1 } else { T0 }
+                let highSigned = (high << 32) >> 32
+                let hiLo = (highSigned << 52) >> 52
+                let hiHi = ((highSigned - hiLo) >> 12) & 0xFFFFF
+                this.word(rvU(hiHi, scratch, 0x37))
+                this.word(rvI(hiLo, scratch, 0, scratch, 0x1B))
+                this.slli(scratch, scratch, 32)
+                this.or(rd, rd, scratch)
+            }
+        }
+    }
+
+    /// `addi rd, rs, 0`.
+    fn mv(rd: int, rs: int) {
+        this.word(rvI(0, rs, 0, rd, 0x13))
+    }
+
+    /// `addiw rd, rs, 0`: the low thirty-two bits of `rs`, sign extended.
+    fn sextw(rd: int, rs: int) {
+        this.word(rvI(0, rs, 0, rd, 0x1B))
+    }
+
+    /// The low thirty-two bits of `rs`, zero extended.
+    fn zextw(rd: int, rs: int) {
+        this.slli(rd, rs, 32)
+        this.srli(rd, rd, 32)
+    }
+
+    /// `andi rd, rs, 255`.
+    fn zextb(rd: int, rs: int) {
+        this.word(rvI(255, rs, 7, rd, 0x13))
+    }
+
+    // ---- integer arithmetic ----
+
+    fn addi(rd: int, rs: int, imm: int) {
+        this.word(rvI(imm, rs, 0, rd, 0x13))
+    }
+
+    fn addiw(rd: int, rs: int, imm: int) {
+        this.word(rvI(imm, rs, 0, rd, 0x1B))
+    }
+
+    fn add(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 0, rd, 0x33))
+    }
+
+    fn sub(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x20, rs2, rs1, 0, rd, 0x33))
+    }
+
+    fn and(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 7, rd, 0x33))
+    }
+
+    fn or(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 6, rd, 0x33))
+    }
+
+    fn xor(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 4, rd, 0x33))
+    }
+
+    fn slli(rd: int, rs: int, sh: int) {
+        this.word(rvI(sh & 0x3F, rs, 1, rd, 0x13))
+    }
+
+    fn srli(rd: int, rs: int, sh: int) {
+        this.word(rvI(sh & 0x3F, rs, 5, rd, 0x13))
+    }
+
+    fn srai(rd: int, rs: int, sh: int) {
+        this.word(rvI(0x400 | (sh & 0x3F), rs, 5, rd, 0x13))
+    }
+
+    fn sll(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 1, rd, 0x33))
+    }
+
+    fn srl(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 5, rd, 0x33))
+    }
+
+    fn sra(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x20, rs2, rs1, 5, rd, 0x33))
+    }
+
+    fn slt(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 2, rd, 0x33))
+    }
+
+    fn sltu(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0, rs2, rs1, 3, rd, 0x33))
+    }
+
+    fn seqz(rd: int, rs: int) {
+        this.word(rvI(1, rs, 3, rd, 0x13))
+    }
+
+    fn snez(rd: int, rs: int) {
+        this.sltu(rd, ZERO, rs)
+    }
+
+    fn neg(rd: int, rs: int) {
+        this.sub(rd, ZERO, rs)
+    }
+
+    fn not(rd: int, rs: int) {
+        this.word(rvI(0xFFF, rs, 4, rd, 0x13))
+    }
+
+    fn mul(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(1, rs2, rs1, 0, rd, 0x33))
+    }
+
+    /// High 64 bits of the unsigned product.
+    fn mulhu(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(1, rs2, rs1, 3, rd, 0x33))
+    }
+
+    fn div(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(1, rs2, rs1, 4, rd, 0x33))
+    }
+
+    fn divu(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(1, rs2, rs1, 5, rd, 0x33))
+    }
+
+    fn rem(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(1, rs2, rs1, 6, rd, 0x33))
+    }
+
+    fn remu(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(1, rs2, rs1, 7, rd, 0x33))
+    }
+
+    // ---- loads and stores ----
+
+    fn lb(rd: int, rs: int, off: int) {
+        this.word(rvI(off, rs, 0, rd, 0x03))
+    }
+
+    fn lbu(rd: int, rs: int, off: int) {
+        this.word(rvI(off, rs, 4, rd, 0x03))
+    }
+
+    fn lw(rd: int, rs: int, off: int) {
+        this.word(rvI(off, rs, 2, rd, 0x03))
+    }
+
+    fn lwu(rd: int, rs: int, off: int) {
+        this.word(rvI(off, rs, 6, rd, 0x03))
+    }
+
+    fn ld(rd: int, rs: int, off: int) {
+        this.word(rvI(off, rs, 3, rd, 0x03))
+    }
+
+    fn sb(rs2: int, rs1: int, off: int) {
+        this.word(rvS(off, rs2, rs1, 0, 0x23))
+    }
+
+    fn sw(rs2: int, rs1: int, off: int) {
+        this.word(rvS(off, rs2, rs1, 2, 0x23))
+    }
+
+    fn sd(rs2: int, rs1: int, off: int) {
+        this.word(rvS(off, rs2, rs1, 3, 0x23))
+    }
+
+    fn fld(rd: int, rs: int, off: int) {
+        this.word(rvI(off, rs, 3, rd, 0x07))
+    }
+
+    fn fsd(rs2: int, rs1: int, off: int) {
+        this.word(rvS(off, rs2, rs1, 3, 0x27))
+    }
+
+    // ---- branches and jumps ----
+
+    /// `b<cond> rs1, rs2, +imm`.
+    fn bcond(cond: int, rs1: int, rs2: int, imm: int) {
+        this.word(rvB(imm, rs2, rs1, cond))
+    }
+
+    /// A `jal` placeholder. Returns its byte offset for `patchJal`.
+    fn jal(rd: int) -> int {
+        let off = this.size()
+        this.word(rvJ(0, rd))
+        off
+    }
+
+    /// `b<cond> rs1, rs2, +8`: skip the `jal` that follows.
+    fn bcondSkip(cond: int, rs1: int, rs2: int) {
+        this.bcond(cond, rs1, rs2, 8)
+    }
+
+    /// Patch the `jal` at `at` to `target`. Returns false when the delta is
+    /// odd or does not fit the signed 21-bit word offset.
+    fn patchJal(at: int, target: int) -> bool {
+        let d = target - at
+        if ((d % 2) != 0) {
+            return false
+        }
+        if (d < (0 - 0x100000) || d > 0xFFFFE) {
+            return false
+        }
+        this.setWord(at, (this.wordAt(at) & 0xFFF) | rvJ(d, 0))
+        true
+    }
+
+    /// `jalr rd, rs, imm`, with the low immediate.
+    fn jalr(rd: int, rs: int, imm: int) {
+        this.word(rvI(imm, rs, 0, rd, 0x67))
+    }
+
+    /// `ret`: `jalr x0, ra, 0`.
+    fn ret() {
+        this.jalr(ZERO, RA, 0)
+    }
+
+    /// `ecall`.
+    fn ecall() {
+        this.word(0x00000073)
+    }
+
+    /// `ebreak`.
+    fn ebreak() {
+        this.word(0x00100073)
+    }
+
+    fn fence() {
+        this.word(0x0FF0000F)
+    }
+
+    // ---- floating point ----
+
+    fn fadd(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x01, rs2, rs1, RM_RNE, rd, 0x53))
+    }
+
+    fn fsub(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x05, rs2, rs1, RM_RNE, rd, 0x53))
+    }
+
+    fn fmul(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x09, rs2, rs1, RM_RNE, rd, 0x53))
+    }
+
+    fn fdiv(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x0D, rs2, rs1, RM_RNE, rd, 0x53))
+    }
+
+    /// `fmadd.d rd, rs1, rs2, rs3` = `rs1 * rs2 + rs3`.
+    fn fmadd(rd: int, rs1: int, rs2: int, rs3: int) {
+        this.word(((rs3 & 31) << 27) | (0 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15)
+            | (RM_RNE << 12) | ((rd & 31) << 7) | 0x43)
+    }
+
+    /// `fmsub.d rd, rs1, rs2, rs3` = `rs1 * rs2 - rs3`.
+    fn fmsub(rd: int, rs1: int, rs2: int, rs3: int) {
+        this.word(((rs3 & 31) << 27) | (0 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15)
+            | (RM_RNE << 12) | ((rd & 31) << 7) | 0x47)
+    }
+
+    /// `fsgnj.d rd, rs, rs`: a register copy.
+    fn fmvDD(rd: int, rs: int) {
+        this.word(rvR(0x11, rs, rs, 0, rd, 0x53))
+    }
+
+    /// `fsgnjn.d rd, rs, rs`: negate.
+    fn fneg(rd: int, rs: int) {
+        this.word(rvR(0x11, rs, rs, 1, rd, 0x53))
+    }
+
+    /// `fsgnjx.d rd, rs, rs`: absolute value.
+    fn fabs(rd: int, rs: int) {
+        this.word(rvR(0x11, rs, rs, 2, rd, 0x53))
+    }
+
+    /// `fmv.x.d rd, rs`: the double's bit pattern in an integer register.
+    fn fmvXD(rd: int, rs: int) {
+        this.word(rvR(0x71, 0, rs, 0, rd, 0x53))
+    }
+
+    /// `fmv.d.x rd, rs`: the integer bit pattern as a double.
+    fn fmvDX(rd: int, rs: int) {
+        this.word(rvR(0x79, 0, rs, 0, rd, 0x53))
+    }
+
+    /// `feq.d rd, rs1, rs2`: 1 when equal and ordered.
+    fn feq(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x51, rs2, rs1, 2, rd, 0x53))
+    }
+
+    /// `flt.d rd, rs1, rs2`: 1 when `rs1 < rs2` and ordered.
+    fn flt(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x51, rs2, rs1, 1, rd, 0x53))
+    }
+
+    /// `fle.d rd, rs1, rs2`: 1 when `rs1 <= rs2` and ordered.
+    fn fle(rd: int, rs1: int, rs2: int) {
+        this.word(rvR(0x51, rs2, rs1, 0, rd, 0x53))
+    }
+
+    /// `fcvt.l.d rd, rs, rtz`: double to signed 64-bit, truncating.
+    fn fcvtLD(rd: int, rs: int) {
+        this.word(rvR(0x61, 0, rs, RM_RTZ, rd, 0x53))
+    }
+
+    /// `fcvt.d.l rd, rs, rtz`: signed 64-bit to double.
+    fn fcvtDL(rd: int, rs: int) {
+        this.word(rvR(0x69, 0, rs, RM_RTZ, rd, 0x53))
+    }
+
+    /// `fcvt.d.w rd, rs`: signed 32-bit to double.
+    fn fcvtDW(rd: int, rs: int) {
+        this.word(rvR(0x69, 0, rs, RM_RNE, rd, 0x53))
+    }
+
+    // ---- atomics ----
+
+    /// `lr.d.aq rd, (rs)`: load-reserved with acquire ordering. The A field
+    /// extension encodes as `funct5 << 2 | aq << 1 | rl`, so the full funct7
+    /// for `lr.d.aq` is 0x0A.
+    fn lrD(rd: int, rs: int) {
+        this.word(rvR(0x0A, 0, rs, 3, rd, 0x2F))
+    }
+
+    /// `sc.d.rl rd, rs2, (rs1)`: store-conditional with release ordering.
+    /// `rd` receives zero on success.
+    fn scD(rd: int, rs2: int, rs1: int) {
+        this.word(rvR(0x0D, rs2, rs1, 3, rd, 0x2F))
+    }
+
+    /// `amoswap.d.aqrl rd, rs2, (rs1)`.
+    fn amoswapD(rd: int, rs2: int, rs1: int) {
+        this.word(rvR(0x07, rs2, rs1, 3, rd, 0x2F))
+    }
+}
