@@ -3,7 +3,7 @@ module compiler.link.elfso
 import { IrExport } from compiler.midend.ir
 import { branchInRange } from compiler.isa.a64.enc
 import { SEC_TEXT, SEC_RELA_TEXT, SEC_RDATA, SEC_DATA, SEC_SYMTAB, SEC_STRTAB, SEC_COUNT, appendBytes, padTo, setU16, setU32, setU64, pushU32, pushU64, pushU8, pushU16 } from compiler.link.elf
-import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, shSize, strAt, alignUp, inRange, rel32Fits, sectionOk, symValueOk, hasUnresolved, joinNames, writePhdr, maxInt, x64Arch, arm64Arch, checkArm64PicPairs, patchArm64Adrp, patchArm64AddLo12, ElfImport, parseElfImport, archHasStub, pushName, pltStubX64, pltStubArm64, arm64PageInRange, placeBytes, padLen, elfHash, pushDyn } from compiler.link.elflink
+import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, shSize, strAt, alignUp, inRange, rel32Fits, sectionOk, symValueOk, hasUnresolved, joinNames, writePhdr, maxInt, x64Arch, arm64Arch, riscv64Arch, checkArm64PicPairs, patchArm64Adrp, patchArm64AddLo12, patchRiscvHi20, patchRiscvLo12, patchRiscvCall, ElfImport, parseElfImport, archHasStub, pushName, pltStubX64, pltStubArm64, pltStubRiscv64, riscvPcrelInRange, arm64PageInRange, placeBytes, padLen, elfHash, pushDyn } from compiler.link.elflink
 
 /// Link one `compiler.link.elf` relocatable object into a self-contained ELF
 /// shared object (`ET_DYN`).
@@ -183,6 +183,28 @@ fn initThunkArm64() -> List<int> {
     b
 }
 
+/// The riscv64 form. `auipc`/`jalr` pairs carry the three calls; `ra` is
+/// saved because `jalr` overwrites it. `beqz a0` skips the setup call when
+/// `pickle_library_begin` reports the module was already initialized. Call
+/// displacements are patched at offsets 8, 16 and 28.
+fn initThunkRiscv64() -> List<int> {
+    var b = List<int>()
+    pushU32(b, 0xFF010113) // addi sp, sp, -16
+    pushU32(b, 0x00113423) // sd ra, 8(sp)
+    pushU32(b, 0x00000097) // auipc ra, 0        (pickle_runtime_init)
+    pushU32(b, 0x000080E7) // jalr ra, ra, 0
+    pushU32(b, 0x00000097) // auipc ra, 0        (pickle_library_begin)
+    pushU32(b, 0x000080E7) // jalr ra, ra, 0
+    pushU32(b, 0x00050463) // beqz a0, 8         (skip setup when already begun)
+    pushU32(b, 0x00000097) // auipc ra, 0        (pkl_library_setup)
+    pushU32(b, 0x000080E7) // jalr ra, ra, 0
+    pushU32(b, 0x00000513) // addi a0, zero, 0
+    pushU32(b, 0x00813083) // ld ra, 8(sp)
+    pushU32(b, 0x01010113) // addi sp, sp, 16
+    pushU32(b, 0x00008067) // jalr zero, ra, 0
+    b
+}
+
 fn symIndex(syms: List<LinkSym>, name: string) -> int {
     var i = 0
     while (i < len(syms)) {
@@ -292,6 +314,8 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     var prefix = List<int>()
     if (arch.arm64) {
         appendBytes(prefix, initThunkArm64())
+    } else if (arch.riscv64) {
+        appendBytes(prefix, initThunkRiscv64())
     } else {
         appendBytes(prefix, initThunkX64())
     }
@@ -411,6 +435,11 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
                 return LinkOut(List<int>(), "GOT slot is out of range of its PLT stub", List<string>())
             }
             appendBytes(plt, pltStubArm64(sa, ga))
+        } else if (arch.riscv64) {
+            if (!riscvPcrelInRange(sa, ga)) {
+                return LinkOut(List<int>(), "GOT slot is out of range of its PLT stub", List<string>())
+            }
+            appendBytes(plt, pltStubRiscv64(sa, ga))
         } else {
             let disp = ga - (sa + 6)
             if (!rel32Fits(disp)) {
@@ -423,6 +452,8 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
         var jt = 7 // R_X86_64_JUMP_SLOT
         if (arch.arm64) {
             jt = 1026 // R_AARCH64_JUMP_SLOT
+        } else if (arch.riscv64) {
+            jt = 5 // R_RISCV_JUMP_SLOT
         }
         pushU64(rela, ((pi + 1 + nsyms) << 32) | jt)
         pushU64(rela, 0)
@@ -516,6 +547,20 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
                 return LinkOut(List<int>(), "library init branch is out of range", List<string>())
             }
             wrU32(prefix, at, 0x94000000 | (((targets[pi] - pc) >> 2) & 0x3FFFFFF))
+            pi = pi + 1
+        }
+    } else if (arch.riscv64) {
+        let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
+        let sites = [8, 16, 28]
+        var pi = 0
+        while (pi < 3) {
+            let at = sites[pi]
+            if (!inRange(len(prefix), at, 8)) {
+                return LinkOut(List<int>(), "library init call runs past the thunk", List<string>())
+            }
+            if (!patchRiscvCall(prefix, at, targets[pi] - (thunkAddr + at))) {
+                return LinkOut(List<int>(), "library init call is out of range", List<string>())
+            }
             pi = pi + 1
         }
     } else {
@@ -740,6 +785,31 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
             } else {
                 return LinkOut(List<int>(), "unsupported ARM64 relocation type " + str(typ), List<string>())
             }
+        } else if (arch.riscv64) {
+            if (typ == 2) {
+                return LinkOut(List<int>(), "absolute relocation in .text is not allowed in a shared object", List<string>())
+            } else if (typ == 19) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 8)) {
+                    return LinkOut(List<int>(), "call relocation runs past .text", List<string>())
+                }
+                if (!patchRiscvCall(text, field, s + addend - p)) {
+                    return LinkOut(List<int>(), "call relocation is out of range", List<string>())
+                }
+            } else if (typ == 23) {
+                if ((off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "auipc relocation runs past .text", List<string>())
+                }
+                if (!patchRiscvHi20(text, field, s + addend - p)) {
+                    return LinkOut(List<int>(), "auipc relocation is out of range", List<string>())
+                }
+            } else if (typ == 24) {
+                if (off < 4 || (off & 3) != 0 || !inRange(textSize, off, 4)) {
+                    return LinkOut(List<int>(), "lo12 relocation runs past .text", List<string>())
+                }
+                patchRiscvLo12(text, field, s + addend - (p - 4))
+            } else {
+                return LinkOut(List<int>(), "unsupported riscv64 relocation type " + str(typ), List<string>())
+            }
         } else if (typ == 1) {
             return LinkOut(List<int>(), "absolute relocation in .text is not allowed in a shared object", List<string>())
         } else if (typ == 2) {
@@ -813,4 +883,8 @@ fn linkElfSo(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut
 
 fn linkElfSoArm64(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
     return linkElfSoArch(obj, arm64Arch(), exports, soname)
+}
+
+fn linkElfSoRiscv64(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
+    return linkElfSoArch(obj, riscv64Arch(), exports, soname)
 }

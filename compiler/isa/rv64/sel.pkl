@@ -1,0 +1,1344 @@
+module compiler.isa.rv64.sel
+
+import { Diagnostic, DiagnosticSink, Span } from compiler.support.diag
+import { Callee, IrBlock, IrExport, IrFunc, IrModule, IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, irTyStr } from compiler.midend.ir
+import { optimizeModule, gvnOptimizeModule, rangeOptimizeModule } from compiler.midend.irop
+import { ObjFunc, ObjOut, Reloc, ENTRY_SYMBOL, LIB_SETUP_SYMBOL, isManaged, tyWidth, isFloatTy, isCmp, funcSymbolOf, IrFuncSig, irFuncSigs, computePollFree, moduleCallsSpawn, SHADOW_HEADER_BYTES, CELL_BYTES, f64ToBits, alignK } from compiler.backend.arch
+import { constTy, callRet, defTy, inferTypes } from compiler.midend.types
+import { computeMayGC } from compiler.midend.effects
+import { mirVerifyEnabled, verifyOrReport } from compiler.midend.verify
+import { readIntrinsicOptions, expandIntrinsicCallsWith } from compiler.midend.intrinsics
+import { planRoots, assignHomes, shadowHeader } from compiler.backend.roots
+import { rv64AllocDesc, rv64ArgLocs, rv64AlignUp, rv64FloatReg } from compiler.isa.rv64.desc
+import { Rv64Buf, ZERO, RA, SP, T0, T1, T2, S0, A0, A1, FA0, FA1, FA2, BC_EQ, BC_NE } from compiler.isa.rv64.enc
+
+/// The riscv64 selector.
+///
+/// This is the correct-first lowering: every temporary and slot lives in its
+/// frame home, and every call goes to the runtime body. There are no inline
+/// fast paths and no register allocator yet. The frame plan, the shadow frame
+/// layout and the calling convention are the same ones the AArch64 selector
+/// uses, so a later fast-path phase can be added without changing the ABI.
+///
+/// FRAME LAYOUT. `s0` is the frame pointer and sits at `entry_sp - 16`:
+/// `[s0 + 0]` holds the caller's `s0`, `[s0 + 8]` holds `ra`, and incoming
+/// stack arguments start at `[s0 + 16]`. `sp` is `s0 - totalK`, so home `k`
+/// is at `[s0 - k]` and outgoing stack arguments are stored below `sp`.
+///
+/// SHADOW FRAMES. The layout is the one `runtime/gc/abi_shadow.pkl` reads:
+/// word 0 is the previous-frame link written by `pickle_shadow_push`, word 1
+/// is `(TAG << 56) | (totalK << 32) | ncells`, and the cells follow. Managed
+/// slots and temps get a cell; every other home sits below the shadow frame.
+class Rv64Plan {
+    var ncells: int
+    var shadowBytes: int
+    var totalK: int
+    var shadowed: bool
+    var slotCell: List<int>
+    var slotK: List<int>
+    var tempCell: Map<int, int>
+    var tempK: Map<int, int>
+    var types: Map<int, IrTy>
+    var constVals: Map<int, int>
+
+    constructor(
+        ncells: int,
+        shadowBytes: int,
+        totalK: int,
+        shadowed: bool,
+        slotCell: List<int>,
+        slotK: List<int>,
+        tempCell: Map<int, int>,
+        tempK: Map<int, int>,
+        types: Map<int, IrTy>,
+        constVals: Map<int, int>
+    ) {
+        this.ncells = ncells
+        this.shadowBytes = shadowBytes
+        this.totalK = totalK
+        this.shadowed = shadowed
+        this.slotCell = slotCell
+        this.slotK = slotK
+        this.tempCell = tempCell
+        this.tempK = tempK
+        this.types = types
+        this.constVals = constVals
+    }
+
+    fn slotHome(s: int) -> int? {
+        if (s < len(this.slotCell) && this.slotCell[s] >= 0) {
+            return this.shadowBytes - SHADOW_HEADER_BYTES - CELL_BYTES * this.slotCell[s]
+        }
+        if (s < len(this.slotK) && this.slotK[s] >= 1) {
+            return this.slotK[s]
+        }
+        none
+    }
+
+    fn tempHome(t: int) -> int? {
+        if (this.tempCell.has(t)) {
+            return this.shadowBytes - SHADOW_HEADER_BYTES - CELL_BYTES * this.tempCell[t]
+        }
+        if (this.tempK.has(t)) {
+            return this.tempK[t]
+        }
+        none
+    }
+}
+
+/// Assign every slot and temp a home. Managed values go into shadow cells;
+/// everything else gets an eight-byte frame slot below the shadow frame. The
+/// type walk is the one `x64.analyze` and `a64Analyze` use.
+fn rv64Analyze(m: IrModule, fun: IrFunc, mayGC: Map<string, bool>, pollLoopHeaders: bool) -> Rv64Plan {
+    var types: Map<int, IrTy> = inferTypes(m, fun)
+    var constVals: Map<int, int> = {0: 0}
+    constVals.remove(0)
+    var allTemps: List<int> = []
+    for (blk in fun.blocks) {
+        for (ins in blk.instrs) {
+            match (ins) {
+                case IrInstr.Const(d, cst) -> {
+                    types[d] = constTy(cst)
+                    match (cst) {
+                        case IrConst.Int(v) -> constVals[d] = v
+                        case _ -> {}
+                    }
+                    allTemps.push(d)
+                }
+                case IrInstr.UnOp(d, op, v) -> {
+                    if (op == IrUnOp.Not) {
+                        types[d] = IrTy.Bool
+                    } else {
+                        types[d] = defTy(types, v)
+                    }
+                    allTemps.push(d)
+                }
+                case IrInstr.BinOp(d, op, a, b) -> {
+                    if (isCmp(op)) {
+                        types[d] = IrTy.Bool
+                    } else {
+                        types[d] = defTy(types, a)
+                    }
+                    allTemps.push(d)
+                }
+                case IrInstr.Copy(d, v) -> {
+                    types[d] = defTy(types, v)
+                    allTemps.push(d)
+                }
+                case IrInstr.Itof(d, v) -> {
+                    types[d] = IrTy.Float
+                    allTemps.push(d)
+                }
+                case IrInstr.Ftoi(d, v) -> {
+                    types[d] = IrTy.Int
+                    allTemps.push(d)
+                }
+                case IrInstr.Chartoi(d, v) -> {
+                    types[d] = IrTy.Int
+                    allTemps.push(d)
+                }
+                case IrInstr.Itochar(d, v) -> {
+                    types[d] = IrTy.Char
+                    allTemps.push(d)
+                }
+                case IrInstr.LoadSlot(d, s) -> {
+                    types[d] = fun.slots[s]
+                    allTemps.push(d)
+                }
+                case IrInstr.StoreSlot(s, v) -> {}
+                case IrInstr.LocalAddr(d, s) -> {
+                    types[d] = IrTy.Int
+                    allTemps.push(d)
+                }
+                case IrInstr.LoadRaw(d, addr, ty) -> {
+                    types[d] = ty
+                    allTemps.push(d)
+                }
+                case IrInstr.StoreRaw(addr, v, ty) -> {}
+                case IrInstr.GlobalAddr(d, id) -> {
+                    types[d] = IrTy.Int
+                    allTemps.push(d)
+                }
+                case IrInstr.LoadGlobal(d, id, ty) -> {
+                    types[d] = ty
+                    allTemps.push(d)
+                }
+                case IrInstr.StoreGlobal(id, v, ty) -> {}
+                case IrInstr.Call(d, callee, args) -> {
+                    match (d) {
+                        case some(dd) -> {
+                            types[dd] = callRet(m, callee)
+                            allTemps.push(dd)
+                        }
+                        case none -> {}
+                    }
+                }
+                case IrInstr.CallInd(d, fnAddr, params, ret, args) -> {
+                    match (d) {
+                        case some(dd) -> {
+                            types[dd] = ret
+                            allTemps.push(dd)
+                        }
+                        case none -> {}
+                    }
+                }
+            }
+        }
+    }
+
+    var cellFreeSlots = {0: false}
+    cellFreeSlots.remove(0)
+    var cellFreeTemps = {0: false}
+    cellFreeTemps.remove(0)
+    let roots = planRoots(m, fun, mayGC, types, allTemps, cellFreeSlots, cellFreeTemps)
+    var skipSlots = {0: false}
+    skipSlots.remove(0)
+    var i = 0
+    while (i < len(fun.slots)) {
+        if (isManaged(fun.slots[i])) {
+            skipSlots[i] = true
+        }
+        i = i + 1
+    }
+    var skipTemps = {0: false}
+    skipTemps.remove(0)
+    for (t in allTemps) {
+        if (isManaged(types[t])) {
+            skipTemps[t] = true
+        }
+    }
+    let homes = assignHomes(fun.slots, types, allTemps, roots.shadowBytes, skipSlots, skipTemps, false)
+    let totalK = rv64AlignUp(homes.used, 16)
+    Rv64Plan(roots.ncells, roots.shadowBytes, totalK, roots.shadowed,
+        roots.slotCell, homes.slotK, roots.tempCell, homes.tempK, types, constVals)
+}
+
+/// One local branch placeholder: the `jal` byte offset and the block id it has
+/// to reach.
+class Rv64Fix {
+    var off: int
+    var target: int
+
+    constructor(off: int, target: int) {
+        this.off = off
+        this.target = target
+    }
+}
+
+class Rv64Emitter {
+    var m: IrModule
+    var calleeSigs: List<IrFuncSig>
+    var fun: IrFunc
+    var diags: DiagnosticSink
+    var abiByteParams: Map<int, bool>
+    var abiEscapedCheck: bool
+    var mayGC: Map<string, bool>
+    var pollFree: Map<string, bool>
+    var plan: Rv64Plan
+    var failed: bool
+    var b: Rv64Buf
+    var fixes: List<Rv64Fix>
+    var starts: Map<int, int>
+    var spawnCapable: bool
+    var loopHeads: Map<int, bool>
+    var loopHeadsComputed: bool
+
+    constructor(m: IrModule, fun: IrFunc, diags: DiagnosticSink, mayGC: Map<string, bool>, pollFree: Map<string, bool>, spawnCapable: bool) {
+        this.m = m
+        this.calleeSigs = List<IrFuncSig>()
+        this.fun = fun
+        this.diags = diags
+        this.abiByteParams = {0: true}
+        this.abiByteParams.remove(0)
+        this.abiEscapedCheck = false
+        this.mayGC = mayGC
+        this.pollFree = pollFree
+        this.spawnCapable = spawnCapable
+        this.plan = rv64Analyze(m, fun, mayGC, spawnCapable && !pollFree.has(fun.symbol))
+        this.failed = false
+        this.b = Rv64Buf()
+        this.fixes = List<Rv64Fix>()
+        this.starts = {0: 0}
+        this.starts.remove(0)
+        this.loopHeads = {0: false}
+        this.loopHeads.remove(0)
+        this.loopHeadsComputed = false
+    }
+
+    fn fail(msg: string) {
+        this.failed = true
+        this.diags.emit(Diagnostic.errorAt(Span(0, 0), "riscv64: " + msg))
+    }
+
+    fn typeOfT(t: int) -> IrTy {
+        this.plan.types[t]
+    }
+
+    fn globalSym(id: int) -> string {
+        this.m.globals[id].symbol
+    }
+
+    fn globalTyOk(ty: IrTy) -> bool {
+        ty == IrTy.Int || ty == IrTy.Bool || ty == IrTy.Char || ty == IrTy.Float
+            || ty == IrTy.Str || ty == IrTy.Ptr
+    }
+
+    fn kOfSlot(s: int) -> int {
+        match (this.plan.slotHome(s)) {
+            case some(k) -> k
+            case none -> {
+                this.fail("unplanned slot " + str(s))
+                0
+            }
+        }
+    }
+
+    fn kOfTemp(t: int) -> int {
+        match (this.plan.tempHome(t)) {
+            case some(k) -> k
+            case none -> {
+                this.fail("unplanned temp " + str(t))
+                0
+            }
+        }
+    }
+
+    /// Byte offset of home `k` from `s0`. Homes grow down from the frame
+    /// pointer, so home `k` is at `s0 - k`.
+    fn frameOff(k: int) -> int {
+        0 - k
+    }
+
+    /// Whether `off` fits the signed twelve-bit immediate of a load or store.
+    fn homeOffFits(w: int, off: int) -> bool {
+        off >= 0 - 2048 && off <= 2047
+    }
+
+    /// reg = address of home `k`.
+    fn frameAddr(reg: int, k: int) {
+        if (k <= 2047) {
+            this.b.addi(reg, S0, 0 - k)
+        } else {
+            // `t2` is the scratch here, not `t0`: callers store a value held
+            // in `t0` through the returned address.
+            this.b.li(T2, k)
+            this.b.sub(reg, S0, T2)
+        }
+    }
+
+    fn loadHome(reg: int, w: int, k: int) {
+        let off = this.frameOff(k)
+        if (this.homeOffFits(w, off)) {
+            if (w == 8) {
+                this.b.lbu(reg, S0, off)
+            } else if (w == 32) {
+                this.b.lwu(reg, S0, off)
+            } else {
+                this.b.ld(reg, S0, off)
+            }
+        } else {
+            this.frameAddr(T1, k)
+            if (w == 8) {
+                this.b.lbu(reg, T1, 0)
+            } else if (w == 32) {
+                this.b.lwu(reg, T1, 0)
+            } else {
+                this.b.ld(reg, T1, 0)
+            }
+        }
+    }
+
+    fn storeHome(k: int, reg: int, w: int) {
+        let off = this.frameOff(k)
+        if (this.homeOffFits(w, off)) {
+            if (w == 8) {
+                this.b.sb(reg, S0, off)
+            } else if (w == 32) {
+                this.b.sw(reg, S0, off)
+            } else {
+                this.b.sd(reg, S0, off)
+            }
+        } else {
+            this.frameAddr(T1, k)
+            if (w == 8) {
+                this.b.sb(reg, T1, 0)
+            } else if (w == 32) {
+                this.b.sw(reg, T1, 0)
+            } else {
+                this.b.sd(reg, T1, 0)
+            }
+        }
+    }
+
+    fn loadHomeFloat(freg: int, k: int) {
+        let off = this.frameOff(k)
+        if (this.homeOffFits(64, off)) {
+            this.b.fld(freg, S0, off)
+        } else {
+            this.frameAddr(T1, k)
+            this.b.fld(freg, T1, 0)
+        }
+    }
+
+    fn storeHomeFloat(k: int, freg: int) {
+        let off = this.frameOff(k)
+        if (this.homeOffFits(64, off)) {
+            this.b.fsd(freg, S0, off)
+        } else {
+            this.frameAddr(T1, k)
+            this.b.fsd(freg, T1, 0)
+        }
+    }
+
+    /// reg = s0 + off, for incoming stack arguments.
+    fn paramAddr(reg: int, off: int) {
+        if (off <= 2047) {
+            this.b.addi(reg, S0, off)
+        } else {
+            this.b.li(T0, off)
+            this.b.add(reg, S0, T0)
+        }
+    }
+
+    fn loadTmp(reg: int, w: int, t: int) {
+        this.loadHome(reg, w, this.kOfTemp(t))
+    }
+
+    fn storeTmp(t: int, reg: int, w: int) {
+        this.storeHome(this.kOfTemp(t), reg, w)
+    }
+
+    fn loadTmpFloat(freg: int, t: int) {
+        this.loadHomeFloat(freg, this.kOfTemp(t))
+    }
+
+    fn storeTmpFloat(t: int, freg: int) {
+        this.storeHomeFloat(this.kOfTemp(t), freg)
+    }
+
+    /// Load the address of `sym` into `reg` with `auipc` plus `addi`.
+    fn lit(reg: int, sym: string) {
+        this.b.loadAddr(reg, sym)
+    }
+
+    fn subSp(k: int) {
+        if (k <= 2047) {
+            this.b.addi(SP, SP, 0 - k)
+        } else {
+            this.b.li(T0, k)
+            this.b.sub(SP, SP, T0)
+        }
+    }
+
+    fn addSp(k: int) {
+        if (k <= 2047) {
+            this.b.addi(SP, SP, k)
+        } else {
+            this.b.li(T0, k)
+            this.b.add(SP, SP, T0)
+        }
+    }
+
+    fn emitB(target: int) {
+        let off = this.b.jal(ZERO)
+        this.fixes.push(Rv64Fix(off, target))
+    }
+
+    /// Branch to `target` when `reg` is not zero: the inverted branch skips the
+    /// `jal`, so only the `jal` needs patching.
+    fn emitCbnz(reg: int, target: int) {
+        this.b.bcondSkip(BC_EQ, reg, ZERO)
+        this.emitB(target)
+    }
+
+    /// Branch to `target` when `reg` is zero.
+    fn emitCbz(reg: int, target: int) {
+        this.b.bcondSkip(BC_NE, reg, ZERO)
+        this.emitB(target)
+    }
+
+    fn patchFixes() {
+        for (fx in this.fixes) {
+            match (this.starts.get(fx.target)) {
+                case some(at) -> {
+                    if (!this.b.patchJal(fx.off, at)) {
+                        this.fail("branch target is out of range")
+                    }
+                }
+                case none -> this.fail("unknown branch target " + str(fx.target))
+            }
+        }
+    }
+
+    fn closesCycle(src: int, dst: int, pos: Map<int, int>) -> bool {
+        var seen = {0: false}
+        seen.remove(0)
+        var work: List<int> = [dst]
+        while (len(work) > 0) {
+            let cur = work.pop()
+            if (cur == src) {
+                return true
+            }
+            if (!seen.has(cur) && pos.has(cur)) {
+                seen[cur] = true
+                match (this.fun.blocks[pos[cur]].term) {
+                    case IrTerm.Branch(target) -> work.push(target)
+                    case IrTerm.BranchIf(_, tn, el) -> {
+                        work.push(tn)
+                        work.push(el)
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        false
+    }
+
+    fn isLoopHeader(id: int) -> bool {
+        if (!this.spawnCapable) {
+            return false
+        }
+        if (this.pollFree.has(this.fun.symbol)) {
+            return false
+        }
+        if (!this.loopHeadsComputed) {
+            var pos = {0: 0}
+            pos.remove(0)
+            var i = 0
+            for (b in this.fun.blocks) {
+                pos[b.id] = i
+                i = i + 1
+            }
+            var reach = {0: false}
+            reach.remove(0)
+            reach[0] = true
+            var work: List<int> = [0]
+            while (len(work) > 0) {
+                let cur = work.pop()
+                if (pos.has(cur)) {
+                    match (this.fun.blocks[pos[cur]].term) {
+                        case IrTerm.Branch(target) -> {
+                            if (!reach.has(target)) {
+                                reach[target] = true
+                                work.push(target)
+                            }
+                        }
+                        case IrTerm.BranchIf(_, tn, el) -> {
+                            if (!reach.has(tn)) {
+                                reach[tn] = true
+                                work.push(tn)
+                            }
+                            if (!reach.has(el)) {
+                                reach[el] = true
+                                work.push(el)
+                            }
+                        }
+                        case _ -> {}
+                    }
+                }
+            }
+            i = 0
+            for (b in this.fun.blocks) {
+                if (reach.has(b.id)) {
+                    match (b.term) {
+                        case IrTerm.Branch(target) -> {
+                            if (pos.has(target) && pos[target] <= i && this.closesCycle(b.id, target, pos)) {
+                                this.loopHeads[target] = true
+                            }
+                        }
+                        case IrTerm.BranchIf(_, tn, el) -> {
+                            if (pos.has(tn) && pos[tn] <= i && this.closesCycle(b.id, tn, pos)) {
+                                this.loopHeads[tn] = true
+                            }
+                            if (pos.has(el) && pos[el] <= i && this.closesCycle(b.id, el, pos)) {
+                                this.loopHeads[el] = true
+                            }
+                        }
+                        case _ -> {}
+                    }
+                }
+                i = i + 1
+            }
+            this.loopHeadsComputed = true
+        }
+        this.loopHeads.has(id)
+    }
+
+    /// `if (pkl_global_gcRequested != 0) pickle_gc_poll()`.
+    fn emitGcPoll() {
+        this.lit(T0, "pkl_global_gcRequested")
+        this.b.lw(T1, T0, 0)
+        // The call is an `auipc`/`jalr` pair, so the branch has to clear both
+        // words. `bcondSkip` only clears one instruction, and landing on the
+        // `jalr` would call through a stale `ra`.
+        this.b.bcond(BC_EQ, T1, ZERO, 12)
+        this.b.callSym("pickle_gc_poll")
+    }
+
+    fn prologue() {
+        this.b.addi(SP, SP, 0 - 16)
+        this.b.sd(RA, SP, 8)
+        this.b.sd(S0, SP, 0)
+        this.b.mv(S0, SP)
+        this.subSp(this.plan.totalK)
+        if (this.plan.shadowed) {
+            // Scratch registers only: `a0`/`a1` still hold the incoming
+            // argument registers that `seedParams` has not stored yet. `li`
+            // clobbers `t0` (or `t1` when the destination is `t0`), so the
+            // shadow base lives in `t1` and the cell pointer in `t2`.
+            this.frameAddr(T1, this.plan.shadowBytes)
+            let packed = shadowHeader(this.plan.totalK, this.plan.ncells)
+            this.b.li(T2, packed)
+            this.b.sd(T2, T1, 8)
+            this.b.addi(T2, T1, 16)
+            this.b.li(T1, this.plan.ncells)
+            let loop = this.b.size()
+            this.b.bcond(BC_EQ, T1, ZERO, 20)
+            this.b.sd(ZERO, T2, 0)
+            this.b.addi(T2, T2, 8)
+            this.b.addi(T1, T1, 0 - 1)
+            let back = this.b.jal(ZERO)
+            if (!this.b.patchJal(back, loop)) {
+                this.fail("shadow frame init branch is out of range")
+            }
+        }
+    }
+
+    /// True when parameter `i` crosses the C boundary as `uint8_t` but is the
+    /// widened int in IR.
+    fn abiByteParam(i: int) -> bool {
+        if (i < len(this.fun.params) && this.abiByteParams.has(i)) {
+            return this.abiByteParams[i] && this.fun.params[i].ty == IrTy.Int
+        }
+        false
+    }
+
+    fn seedParams() {
+        var ptys: List<IrTy> = []
+        for (p in this.fun.params) {
+            ptys.push(p.ty)
+        }
+        let locs = rv64ArgLocs(ptys)
+        var i = 0
+        while (i < len(ptys)) {
+            let r = locs.reg[i]
+            if (r >= 0) {
+                let k = this.kOfSlot(i)
+                let w = tyWidth(ptys[i])
+                if (isFloatTy(ptys[i])) {
+                    this.storeHomeFloat(k, rv64FloatReg(r))
+                } else {
+                    let ireg = A0 + r
+                    if (this.abiByteParam(i)) {
+                        this.b.li(T1, 255)
+                        this.b.and(ireg, ireg, T1)
+                    }
+                    this.storeHome(k, ireg, w)
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < len(ptys)) {
+            let s = locs.stack[i]
+            if (s >= 0) {
+                let off = 16 + 8 * s
+                let k = this.kOfSlot(i)
+                if (isFloatTy(ptys[i])) {
+                    this.paramAddr(T1, off)
+                    this.b.fld(FA0, T1, 0)
+                    this.storeHomeFloat(k, FA0)
+                } else {
+                    this.paramAddr(T1, off)
+                    this.b.ld(T0, T1, 0)
+                    if (this.abiByteParam(i)) {
+                        this.b.li(T2, 255)
+                        this.b.and(T0, T0, T2)
+                    }
+                    this.storeHome(k, T0, tyWidth(ptys[i]))
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    fn pushShadow() {
+        if (this.plan.shadowed) {
+            this.frameAddr(A0, this.plan.shadowBytes)
+            this.b.callSym("pickle_shadow_push")
+        }
+    }
+
+    fn popShadow() {
+        if (this.plan.shadowed) {
+            this.frameAddr(A0, this.plan.shadowBytes)
+            this.b.callSym("pickle_shadow_pop")
+        }
+    }
+
+    fn emitConst(d: int, c: IrConst) {
+        match (c) {
+            case IrConst.Int(v) -> {
+                this.b.li(T0, v)
+                this.storeTmp(d, T0, 64)
+            }
+            case IrConst.Float(v) -> {
+                this.b.li(T0, f64ToBits(v))
+                this.b.fmvDX(FA0, T0)
+                this.storeTmpFloat(d, FA0)
+            }
+            case IrConst.Bool(bv) -> {
+                let v = if (bv) { 1 } else { 0 }
+                this.b.li(T0, v)
+                this.storeTmp(d, T0, 8)
+            }
+            case IrConst.Char(cv) -> {
+                this.b.li(T0, cv as int)
+                this.storeTmp(d, T0, 32)
+            }
+            case IrConst.Null -> {
+                this.b.li(T0, 0)
+                this.storeTmp(d, T0, 64)
+            }
+            case IrConst.Str(id) -> {
+                this.lit(T0, "pkl_strdesc_" + str(id))
+                this.storeTmp(d, T0, 64)
+            }
+            case IrConst.StrAddr(id) -> {
+                this.lit(T0, "pkl_strdata_" + str(id))
+                this.storeTmp(d, T0, 64)
+            }
+            case IrConst.FuncAddr(id) -> {
+                this.lit(T0, funcSymbolOf(this.m, id))
+                this.storeTmp(d, T0, 64)
+            }
+        }
+    }
+
+    fn emitUnOp(d: int, op: IrUnOp, v: int) {
+        match (op) {
+            case IrUnOp.Neg -> {
+                let w = tyWidth(this.typeOfT(v))
+                if (isFloatTy(this.typeOfT(v))) {
+                    this.loadTmpFloat(FA0, v)
+                    this.b.fneg(FA0, FA0)
+                    this.storeTmpFloat(d, FA0)
+                } else {
+                    this.loadTmp(A0, w, v)
+                    this.b.neg(A0, A0)
+                    this.storeTmp(d, A0, w)
+                }
+            }
+            case IrUnOp.Not -> {
+                this.loadTmp(A0, 8, v)
+                this.b.seqz(A0, A0)
+                this.storeTmp(d, A0, 8)
+            }
+            case IrUnOp.BitNot -> {
+                let w = tyWidth(this.typeOfT(v))
+                this.loadTmp(A0, w, v)
+                this.b.li(T0, 0 - 1)
+                this.b.xor(A0, A0, T0)
+                this.storeTmp(d, A0, w)
+            }
+        }
+    }
+
+    /// RISC-V `div` returns -1 for a zero divisor and `INT64_MIN` for
+    /// `INT64_MIN / -1`, while x86-64 `idiv` traps for both. The IR optimizer
+    /// leaves those cases unfurled because it expects the trap, so trap here
+    /// too rather than silently returning a wrong value.
+    fn emitDivGuard() {
+        // The zero check skips exactly one `ebreak`.
+        this.b.bcond(BC_NE, A1, ZERO, 8)
+        this.b.ebreak()
+        // `li` may emit several words, so the branch after it only skips the
+        // fixed-size tail: `addi`, the second branch and the second `ebreak`.
+        this.b.li(T0, 0 - 9223372036854775807 - 1)
+        this.b.bcond(BC_NE, A0, T0, 16)
+        this.b.addi(T1, ZERO, 0 - 1)
+        this.b.bcond(BC_NE, A1, T1, 8)
+        this.b.ebreak()
+    }
+
+    fn emitBinOp(d: int, op: IrBinOp, a: int, b: int) {
+        let ta = this.typeOfT(a)
+        if (isFloatTy(ta)) {
+            if (op == IrBinOp.Mod) {
+                // a - trunc(a / b) * b. `fcvt.d.d` with RTZ is the AArch64
+                // `frintz` step, and `fnmsub` fuses the multiply and subtract.
+                this.loadTmpFloat(FA0, a)
+                this.loadTmpFloat(FA1, b)
+                this.b.fdiv(FA2, FA0, FA1)
+                this.b.fcvtDDTrunc(FA2, FA2)
+                this.b.fnmsub(FA0, FA2, FA1, FA0)
+                this.storeTmpFloat(d, FA0)
+            } else if (isCmp(op)) {
+                this.loadTmpFloat(FA0, a)
+                this.loadTmpFloat(FA1, b)
+                match (op) {
+                    case IrBinOp.Eq -> this.b.feq(A0, FA0, FA1)
+                    case IrBinOp.Ne -> {
+                        this.b.feq(A0, FA0, FA1)
+                        this.b.seqz(A0, A0)
+                    }
+                    case IrBinOp.Lt -> this.b.flt(A0, FA0, FA1)
+                    case IrBinOp.Le -> this.b.fle(A0, FA0, FA1)
+                    case IrBinOp.Gt -> this.b.flt(A0, FA1, FA0)
+                    case _ -> this.b.fle(A0, FA1, FA0)
+                }
+                this.storeTmp(d, A0, 8)
+            } else {
+                this.loadTmpFloat(FA0, a)
+                this.loadTmpFloat(FA1, b)
+                match (op) {
+                    case IrBinOp.Add -> this.b.fadd(FA0, FA0, FA1)
+                    case IrBinOp.Sub -> this.b.fsub(FA0, FA0, FA1)
+                    case IrBinOp.Mul -> this.b.fmul(FA0, FA0, FA1)
+                    case IrBinOp.Div -> this.b.fdiv(FA0, FA0, FA1)
+                    case _ -> this.fail("bad float binop")
+                }
+                this.storeTmpFloat(d, FA0)
+            }
+        } else {
+            let w = tyWidth(ta)
+            this.loadTmp(A0, w, a)
+            this.loadTmp(A1, w, b)
+            if (isCmp(op)) {
+                match (op) {
+                    case IrBinOp.Eq -> {
+                        this.b.xor(T0, A0, A1)
+                        this.b.seqz(A0, T0)
+                    }
+                    case IrBinOp.Ne -> {
+                        this.b.xor(T0, A0, A1)
+                        this.b.snez(A0, T0)
+                    }
+                    case IrBinOp.Lt -> this.b.slt(A0, A0, A1)
+                    case IrBinOp.Le -> {
+                        this.b.slt(A0, A1, A0)
+                        this.b.seqz(A0, A0)
+                    }
+                    case IrBinOp.Gt -> this.b.slt(A0, A1, A0)
+                    case _ -> {
+                        this.b.slt(A0, A0, A1)
+                        this.b.seqz(A0, A0)
+                    }
+                }
+                this.storeTmp(d, A0, 8)
+            } else if (op == IrBinOp.Div) {
+                this.emitDivGuard()
+                this.b.div(A0, A0, A1)
+                this.storeTmp(d, A0, 64)
+            } else if (op == IrBinOp.Mod) {
+                this.emitDivGuard()
+                this.b.rem(A0, A0, A1)
+                this.storeTmp(d, A0, 64)
+            } else if (op == IrBinOp.Shl) {
+                this.b.sll(A0, A0, A1)
+                this.storeTmp(d, A0, 64)
+            } else if (op == IrBinOp.Shr) {
+                this.b.sra(A0, A0, A1)
+                this.storeTmp(d, A0, 64)
+            } else {
+                match (op) {
+                    case IrBinOp.Add -> this.b.add(A0, A0, A1)
+                    case IrBinOp.Sub -> this.b.sub(A0, A0, A1)
+                    case IrBinOp.Mul -> this.b.mul(A0, A0, A1)
+                    case IrBinOp.BitAnd -> this.b.and(A0, A0, A1)
+                    case IrBinOp.BitOr -> this.b.or(A0, A0, A1)
+                    case IrBinOp.BitXor -> this.b.xor(A0, A0, A1)
+                    case _ -> this.fail("bad int binop")
+                }
+                this.storeTmp(d, A0, w)
+            }
+        }
+    }
+
+    fn emitMem(ins: IrInstr) {
+        match (ins) {
+            case IrInstr.LoadSlot(d, s) -> {
+                let ty = this.fun.slots[s]
+                let k = this.kOfSlot(s)
+                if (isFloatTy(ty)) {
+                    this.loadHomeFloat(FA0, k)
+                    this.storeTmpFloat(d, FA0)
+                } else {
+                    let w = tyWidth(ty)
+                    this.loadHome(A0, w, k)
+                    this.storeTmp(d, A0, w)
+                }
+            }
+            case IrInstr.StoreSlot(s, v) -> {
+                let ty = this.fun.slots[s]
+                let k = this.kOfSlot(s)
+                if (isFloatTy(ty)) {
+                    this.loadTmpFloat(FA0, v)
+                    this.storeHomeFloat(k, FA0)
+                } else {
+                    let w = tyWidth(ty)
+                    this.loadTmp(A0, w, v)
+                    this.storeHome(k, A0, w)
+                }
+            }
+            case IrInstr.LocalAddr(d, s) -> {
+                let k = this.kOfSlot(s)
+                this.frameAddr(A0, k)
+                this.storeTmp(d, A0, 64)
+            }
+            case IrInstr.LoadRaw(d, addr, ty) -> {
+                this.loadTmp(A1, 64, addr)
+                if (isFloatTy(ty)) {
+                    this.b.fld(FA0, A1, 0)
+                    this.storeTmpFloat(d, FA0)
+                } else {
+                    let w = tyWidth(ty)
+                    if (w == 8) {
+                        this.b.lbu(A0, A1, 0)
+                    } else if (w == 32) {
+                        this.b.lwu(A0, A1, 0)
+                    } else {
+                        this.b.ld(A0, A1, 0)
+                    }
+                    this.storeTmp(d, A0, w)
+                }
+            }
+            case IrInstr.StoreRaw(addr, v, ty) -> {
+                this.loadTmp(A1, 64, addr)
+                if (isFloatTy(ty)) {
+                    this.loadTmpFloat(FA0, v)
+                    this.b.fsd(FA0, A1, 0)
+                } else {
+                    let w = tyWidth(ty)
+                    this.loadTmp(A0, w, v)
+                    if (w == 8) {
+                        this.b.sb(A0, A1, 0)
+                    } else if (w == 32) {
+                        this.b.sw(A0, A1, 0)
+                    } else {
+                        this.b.sd(A0, A1, 0)
+                    }
+                }
+            }
+            case _ -> {}
+        }
+    }
+
+    fn emitCall(sum: string, ptys: List<IrTy>, ret: IrTy, d: int?, args: List<int>, direct: bool) {
+        if (len(args) > len(ptys)) {
+            this.fail("call to `" + sum + "` has " + str(len(args)) + " argument(s), but the callee takes " + str(len(ptys)))
+            return
+        }
+        let n = len(args)
+        let locs = rv64ArgLocs(ptys)
+        var ns = 0
+        var i = 0
+        while (i < n) {
+            if (locs.stack[i] >= 0) {
+                ns = ns + 1
+            }
+            i = i + 1
+        }
+        var R = 0
+        if (ns > 0) {
+            R = rv64AlignUp(8 * ns, 16)
+            this.subSp(R)
+            i = 0
+            while (i < n) {
+                let s = locs.stack[i]
+                if (s >= 0) {
+                    let t = ptys[i]
+                    let disp = 8 * s
+                    if (disp > 2040) {
+                        this.fail("too many stack arguments")
+                    }
+                    if (isFloatTy(t)) {
+                        this.loadTmpFloat(FA0, args[i])
+                        this.b.fsd(FA0, SP, disp)
+                    } else {
+                        this.loadTmp(T2, tyWidth(t), args[i])
+                        this.b.sd(T2, SP, disp)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        i = 0
+        while (i < n) {
+            let r = locs.reg[i]
+            if (r >= 0) {
+                if (isFloatTy(ptys[i])) {
+                    this.loadTmpFloat(rv64FloatReg(r), args[i])
+                } else {
+                    this.loadTmp(A0 + r, tyWidth(ptys[i]), args[i])
+                }
+            }
+            i = i + 1
+        }
+        if (direct) {
+            this.b.callSym(sum)
+        } else {
+            this.lit(T0, sum)
+            this.b.jalr(RA, T0, 0)
+        }
+        if (ns > 0) {
+            this.addSp(R)
+        }
+        match (d) {
+            case some(dd) -> {
+                if (isFloatTy(ret)) {
+                    this.storeTmpFloat(dd, FA0)
+                } else {
+                    this.storeTmp(dd, A0, tyWidth(ret))
+                }
+            }
+            case none -> {}
+        }
+    }
+
+    fn emitCallInd(d: int?, fnAddr: int, params: List<IrTy>, ret: IrTy, args: List<int>) {
+        if (len(args) > len(params)) {
+            this.fail("indirect call has " + str(len(args)) + " argument(s), but the signature takes " + str(len(params)))
+            return
+        }
+        let n = len(args)
+        let locs = rv64ArgLocs(params)
+        var ns = 0
+        var i = 0
+        while (i < n) {
+            if (locs.stack[i] >= 0) {
+                ns = ns + 1
+            }
+            i = i + 1
+        }
+        var R = 0
+        if (ns > 0) {
+            R = rv64AlignUp(8 * ns, 16)
+            this.subSp(R)
+            i = 0
+            while (i < n) {
+                let s = locs.stack[i]
+                if (s >= 0) {
+                    let t = params[i]
+                    let disp = 8 * s
+                    if (disp > 2040) {
+                        this.fail("too many stack arguments")
+                    }
+                    if (isFloatTy(t)) {
+                        this.loadTmpFloat(FA0, args[i])
+                        this.b.fsd(FA0, SP, disp)
+                    } else {
+                        this.loadTmp(T2, tyWidth(t), args[i])
+                        this.b.sd(T2, SP, disp)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        i = 0
+        while (i < n) {
+            let r = locs.reg[i]
+            if (r >= 0) {
+                if (isFloatTy(params[i])) {
+                    this.loadTmpFloat(rv64FloatReg(r), args[i])
+                } else {
+                    this.loadTmp(A0 + r, tyWidth(params[i]), args[i])
+                }
+            }
+            i = i + 1
+        }
+        this.loadTmp(T0, 64, fnAddr)
+        this.b.jalr(RA, T0, 0)
+        if (ns > 0) {
+            this.addSp(R)
+        }
+        match (d) {
+            case some(dd) -> {
+                if (isFloatTy(ret)) {
+                    this.storeTmpFloat(dd, FA0)
+                } else {
+                    this.storeTmp(dd, A0, tyWidth(ret))
+                }
+            }
+            case none -> {}
+        }
+    }
+
+    fn lowerInstr(ins: IrInstr) {
+        if (this.failed) {
+            return
+        }
+        match (ins) {
+            case IrInstr.Const(d, cst) -> this.emitConst(d, cst)
+            case IrInstr.UnOp(d, op, v) -> this.emitUnOp(d, op, v)
+            case IrInstr.BinOp(d, op, a, b) -> this.emitBinOp(d, op, a, b)
+            case IrInstr.Copy(d, v) -> {
+                let w = tyWidth(this.typeOfT(v))
+                this.loadTmp(A0, w, v)
+                this.storeTmp(d, A0, w)
+            }
+            case IrInstr.Itof(d, v) -> {
+                this.loadTmp(A0, 64, v)
+                this.b.fcvtDLRne(FA0, A0)
+                this.storeTmpFloat(d, FA0)
+            }
+            case IrInstr.Ftoi(d, v) -> {
+                this.loadTmpFloat(FA0, v)
+                this.b.fcvtLD(A0, FA0)
+                this.storeTmp(d, A0, 64)
+            }
+            case IrInstr.Chartoi(d, v) -> {
+                this.loadTmp(A0, tyWidth(this.typeOfT(v)), v)
+                this.storeTmp(d, A0, 64)
+            }
+            case IrInstr.Itochar(d, v) -> {
+                this.loadTmp(A0, 64, v)
+                this.b.zextw(A0, A0)
+                this.storeTmp(d, A0, 32)
+            }
+            case IrInstr.LoadSlot(d, s) -> this.emitMem(IrInstr.LoadSlot(d, s))
+            case IrInstr.StoreSlot(s, v) -> this.emitMem(IrInstr.StoreSlot(s, v))
+            case IrInstr.LocalAddr(d, s) -> this.emitMem(IrInstr.LocalAddr(d, s))
+            case IrInstr.LoadRaw(d, addr, ty) -> this.emitMem(IrInstr.LoadRaw(d, addr, ty))
+            case IrInstr.StoreRaw(addr, v, ty) -> this.emitMem(IrInstr.StoreRaw(addr, v, ty))
+            case IrInstr.GlobalAddr(d, id) -> {
+                this.lit(T0, this.globalSym(id))
+                this.storeTmp(d, T0, 64)
+            }
+            case IrInstr.LoadGlobal(d, id, ty) -> {
+                if (!this.globalTyOk(ty)) {
+                    this.fail("loadglobal of `" + irTyStr(ty) + "` is not lowered yet")
+                    return
+                }
+                let w = tyWidth(ty)
+                this.lit(T0, this.globalSym(id))
+                if (w == 8) {
+                    this.b.lbu(A0, T0, 0)
+                } else if (w == 32) {
+                    this.b.lwu(A0, T0, 0)
+                } else {
+                    this.b.ld(A0, T0, 0)
+                }
+                this.storeTmp(d, A0, w)
+            }
+            case IrInstr.StoreGlobal(id, v, ty) -> {
+                if (!this.globalTyOk(ty)) {
+                    this.fail("storeglobal of `" + irTyStr(ty) + "` is not lowered yet")
+                    return
+                }
+                let w = tyWidth(ty)
+                this.loadTmp(A0, w, v)
+                this.lit(T0, this.globalSym(id))
+                if (w == 8) {
+                    this.b.sb(A0, T0, 0)
+                } else if (w == 32) {
+                    this.b.sw(A0, T0, 0)
+                } else {
+                    this.b.sd(A0, T0, 0)
+                }
+            }
+            case IrInstr.Call(d, callee, args) -> {
+                match (callee) {
+                    case Callee.Func(id) -> {
+                        let sig = this.calleeSigs[id]
+                        var ptys: List<IrTy> = []
+                        for (ty in sig.params) {
+                            ptys.push(ty)
+                        }
+                        this.emitCall(funcSymbolOf(this.m, id), ptys, sig.ret, d, args, true)
+                    }
+                    case Callee.Extern(id) -> {
+                        let e = this.m.externs[id]
+                        this.emitCall(e.symbol, e.params, e.ret, d, args, true)
+                    }
+                }
+            }
+            case IrInstr.CallInd(d, fnAddr, params, ret, args) -> this.emitCallInd(d, fnAddr, params, ret, args)
+        }
+    }
+
+    fn lowerTerm(t: IrTerm, nextId: int) {
+        match (t) {
+            case IrTerm.Branch(target) -> {
+                if (target != nextId) {
+                    this.emitB(target)
+                }
+            }
+            case IrTerm.BranchIf(c, tn, el) -> {
+                this.loadTmp(A0, 8, c)
+                if (tn == el) {
+                    if (tn != nextId) {
+                        this.emitB(tn)
+                    }
+                } else if (el == nextId) {
+                    this.emitCbnz(A0, tn)
+                } else if (tn == nextId) {
+                    this.emitCbz(A0, el)
+                } else {
+                    this.emitCbnz(A0, tn)
+                    this.emitB(el)
+                }
+            }
+            case IrTerm.Return(v) -> {
+                // The check runs before the return value is loaded, because
+                // `pickle_exc_uncaught` is an ordinary call and clobbers a0.
+                if (this.abiEscapedCheck) {
+                    this.b.callSym("pickle_exc_uncaught")
+                }
+                this.popShadow()
+                match (v) {
+                    case some(ti) -> {
+                        if (!(this.fun.ret == IrTy.Unit)) {
+                            if (isFloatTy(this.fun.ret)) {
+                                this.loadTmpFloat(FA0, ti)
+                            } else {
+                                this.loadTmp(A0, tyWidth(this.fun.ret), ti)
+                            }
+                        }
+                    }
+                    case none -> {}
+                }
+                this.b.mv(SP, S0)
+                this.b.ld(RA, SP, 8)
+                this.b.ld(S0, SP, 0)
+                this.b.addi(SP, SP, 16)
+                this.b.ret()
+            }
+            case IrTerm.Unreachable -> this.b.ebreak()
+        }
+    }
+
+    fn emitFunc() -> ObjFunc? {
+        this.prologue()
+        this.seedParams()
+        this.pushShadow()
+        var pos = {0: 0}
+        pos.remove(0)
+        var pi = 0
+        for (b in this.fun.blocks) {
+            pos[b.id] = pi
+            pi = pi + 1
+        }
+        // Emit only blocks reachable from the entry. A join block left behind
+        // two returning arms has no predecessor and would otherwise become
+        // dead bytes plus a backward branch after the final `ret`.
+        var reach = {0: false}
+        reach.remove(0)
+        var work: List<int> = [0]
+        while (len(work) > 0) {
+            let cur = work.pop()
+            if (!reach.has(cur) && pos.has(cur)) {
+                reach[cur] = true
+                match (this.fun.blocks[pos[cur]].term) {
+                    case IrTerm.Branch(target) -> work.push(target)
+                    case IrTerm.BranchIf(_, tn, el) -> {
+                        work.push(tn)
+                        work.push(el)
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        var order: List<int> = []
+        for (b in this.fun.blocks) {
+            if (reach.has(b.id)) {
+                order.push(b.id)
+            }
+        }
+        var oi = 0
+        while (oi < len(order)) {
+            let blk = this.fun.blocks[pos[order[oi]]]
+            let nextId = if (oi + 1 < len(order)) { order[oi + 1] } else { 0 - 1 }
+            this.starts[blk.id] = this.b.size()
+            if (this.isLoopHeader(blk.id)) {
+                this.emitGcPoll()
+            }
+            for (ins in blk.instrs) {
+                this.lowerInstr(ins)
+            }
+            this.lowerTerm(blk.term, nextId)
+            oi = oi + 1
+        }
+        if (this.failed) {
+            return none
+        }
+        this.patchFixes()
+        if (this.failed) {
+            return none
+        }
+        ObjFunc(this.fun.symbol, this.b.bytes, this.b.relocs, this.plan.ncells, this.plan.totalK)
+    }
+}
+
+/// Lower a module for riscv64 Linux. The result uses the shared `ObjOut`
+/// shape, so `compiler.link.elf.elfObjForRiscv64` can write the object without
+/// knowing the instruction set.
+///
+/// Lowering leaves `m` intact so the caller can lower it again. The build path
+/// calls `rv64LowerModuleExRelease`, which drops each function's blocks once
+/// they are emitted.
+fn rv64LowerModuleEx(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>) -> ObjOut? {
+    rv64LowerModuleExInner(m, diags, exports, false)
+}
+
+/// Build-path form of `rv64LowerModuleEx`: the caller owns `m` and drops it
+/// after this returns, so each function's blocks are released as soon as its
+/// bytes exist.
+fn rv64LowerModuleExRelease(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>) -> ObjOut? {
+    rv64LowerModuleExInner(m, diags, exports, true)
+}
+
+fn rv64LowerModuleExInner(m: IrModule, diags: DiagnosticSink, exports: List<IrExport>, releaseBlocks: bool) -> ObjOut? {
+    let om = optimizeModule(m)
+    // The shared list fast paths run on the optimized module, before the plan
+    // and the verifier see it. They are ISA-independent IR rewrites, so the
+    // correct-first selector gets them without any inline code of its own.
+    let intrinsics = readIntrinsicOptions()
+    expandIntrinsicCallsWith(om, intrinsics)
+    gvnOptimizeModule(om)
+    rangeOptimizeModule(om)
+    let abiBytes = abiByteParamIndices(exports)
+    let abiExports = abiExportSymbols(exports)
+    let mayGC = computeMayGC(om)
+    if (mirVerifyEnabled() && !verifyOrReport(om, diags, mayGC)) {
+        return none
+    }
+    let pollFree = computePollFree(om)
+    let spawnCapable = moduleCallsSpawn(om)
+    // Snapshot callee signatures before dropping any blocks: the emitter reads
+    // them for direct calls, and the module's function list must not keep every
+    // instruction graph alive through emission.
+    let calleeSigs = irFuncSigs(om)
+    var funcs = List<ObjFunc>()
+    var functionIndex = 0
+    while (functionIndex < len(om.funcs)) {
+        let emitter = Rv64Emitter(om, om.funcs[functionIndex], diags, mayGC, pollFree, spawnCapable)
+        emitter.calleeSigs = calleeSigs
+        if (abiBytes.has(om.funcs[functionIndex].symbol)) {
+            emitter.abiByteParams = abiBytes[om.funcs[functionIndex].symbol]
+        }
+        if (om.funcs[functionIndex].symbol == ENTRY_SYMBOL || om.funcs[functionIndex].symbol == LIB_SETUP_SYMBOL || abiExports.has(om.funcs[functionIndex].symbol)) {
+            emitter.abiEscapedCheck = true
+        }
+        match (emitter.emitFunc()) {
+            case some(objectFunction) -> funcs.push(objectFunction)
+            case none -> {
+                return none
+            }
+        }
+        if (releaseBlocks) {
+            om.funcs[functionIndex].blocks = List<IrBlock>()
+        }
+        functionIndex = functionIndex + 1
+    }
+    ObjOut(funcs)
+}
+
+fn rv64LowerModule(m: IrModule, diags: DiagnosticSink) -> ObjOut? {
+    rv64LowerModuleEx(m, diags, List<IrExport>())
+}
+
+/// Build-path form of `rv64LowerModule`.
+fn rv64LowerModuleRelease(m: IrModule, diags: DiagnosticSink) -> ObjOut? {
+    rv64LowerModuleExRelease(m, diags, List<IrExport>())
+}

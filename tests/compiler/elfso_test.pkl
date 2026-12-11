@@ -3,9 +3,10 @@ module compiler.elfso_test
 import { IrExport, IrTy, IrGlobal, emptyModule } from compiler.midend.ir
 import { ObjFunc, ObjOut, Reloc } from compiler.backend.arch
 import { REL_CALL26 } from compiler.isa.a64.enc
-import { elfObjFor, elfObjForArm64 } from compiler.link.elf
-import { sortSoExports, initThunkX64, initThunkArm64, linkElfSo, linkElfSoArm64 } from compiler.link.elfso
-import { patchArm64Adrp, patchArm64AddLo12, elfHash } from compiler.link.elflink
+import { REL_ABS64, REL_RV_CALL, REL_RV_HI20, REL_RV_LO12 } from compiler.isa.rv64.enc
+import { elfObjFor, elfObjForArm64, elfObjForRiscv64 } from compiler.link.elf
+import { sortSoExports, initThunkX64, initThunkArm64, initThunkRiscv64, linkElfSo, linkElfSoArm64, linkElfSoRiscv64 } from compiler.link.elfso
+import { patchArm64Adrp, patchArm64AddLo12, elfHash, pltStubRiscv64, riscvPcrelInRange } from compiler.link.elflink
 
 fn u16At(bs: List<int>, off: int) -> int {
     bs[off] | (bs[off + 1] << 8)
@@ -39,6 +40,36 @@ fn retBytes(arm64: bool) -> List<int> {
         return [0xC0, 0x03, 0x5F, 0xD6]
     }
     [0xC3]
+}
+
+/// `jalr x0, 0(ra)`, the riscv64 return.
+fn riscvRetBytes() -> List<int> {
+    [0x67, 0x80, 0x00, 0x00]
+}
+
+/// The same minimal library object for riscv64. Function order is fixed so a
+/// test can derive the object text base from the exported symbol.
+fn soObjectRiscv64(addBytes: List<int>, addRelocs: List<Reloc>) -> List<int> {
+    var fs = List<ObjFunc>()
+    fs.push(ObjFunc("pickle_runtime_init", riscvRetBytes(), List<Reloc>(), 0, 0))
+    fs.push(ObjFunc("pickle_library_begin", riscvRetBytes(), List<Reloc>(), 0, 0))
+    fs.push(ObjFunc("pkl_library_setup", riscvRetBytes(), List<Reloc>(), 0, 0))
+    fs.push(ObjFunc("pickle_add", addBytes, addRelocs, 0, 0))
+    let m = emptyModule()
+    elfObjForRiscv64(m, ObjOut(fs))
+}
+
+/// A riscv64 library object whose exported function comes first, with one
+/// writable global at offset zero of `.data`.
+fn soObjectDataRiscv64(addBytes: List<int>, addRelocs: List<Reloc>) -> List<int> {
+    var fs = List<ObjFunc>()
+    fs.push(ObjFunc("pickle_add", addBytes, addRelocs, 0, 0))
+    fs.push(ObjFunc("pickle_runtime_init", riscvRetBytes(), List<Reloc>(), 0, 0))
+    fs.push(ObjFunc("pickle_library_begin", riscvRetBytes(), List<Reloc>(), 0, 0))
+    fs.push(ObjFunc("pkl_library_setup", riscvRetBytes(), List<Reloc>(), 0, 0))
+    let m = emptyModule()
+    m.globals.push(IrGlobal("pkl_global_x", IrTy.Int, true, [0, 0, 0, 0, 0, 0, 0, 0]))
+    elfObjForRiscv64(m, ObjOut(fs))
 }
 
 /// An ARM64 library object with one writable global at offset zero of
@@ -303,6 +334,106 @@ test fn elfso_init_thunks_have_expected_shape() {
     expect(u32At(a, 12) & 0xFF00001F).toBe(0x34000000)
     expect(u32At(a, 24)).toBe(0xF84107FE)  // ldr x30, [sp], #16
     expect(u32At(a, 28)).toBe(0xD65F03C0)  // ret
+    let r = initThunkRiscv64()
+    expect(len(r)).toBe(52)
+    expect(u32At(r, 0)).toBe(0xFF010113)   // addi sp, sp, -16
+    expect(u32At(r, 4)).toBe(0x00113423)   // sd ra, 8(sp)
+    expect(u32At(r, 24)).toBe(0x00050463)  // beqz a0, 8
+    expect(u32At(r, 36)).toBe(0x00000513)  // addi a0, zero, 0
+    expect(u32At(r, 40)).toBe(0x00813083)  // ld ra, 8(sp)
+    expect(u32At(r, 44)).toBe(0x01010113)  // addi sp, sp, 16
+    expect(u32At(r, 48)).toBe(0x00008067)  // jalr zero, ra, 0
+}
+
+test fn elfso_links_riscv64_thunk_without_relocations() {
+    let so = linkElfSoRiscv64(soObjectRiscv64(riscvRetBytes(), List<Reloc>()), addExport(), "test.so")
+    expect(so.error).toBe("")
+    expect(u16At(so.bytes, 16)).toBe(3)              // ET_DYN
+    expect(u16At(so.bytes, 18)).toBe(243)            // EM_RISCV
+    expect(u64At(so.bytes, 24)).toBe(0)              // e_entry
+    expect(u32At(so.bytes, 0x1000)).toBe(0xFF010113)
+    expect(u32At(so.bytes, 0x1004)).toBe(0x00113423)
+    let dOff = dynSegOff(so.bytes)
+    let dSize = dynSegSize(so.bytes)
+    let symOff = soFileOff(so.bytes, dynTag(so.bytes, dOff, dSize, 6))
+    // `pickle_init` is the thunk at the start of the text segment.
+    expect(u64At(so.bytes, symOff + 2 * 24 + 8)).toBe(0x1000)
+    // The exported function is the fourth `ret` in the object text, and the
+    // object writer pads every function to sixteen bytes, so the object base
+    // is forty-eight bytes below it. The three startup calls must land on the
+    // base, base + 16 and base + 32.
+    let addAddr = u64At(so.bytes, symOff + 24 + 8)
+    let objBase = addAddr - 48
+    expect(pcrelTarget(so.bytes, soFileOff(so.bytes, 0x1008), 0x1008)).toBe(objBase)
+    expect(pcrelTarget(so.bytes, soFileOff(so.bytes, 0x1010), 0x1010)).toBe(objBase + 16)
+    expect(pcrelTarget(so.bytes, soFileOff(so.bytes, 0x101C), 0x101C)).toBe(objBase + 32)
+}
+
+/// Resolve one `auipc rd, hi20` / `jalr ... lo12` pair at the file offset of
+/// the `auipc`. Both immediates are signed; the sum is the target address.
+/// The immediates are read as bytes so a set high bit cannot sign-extend the
+/// whole instruction word.
+fn pcrelTarget(bs: List<int>, off: int, pc: int) -> int {
+    let hi = ((bs[off + 1] >> 4) | (bs[off + 2] << 4) | (bs[off + 3] << 12)) & 0xFFFFF
+    let lo = ((bs[off + 6] >> 4) | (bs[off + 7] << 4)) & 0xFFF
+    var shi = hi
+    if ((hi & 0x80000) != 0) {
+        shi = hi - 0x100000
+    }
+    var slo = lo
+    if ((lo & 0x800) != 0) {
+        slo = lo - 0x1000
+    }
+    pc + (shi << 12) + slo
+}
+
+test fn elfso_patches_riscv64_pcrel_pair_to_data() {
+    var rs = List<Reloc>()
+    rs.push(Reloc(0, "pkl_global_x", REL_RV_HI20))
+    rs.push(Reloc(4, "pkl_global_x", REL_RV_LO12))
+    // `auipc t0, 0; addi t0, t0, 0; jalr x0, 0(ra)`
+    let body = [0x97, 0x02, 0x00, 0x00, 0x93, 0x82, 0x02, 0x00, 0x67, 0x80, 0x00, 0x00]
+    let so = linkElfSoRiscv64(soObjectDataRiscv64(body, rs), addExport(), "test.so")
+    expect(so.error).toBe("")
+    let dOff = dynSegOff(so.bytes)
+    let dSize = dynSegSize(so.bytes)
+    let symOff = soFileOff(so.bytes, dynTag(so.bytes, dOff, dSize, 6))
+    let faddr = u64At(so.bytes, symOff + 24 + 8)
+    let foff = soFileOff(so.bytes, faddr)
+    let delta = rwBase(so.bytes) - faddr
+    let hi = (delta + 0x800) >> 12
+    let lo = delta - (hi << 12)
+    expect(u32At(so.bytes, foff) >> 12).toBe(hi & 0xFFFFF)
+    expect((u32At(so.bytes, foff + 4) >> 20) & 0xFFF).toBe(lo & 0xFFF)
+    expect(u32At(so.bytes, foff + 4) & 0xFFFFF).toBe(0x28293)
+}
+
+test fn elfso_rejects_riscv64_absolute_text_relocation() {
+    var rs = List<Reloc>()
+    rs.push(Reloc(0, "pickle_runtime_init", REL_ABS64))
+    let out = linkElfSoRiscv64(soObjectRiscv64([0, 0, 0, 0, 0, 0, 0, 0], rs), addExport(), "test.so")
+    expect(out.error).toBe("absolute relocation in .text is not allowed in a shared object")
+}
+
+test fn elfso_riscv64_plt_stub_loads_its_slot() {
+    let sa = 0x2000
+    let ga = 0x5000
+    let stub = pltStubRiscv64(sa, ga)
+    expect(len(stub)).toBe(16)
+    // `auipc t3, hi20` then `ld t3, lo12(t3)`; the pair must resolve to the
+    // slot and the final `jalr x0, 0(t3)` must leave through it.
+    expect(pcrelTarget(stub, 0, sa)).toBe(ga)
+    expect(u32At(stub, 4) & 0x7F).toBe(3)                       // LOAD
+    expect((u32At(stub, 4) >> 7) & 0x1F).toBe(28)               // rd = t3
+    expect((u32At(stub, 4) >> 15) & 0x1F).toBe(28)              // rs1 = t3
+    expect((u32At(stub, 4) >> 12) & 7).toBe(3)                  // doubleword
+    expect((u32At(stub, 4) >> 20) & 0xFFF).toBe(0)              // delta low bits
+    expect(u32At(stub, 8)).toBe((28 << 15) | 0x67)
+    expect(u32At(stub, 12)).toBe(0x00000013)                  // nop padding
+    expect(riscvPcrelInRange(sa, sa + 0x7FFFF7FF)).toBe(true)
+    expect(riscvPcrelInRange(sa, sa + 0x7FFFF800)).toBe(false)
+    expect(riscvPcrelInRange(sa, sa - 0x80000800)).toBe(true)
+    expect(riscvPcrelInRange(sa, sa - 0x80000801)).toBe(false)
 }
 
 test fn elfso_patches_arm64_adrp_add_to_data() {
