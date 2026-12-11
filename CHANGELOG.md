@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pklc build --target linux-riscv64` emits a freestanding RV64GC ELF
+  executable, or a shared object with `--so`. The riscv64 selector reuses the
+  AArch64 frame plan and the same GC root protocol, with memory homes only in
+  this first version. Calls and static data addresses are PC-relative pairs
+  (`auipc` plus `jalr` or `addi`), so the image runs at any load address and
+  the linkers reject an absolute text relocation.
+
 - `pklc lir --dump` prints the lower plan per function: frame shape, the
   integer call clobbers, register pins, shadow-root cells and the shared
   linear-scan placement of every virtual value. The text is deterministic, so
@@ -20,8 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an ARM64 target is rejected.
 
 - Native library artifacts. `pklc build --dll` requires `--target win` and
-  writes a PE DLL; `pklc build --so` requires `--target linux` or
-  `--target linux-arm64` and writes an ELF shared object. The default output is
+  writes a PE DLL; `pklc build --so` requires `--target linux`,
+  `--target linux-arm64` or `--target linux-riscv64` and writes an ELF shared
+  object. The default output is
   `<base>.dll` or `<base>.so`, and `-o` overrides it. The runtime is linked
   into the artifact, so 0.3.0 libraries are self-contained.
 
