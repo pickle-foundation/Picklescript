@@ -188,6 +188,21 @@ fn writeShdr(blob: List<int>, base: int, nameOff: int, typ: int, flags: int, off
     setU64(blob, base + 56, entsize)
 }
 
+/// Name of the local label a riscv64 `R_RISCV_PCREL_LO12_I` names: the
+/// address of its matching `auipc`.
+fn rvHiLabel(auipcOff: int) -> string {
+    ".Lrv_hi_" + str(auipcOff)
+}
+
+/// Record `auipcOff` as a local text label once.
+fn addRvHiLabel(labels: List<string>, values: Map<string, int>, auipcOff: int) {
+    let name = rvHiLabel(auipcOff)
+    if (!values.has(name)) {
+        values[name] = auipcOff
+        labels.push(name)
+    }
+}
+
 /// Emit an ELF64 relocatable object for an already-lowered x86-64 module.
 ///
 /// This mirrors `compiler.link.coff::coffObjFor`: the same `.text`/`.rdata`/`.data`
@@ -218,6 +233,10 @@ const ELF_ARCH_X64: int = 0
 const ELF_ARCH_ARM64: int = 1
 const ELF_ARCH_RISCV64: int = 2
 
+/// `e_flags` for RV64 LP64D: the double-float ABI, with the compressed
+/// instruction flag clear because the encoder never emits RVC words.
+const E_FLAGS_RISCV64: int = 4
+
 fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
     var text = [0]
     text.pop()
@@ -230,6 +249,10 @@ fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
     funcStart.pop()
     var rels = [ElfRel(0, "x", 1, 0)]
     rels.pop()
+    /// Local labels at each `auipc`, in encounter order. They are emitted
+    /// before the global symbols so the symtab keeps its local-first layout.
+    var rvLabels = List<string>()
+    var rvLabelValues = Map<string, int>()
 
     var i = 0
     while (i < len(out.funcs)) {
@@ -243,6 +266,7 @@ fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
             let off = funcStart[len(funcStart) - 1] + rel.off
             var addend = 0
             var et = 1
+            var relSym = elfSymName(rel.sym)
             if (arch == ELF_ARCH_ARM64) {
                 if (rel.type == REL_CALL26) {
                     // The linker patches the 26-bit `bl` immediate from the
@@ -266,8 +290,14 @@ fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
                     et = 19
                 } else if (rel.type == REL_RV_HI20) {
                     et = 23
+                    addRvHiLabel(rvLabels, rvLabelValues, off)
                 } else if (rel.type == REL_RV_LO12) {
+                    // R_RISCV_PCREL_LO12_I names the local label at the
+                    // matching `auipc`, not the target: a standard linker
+                    // finds the HI20 by looking at that address.
                     et = 24
+                    addRvHiLabel(rvLabels, rvLabelValues, off - 4)
+                    relSym = rvHiLabel(off - 4)
                 } else {
                     zeroAt(text, off, 8)
                     et = 2
@@ -282,7 +312,7 @@ fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
             } else {
                 zeroAt(text, off, 8)
             }
-            rels.push(ElfRel(off, elfSymName(rel.sym), et, addend))
+            rels.push(ElfRel(off, relSym, et, addend))
             r = r + 1
         }
         i = i + 1
@@ -334,6 +364,13 @@ fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
     indexes[".text"] = 1
     indexes[".rdata"] = 2
     indexes[".data"] = 3
+
+    var lv = 0
+    while (lv < len(rvLabels)) {
+        addSym(syms, indexes, ElfSym(rvLabels[lv], 0, 0, SEC_TEXT, rvLabelValues[rvLabels[lv]], 0))
+        lv = lv + 1
+    }
+    let localSyms = 4 + len(rvLabels)
 
     var fi = 0
     while (fi < len(out.funcs)) {
@@ -466,7 +503,7 @@ fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
     writeShdr(blob, shoff + SEC_RELA_TEXT * 64, relaName, 4, 0, relaOff, len(rela), SEC_SYMTAB, SEC_TEXT, 8, 24)
     writeShdr(blob, shoff + SEC_RDATA * 64, rdataName, 1, 2, rdataOff, len(rdata), 0, 0, 16, 0)
     writeShdr(blob, shoff + SEC_DATA * 64, dataName, 1, 3, dataOff, len(data), 0, 0, 16, 0)
-    writeShdr(blob, shoff + SEC_SYMTAB * 64, symtabName, 2, 0, symtabOff, len(symtab), SEC_STRTAB, 4, 8, 24)
+    writeShdr(blob, shoff + SEC_SYMTAB * 64, symtabName, 2, 0, symtabOff, len(symtab), SEC_STRTAB, localSyms, 8, 24)
     writeShdr(blob, shoff + SEC_STRTAB * 64, strtabName, 3, 0, strtabOff, len(strtab), 0, 0, 1, 0)
     writeShdr(blob, shoff + SEC_SHSTRTAB * 64, shstrtabName, 3, 0, shstrOff, len(shstr), 0, 0, 1, 0)
     writeShdr(blob, shoff + SEC_NOTE * 64, noteName, 1, 0, noteOff, 0, 0, 0, 1, 0)
@@ -491,7 +528,11 @@ fn elfObjForEx(m: IrModule, out: ObjOut, arch: int) -> List<int> {
     setU64(blob, 24, 0)
     setU64(blob, 32, 0)
     setU64(blob, 40, shoff)
-    setU32(blob, 48, 0)
+    if (arch == ELF_ARCH_RISCV64) {
+        setU32(blob, 48, E_FLAGS_RISCV64)
+    } else {
+        setU32(blob, 48, 0)
+    }
     setU16(blob, 52, 64)
     setU16(blob, 54, 0)
     setU16(blob, 56, 0)
