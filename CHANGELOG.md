@@ -362,6 +362,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first `match`. The emitter now stores and reloads the frame cell
   directly.
 
+- A `#[manualAlloc]` value can no longer reach a managed position through a
+  call argument or a collection literal. Passing the binding to a managed
+  parameter, putting it in a list, tuple, or map literal, or reading an owned
+  field into a managed binding or return value now reports E0504 instead of
+  silently sharing the allocation with the collector. Owned parameters and
+  owned fields still consume the value, and a binding moved into one is no
+  longer rejected afterwards. `#[manualAlloc]` on a method parameter now has
+  the same effect: the method takes ownership, may free the value, and a
+  managed argument is rejected.
+
+- A top-level function named `f` no longer breaks the runtime prelude. The
+  GC finalizer keeps its callback in a local `f`, and the checker looked up a
+  bare call name in the merged function table before the local scope, so any
+  user `fn f` captured the prelude call and failed with a signature mismatch
+  from inside the runtime. A callable local now shadows a function of the same
+  name, the emitter lowers that call through the value, and a lambda that reads
+  such a local captures it instead of a static trampoline of the module
+  function. A local whose type is not callable does not hide a function of the
+  same name, which is what the compiler's own `kind(pa)` helper relies on.
+
 - A mutator that returned a dead span to the managed arena during a collection
   can no longer leave the collector waiting forever. `abiManagedRelease` walks
   the chunk list under `managedChunkLock`, and that loop carries a safepoint

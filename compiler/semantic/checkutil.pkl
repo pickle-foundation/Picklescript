@@ -496,6 +496,17 @@ fn isFreshAllocation(ck: Checker, e: Expr) -> bool {
     }
 }
 
+/// Ownership flags for a resolved signature, in positional order. Method
+/// parameters carry the flag on `ParamInfo`, so a method call can enforce the
+/// same rules as a top-level function call.
+fn manualFlagsOf(params: List<ParamInfo>) -> List<bool> {
+    var flags = List<bool>()
+    for (p in params) {
+        flags.push(p.manual)
+    }
+    flags
+}
+
 fn checkManualArgs(ck: Checker, flags: List<bool>, args: List<CallArg>) {
     var i = 0
     while (i < len(args)) {
@@ -509,7 +520,7 @@ fn checkManualArgs(ck: Checker, flags: List<bool>, args: List<CallArg>) {
         } else if (isFreshAllocation(ck, a.value)) {
             consumeOwned(ck, a.value)
         } else {
-            errNote(ck, 
+            errNote(ck,
                 a.span,
                 "parameter #{(i + 1)} is `#[manualAlloc]` and takes ownership of its argument",
                 "pass a `#[manualAlloc]` binding or a fresh allocation",
@@ -749,7 +760,7 @@ fn okTypes(ck: Checker, want: Ty, got: Ty) -> bool {
 
 fn checkAssignable(ck: Checker, want: Ty, got: Ty, span: Span, what: string) {
     if (!okTypes(ck, want, got)) {
-        errNote(ck, 
+        errNote(ck,
             span,
             "type mismatch in {what}: expected `{bareName(want)}`, found `{bareName(got)}`",
             "`{bareName(got)}` does not satisfy `{bareName(want)}`; use `as` for an explicit conversion",
@@ -1092,6 +1103,44 @@ fn ifacePropertyTy(ck: Checker, iface: string, iargs: List<Ty>, name: string) ->
     none
 }
 
+/// The declared parameters of interface method `name` reached from `iface`,
+/// walking `extends`, or `none` when the chain declares no such method. The
+/// `Ty.Fn` that `checkMember` returns carries types only, so a call through an
+/// interface-typed receiver reads the ownership flags from here.
+fn ifaceMethodParams(ck: Checker, iface: string, name: string) -> List<ParamInfo>? {
+    var chain = [iface]
+    var seen = List<string>()
+    while (len(chain) > 0) {
+        let iname = chain[len(chain) - 1]
+        chain.pop()
+        if (listHasStr(seen, iname)) {
+            continue
+        }
+        seen.push(iname)
+        if (let some(entry) = ck.resolved.types.get(iname)) {
+            match (entry) {
+                case TypeTableEntry.Interface(ent) -> {
+                    for (mem in ent.members) {
+                        if (mem.name == name) {
+                            if (mem.isProperty) {
+                                return none
+                            }
+                            return mem.params
+                        }
+                    }
+                    for (ext in ent.extends) {
+                        if (let some(n) = named(ext)) {
+                            chain.push(n)
+                        }
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+    none
+}
+
 fn findProperty(ck: Checker, cls: string, name: string) -> PropertyInfo? {
     if (let some(t) = classTable(ck, cls)) {
         for (p in t.properties) {
@@ -1258,11 +1307,78 @@ fn consumeIntoOwned(ck: Checker, value: Expr, span: Span, what: string) {
     } else if (isFreshAllocation(ck, value)) {
         consumeOwned(ck, value)
     } else {
-        errNote(ck, 
+        errNote(ck,
             span,
             "{what} takes ownership of its value",
             "assign a `#[manualAlloc]` binding or a fresh allocation",
         )
+    }
+}
+
+/// Reject an owned value at a position that does not take ownership. The
+/// position has already been checked for its normal type; this enforces the
+/// single-owner rule for managed call arguments and collection literals. A
+/// moved binding is no longer a move source and a consumed owned result has
+/// already left `pendingOwnedCalls`, so an owned parameter runs this check
+/// after it takes the value without being rejected.
+fn rejectOwnedAtManaged(ck: Checker, value: Expr, span: Span, what: string) {
+    if (let some(name) = manualMoveSource(ck, value)) {
+        errNote(ck,
+            span,
+            "cannot store `#[manualAlloc]` value `{name}` in {what}",
+            "an owned value must stay in an owned position",
+        )
+    } else if (let some(fname) = ownedFieldName(ck, value)) {
+        errNote(ck,
+            span,
+            "cannot store `#[manualAlloc]` field `{fname}` in {what}",
+            "the field keeps ownership; use it through the field or free the object",
+        )
+    } else if (hasSpan(ck.pendingOwnedCalls, value.span)) {
+        consumeOwned(ck, value)
+        errNote(ck,
+            span,
+            "cannot store `#[manualAlloc]` result of a call in {what}",
+            "bind the result with `#[manualAlloc] let`, or pass it to an owned parameter",
+        )
+    }
+}
+
+/// `rejectOwnedAtManaged` for a list literal element. A `...xs` spread holds
+/// the value in its inner expression.
+fn rejectOwnedInListLiteral(ck: Checker, e: Expr) {
+    var value = e
+    match (e.kind) {
+        case ExprKind.Spread(inner) -> value = inner
+        case _ -> {}
+    }
+    rejectOwnedAtManaged(ck, value, value.span, "a managed list literal")
+}
+
+/// If `e` reads an `#[manualAlloc]` instance field, return the field name.
+/// The field keeps ownership, so the value may be used through the field but
+/// cannot be copied into a managed position that would alias it.
+fn ownedFieldName(ck: Checker, e: Expr) -> string? {
+    match (e.kind) {
+        case ExprKind.Member(obj, name) -> {
+            var cls = ""
+            if (let some(t) = ck.types.get(spanKey(obj.span))) {
+                match (t) {
+                    case Ty.Class(n, _) -> cls = n
+                    case Ty.Struct(n, _) -> cls = n
+                    case _ -> {}
+                }
+            }
+            if (cls != "") {
+                if (let some(f) = findField(ck, cls, name, Map<string, Ty>())) {
+                    if (f.manual && !f.isStatic) {
+                        return name
+                    }
+                }
+            }
+            none
+        }
+        case _ -> none
     }
 }
 
@@ -1303,10 +1419,18 @@ fn resolveParamTy(ck: Checker, p: Param) -> Ty {
 }
 
 fn checkOwnedTail(ck: Checker, e: Expr) {
+    if (let some(fname) = ownedFieldName(ck, e)) {
+        errNote(ck,
+            e.span,
+            "cannot return `#[manualAlloc]` field `{fname}`",
+            "the field keeps ownership; free the containing object instead",
+        )
+        return
+    }
     if (ck.retManual) {
         consumeOwned(ck, e)
     } else if (removeSpan(ck.pendingOwnedCalls, e.span)) {
-        errNote(ck, 
+        errNote(ck,
             e.span,
             "result of a `#[manualAlloc]` function is owned by the caller",
             "bind it with `#[manualAlloc] let`, pass it to an owned parameter, or return it",
