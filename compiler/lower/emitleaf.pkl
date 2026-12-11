@@ -1163,7 +1163,7 @@ fn registerLambdas(em: Emitter) {
                 if (generic) {
                     em.genericFnCtx = f.name
                 }
-                walkFnBody(em, b, none, none, 0, scope, acc)
+                walkParamsAndBody(em, f.params, b, none, none, scope, acc)
                 em.genericFnCtx = saved
             }
         }
@@ -1200,15 +1200,15 @@ fn walkClassMembers(em: Emitter, members: List<ClassMember>, cls: string) {
             case ClassMember.Field(_, _, _, _, _, _, _, _) | ClassMember.Constructor(_) -> {}
             case ClassMember.Method(md) -> {
                 if (let some(b) = md.body) {
-                    walkFnBody(em, b, ocid, cls, 0, scope, acc)
+                    walkParamsAndBody(em, md.params, b, ocid, cls, scope, acc)
                 }
             }
             case ClassMember.Property(pd) -> {
                 if (let some(a) = pd.get) {
-                    walkAccessor(em, a, ocid, cls)
+                    walkAccessor(em, a, ocid, cls, false)
                 }
                 if (let some(a2) = pd.set) {
-                    walkAccessor(em, a2, ocid, cls)
+                    walkAccessor(em, a2, ocid, cls, true)
                 }
             }
             case ClassMember.Init(b2) -> walkBlock(em, b2, ocid, cls, 0, scope, acc)
@@ -1221,7 +1221,7 @@ fn walkClassMembers(em: Emitter, members: List<ClassMember>, cls: string) {
             case ClassMember.Constructor(cd) -> {
                 var scope = List<Map<string, bool>>()
                 var acc = List<NameRef>()
-                walkBlock(em, cd.body, ocid, cls, 0, scope, acc)
+                walkParamsAndBody(em, cd.params, FnBody.Block(cd.body), ocid, cls, scope, acc)
             }
             case _ -> {}
         }
@@ -1229,12 +1229,22 @@ fn walkClassMembers(em: Emitter, members: List<ClassMember>, cls: string) {
     em.genericCtxName = savedCtx
 }
 
-fn walkAccessor(em: Emitter, a: PropertyAccessor, ownerCid: int?, ownerName: string?) {
+fn walkAccessor(em: Emitter, a: PropertyAccessor, ownerCid: int?, ownerName: string?, isSet: bool) {
     var scope = List<Map<string, bool>>()
     var acc = List<NameRef>()
-    match (a) {
-        case PropertyAccessor.Expr(e) -> walkExpr(em, e, ownerCid, ownerName, 0, scope, acc)
-        case PropertyAccessor.Block(b) -> walkBlock(em, b, ownerCid, ownerName, 0, scope, acc)
+    if (isSet) {
+        scope.push(Map<string, bool>())
+        scopeBind(scope, "value")
+        match (a) {
+            case PropertyAccessor.Expr(e) -> walkExpr(em, e, ownerCid, ownerName, 0, scope, acc)
+            case PropertyAccessor.Block(b) -> walkBlock(em, b, ownerCid, ownerName, 0, scope, acc)
+        }
+        scope.pop()
+    } else {
+        match (a) {
+            case PropertyAccessor.Expr(e) -> walkExpr(em, e, ownerCid, ownerName, 0, scope, acc)
+            case PropertyAccessor.Block(b) -> walkBlock(em, b, ownerCid, ownerName, 0, scope, acc)
+        }
     }
 }
 
@@ -1245,13 +1255,30 @@ fn walkFnBody(em: Emitter, fb: FnBody, ownerCid: int?, ownerName: string?, lmark
     }
 }
 
+/// Walk a function body with its parameters bound. A parameter that shares a
+/// name with a module function is a local for the capture walk just like a
+/// `let` binding, so a lambda that reads it must capture the parameter.
+fn walkParamsAndBody(em: Emitter, params: List<Param>, body: FnBody, ownerCid: int?, ownerName: string?, scope: List<Map<string, bool>>, acc: List<NameRef>) {
+    scope.push(Map<string, bool>())
+    for (p in params) {
+        scopeBind(scope, p.name)
+    }
+    walkFnBody(em, body, ownerCid, ownerName, 0, scope, acc)
+    scope.pop()
+}
+
 fn walkBlock(em: Emitter, b: Block, ownerCid: int?, ownerName: string?, lmark: int, scope: List<Map<string, bool>>, acc: List<NameRef>) {
+    // Each block owns a scope, so its top-level `let`/`var` bindings are
+    // recorded. A lambda needs them to tell an enclosing local from a module
+    // name of the same name.
+    scope.push(Map<string, bool>())
     for (s in b.stmts) {
         walkStmt(em, s, ownerCid, ownerName, lmark, scope, acc)
     }
     if (let some(e) = b.expr) {
         walkExpr(em, e, ownerCid, ownerName, lmark, scope, acc)
     }
+    scope.pop()
 }
 
 fn walkStmt(em: Emitter, s: Stmt, ownerCid: int?, ownerName: string?, lmark: int, scope: List<Map<string, bool>>, acc: List<NameRef>) {
@@ -1336,11 +1363,10 @@ fn walkExpr(em: Emitter, e: Expr, ownerCid: int?, ownerName: string?, lmark: int
             if (!scopeContainsFrom(scope, lmark, name)) {
                 acc.push(NameRef(name, e.span))
             }
-            var shadowed = false
-            if (len(scope) >= 1) {
-                shadowed = scope[len(scope) - 1].has(name)
-            }
-            if (!shadowed && em.irModule.funcsByName.has(name) && isFnTy(em, e.span)) {
+            // A local in any enclosing scope hides a module function of the
+            // same name. A lambda that reads such a local captures it, so it
+            // must not be lowered to a static trampoline of the function.
+            if (!scopeContainsFrom(scope, 0, name) && em.irModule.funcsByName.has(name) && isFnTy(em, e.span)) {
                 registerTrampoline(em, e.span, name)
             }
         }
@@ -1464,7 +1490,7 @@ fn walkExpr(em: Emitter, e: Expr, ownerCid: int?, ownerName: string?, lmark: int
                 return
             }
             scope.pop()
-            var capsOpt: List<Capture>? = decideCaptures(em, freeNames, ownerCid, ownerName, e.span)
+            var capsOpt: List<Capture>? = decideCaptures(em, freeNames, ownerCid, ownerName, e.span, scope)
             var chosen: List<Capture> = List<Capture>()
             if (let some(c2) = capsOpt) {
                 chosen = c2
@@ -1568,7 +1594,7 @@ fn isFnTy(em: Emitter, span: Span) -> bool {
     false
 }
 
-fn decideCaptures(em: Emitter, free: List<NameRef>, ownerCid: int?, ownerName: string?, span: Span) -> List<Capture>? {
+fn decideCaptures(em: Emitter, free: List<NameRef>, ownerCid: int?, ownerName: string?, span: Span, scope: List<Map<string, bool>>) -> List<Capture>? {
     var seen = Map<string, bool>()
     var caps = List<Capture>()
     var needsThis = false
@@ -1581,32 +1607,38 @@ fn decideCaptures(em: Emitter, free: List<NameRef>, ownerCid: int?, ownerName: s
             continue
         }
         seen[fr.name] = true
-        if (isEnclosingGlobal(em, fr.name)) {
+        // A local in an enclosing scope hides a module function, class,
+        // constant or builtin of the same name, so it is captured even when
+        // the name also exists at module level.
+        var localBound = scopeContainsFrom(scope, 0, fr.name)
+        if (!localBound && isEnclosingGlobal(em, fr.name)) {
             continue
         }
-        if (let some(cid) = ownerCid) {
-            var isField = false
-            if (let some(_) = instanceFieldIndex(em, cid, fr.name)) {
-                isField = true
-            }
-            var isProp = em.propertyIds.has(tripleKey(str(cid), fr.name, "false"))
-            var isMethod = false
-            var mvO2 = em.methodIds.get(pairKey(str(cid), fr.name))
-            if (let some(mv2) = mvO2) {
-                if (!(mv2.isStatic)) {
-                    isMethod = true
+        if (!localBound) {
+            if (let some(cid) = ownerCid) {
+                var isField = false
+                if (let some(_) = instanceFieldIndex(em, cid, fr.name)) {
+                    isField = true
                 }
-            }
-            if (isField || isProp || isMethod) {
-                needsThis = true
-                continue
-            }
-            var isStaticF = false
-            if (let some(_) = staticField(em, cid, fr.name)) {
-                isStaticF = true
-            }
-            if (isStaticF || classConstDefined(em, cid, fr.name)) {
-                continue
+                var isProp = em.propertyIds.has(tripleKey(str(cid), fr.name, "false"))
+                var isMethod = false
+                var mvO2 = em.methodIds.get(pairKey(str(cid), fr.name))
+                if (let some(mv2) = mvO2) {
+                    if (!(mv2.isStatic)) {
+                        isMethod = true
+                    }
+                }
+                if (isField || isProp || isMethod) {
+                    needsThis = true
+                    continue
+                }
+                var isStaticF = false
+                if (let some(_) = staticField(em, cid, fr.name)) {
+                    isStaticF = true
+                }
+                if (isStaticF || classConstDefined(em, cid, fr.name)) {
+                    continue
+                }
             }
         }
         var ty: Ty = Ty.Unknown
@@ -2268,7 +2300,7 @@ fn registerClassInstantiation(em: Emitter, name: string, args: List<Ty>, span: S
     for (m in table.methods) {
         var nps = List<ParamInfo>()
         for (p in m.params) {
-            nps.push(ParamInfo(p.name, subst(p.ty, map), p.hasDefault, p.rest, p.span))
+            nps.push(ParamInfo(p.name, subst(p.ty, map), p.hasDefault, p.rest, p.manual, p.span))
         }
         stabMethods.push(CallableInfo(m.name, m.span, m.visibility, m.isAsync, m.isStatic, m.isOverride, m.isAbstract, m.isFinal, m.operator, m.generics, nps, subst(m.ret, map)))
     }
@@ -2280,7 +2312,7 @@ fn registerClassInstantiation(em: Emitter, name: string, args: List<Ty>, span: S
     if (let some(c) = table.ctor) {
         var nps2 = List<ParamInfo>()
         for (p in c.params) {
-            nps2.push(ParamInfo(p.name, subst(p.ty, map), p.hasDefault, p.rest, p.span))
+            nps2.push(ParamInfo(p.name, subst(p.ty, map), p.hasDefault, p.rest, p.manual, p.span))
         }
         stabCtor = CtorInfo(c.span, c.visibility, nps2)
     }
