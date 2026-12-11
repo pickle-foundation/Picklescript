@@ -87,6 +87,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The x64 backend now caps slot pins so the shared allocator keeps registers
+  for temporaries. A function with many hot slots used to pin every one of the
+  seven Win64 callee-saved registers, which left the linear scan with an empty
+  register set and spilled every temporary home, so each expression node paid
+  a stack round trip. At most three slots are pinned now and the rest of the
+  callee-saved set goes to the scan. `PKL_X64_PIN_LIMIT` overrides the cap, 0
+  disables pins, and a value at or above the register count restores the
+  previous placement.
+
 - Improved runtime performance on both backends. `int` and `byte` list
   elements, class fields, and enum payloads now use tagged immediate storage
   when the value fits, instead of allocating a box per value; values outside

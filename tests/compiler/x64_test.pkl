@@ -3,7 +3,7 @@ module compiler.x64_test
 import { IrTy, IrConst, IrUnOp, IrBinOp, IrInstr, IrTerm, IrParam, IrExtern, IrExport, IrGlobal, IrBlock, IrFunc, IrModule, Callee } from compiler.midend.ir
 import { ObjFunc, ObjOut, f64ToBits, magicDivConst } from compiler.backend.arch
 import { externMayCollect, computeMayGC } from compiler.midend.effects
-import { win64Abi, sysvAbi } from compiler.isa.x64.desc
+import { win64Abi, sysvAbi, PIN_LIMIT } from compiler.isa.x64.desc
 import { FnPlan, analyze, x64LowerModule, x64LowerModuleEx, x64LowerModuleExWith, x64LowerModuleExRelease, x64Dump } from compiler.isa.x64.sel
 import { hex2 } from compiler.isa.x64.enc
 import { DiagnosticSink } from compiler.support.diag
@@ -1317,6 +1317,29 @@ test fn append_owned_lowering_handles_a_two_concat_chain() {
     expect(hasRelocSym(xf, "pickle_str_concat")).toBe(false)
 }
 
+/// A call between the two links keeps the chain sequential. The fused call
+/// would read the first link's operands after that call, so the proof declines
+/// to fuse and the chain lowers to two in-place appends instead.
+test fn append_owned_lowering_rejects_fusion_across_a_call() {
+    let f = appendBody([
+        IrInstr.LoadSlot(10, 1),
+        IrInstr.Const(11, IrConst.Str(1)),
+        IrInstr.Call(12, Callee.Extern(0), [10, 11]),
+        IrInstr.Const(16, IrConst.Str(2)),
+        IrInstr.Const(17, IrConst.Str(3)),
+        IrInstr.Call(18, Callee.Extern(0), [16, 17]),
+        IrInstr.Const(13, IrConst.Str(2)),
+        IrInstr.Call(14, Callee.Extern(0), [12, 13]),
+        IrInstr.StoreSlot(1, 14)
+    ], appendTail())
+    let xf = lowerFExt(f, appendExtern())
+    expect(hasRelocSym(xf, "pickle_str_append_two")).toBe(false)
+    expect(hasRelocSym(xf, "pickle_str_append_owned")).toBe(true)
+    // The interposed call itself is not part of the chain, so it stays a plain
+    // concat. Only the two links become in-place appends.
+    expect(hasRelocSym(xf, "pickle_str_concat")).toBe(true)
+}
+
 /// Three links stay on the proven sequential path. Fusion is only defined for
 /// exactly two links, and skipping the middle call without a fused third
 /// operand would lose it.
@@ -1407,8 +1430,8 @@ fn addFunction(slotTy: IrTy, result: IrTy) -> IrFunc {
 test fn allocation_places_integer_temporaries_in_callee_saved_registers() {
     let func = addFunction(IrTy.Int, IrTy.Int)
     let irModule = mkModuleOne(func)
-    let memory = analyze(irModule, func, computeMayGC(irModule), win64Abi(), false)
-    let registers = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    let memory = analyze(irModule, func, computeMayGC(irModule), win64Abi(), false, PIN_LIMIT)
+    let registers = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true, PIN_LIMIT)
     expect(memory.regOf.has(2)).toBe(false)
     expect(len(registers.allocErrors)).toBe(0)
     // The two operands are short-lived. The result is live through the return
@@ -1472,7 +1495,7 @@ test fn ordinary_entry_point_keeps_blocks_for_a_second_lowering() {
 test fn allocation_leaves_float_temporaries_to_the_xmm_cache() {
     let func = addFunction(IrTy.Float, IrTy.Float)
     let irModule = mkModuleOne(func)
-    let registers = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    let registers = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true, PIN_LIMIT)
     expect(len(registers.allocErrors)).toBe(0)
     expect(len(registers.regOf)).toBe(0)
     expect(len(registers.saveRegs)).toBe(0)
@@ -1485,7 +1508,7 @@ test fn a_managed_value_across_a_collection_keeps_its_cell() {
     body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
     let func = mkFunc("hold", "pkl_hold", IrTy.Unit, [IrTy.Str], [IrBlock(0, body, IrTerm.Return(none))])
     let irModule = mkModuleExtern(func, IrExtern("pickle_mystery_hold", [IrTy.Str], IrTy.Unit))
-    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true, PIN_LIMIT)
     expect(len(plan.allocErrors)).toBe(0)
     // An unknown extern may reach the collector, so the string has to stay
     // visible in its root cell for the whole call range.
@@ -1499,7 +1522,7 @@ test fn an_unmanaged_value_across_a_call_takes_the_first_callee_saved_register()
     body.push(IrInstr.Call(none, Callee.Extern(0), [1]))
     let func = mkFunc("peek", "pkl_peek", IrTy.Unit, [IrTy.Int], [IrBlock(0, body, IrTerm.Return(none))])
     let irModule = mkModuleExtern(func, IrExtern("pickle_list_len", [IrTy.Int], IrTy.Int))
-    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true, PIN_LIMIT)
     expect(len(plan.allocErrors)).toBe(0)
     expect(plan.regOf[1]).toBe(3)
     expect(plan.saveRegs[0]).toBe(3)
@@ -1510,7 +1533,7 @@ test fn a_string_address_constant_writes_its_register_home() {
     body.push(IrInstr.Const(0, IrConst.StrAddr(3)))
     let func = mkFunc("take", "pkl_take", IrTy.Int, List<IrTy>(), [IrBlock(0, body, IrTerm.Return(0))])
     let irModule = mkModuleOne(func)
-    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true, PIN_LIMIT)
     expect(len(plan.allocErrors)).toBe(0)
     // A string address is an Int, not a rematerialised scalar constant, so the
     // allocator places it. The definition must write that register home.
@@ -1529,7 +1552,7 @@ test fn allocation_skips_scalar_constants() {
     body.push(IrInstr.BinOp(2, IrBinOp.Add, 1, 1))
     let func = mkFunc("consts", "pkl_consts", IrTy.Int, List<IrTy>(), [IrBlock(0, body, IrTerm.Return(2))])
     let irModule = mkModuleOne(func)
-    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true)
+    let plan = analyze(irModule, func, computeMayGC(irModule), win64Abi(), true, PIN_LIMIT)
     expect(len(plan.allocErrors)).toBe(0)
     // A constant is rematerialised at each use, so it never needs a home.
     expect(plan.regOf.has(0)).toBe(false)
