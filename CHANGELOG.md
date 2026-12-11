@@ -344,6 +344,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An inline class or enum construction on ARM64 roots the new object in its
+  shadow cell across the registration call. The emitter published the value
+  through `storeTmp`, which writes the destination temp's register when the
+  allocator placed it, so the shadow plan's root cell stayed empty while the
+  call below could collect. The read back after the call used the same
+  register, which the registration call may clobber because the IR call
+  defines the destination rather than crossing it. A payload enum crashed on
+  the first `match`. The emitter now stores and reloads the frame cell
+  directly.
+
 - A mutator that returned a dead span to the managed arena during a collection
   can no longer leave the collector waiting forever. `abiManagedRelease` walks
   the chunk list under `managedChunkLock`, and that loop carries a safepoint
