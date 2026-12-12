@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `try` with only a `finally` no longer fails MIR verification inside a unit
+  function. The tail was treated as the block's value and returned, so a
+  function declared `-> unit` returned an `int64` temp. A unit function runs
+  the block for effect and closes with an empty return; a `try` that is the
+  last statement but followed by a tail expression still emits that
+  expression. New test `tests/compiler/try_finally_test.pkl`.
+
 - An import list may span lines and may end with a trailing comma. The
   parser skipped newlines only after a comma, so `import {` followed by a
   newline reported `expected identifier for import path, found end of line`,
