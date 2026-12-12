@@ -41,6 +41,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The release driver builds and runs on every supported host. `cli/pklc.pkl`
+  read the console through `WriteConsoleW`, the environment through
+  `GetEnvironmentStringsW` and its own path through `GetModuleFileNameW`, so a
+  Linux build of the driver failed to link with six unresolved Win32 symbols.
+  Console output now goes through `runtime.io.abi_stdio`, environment lookups
+  through `cli.host.env` and the self path through the platform-selected
+  `cli.host.host`, which also owns the path separator. `pklc` reports its own
+  target in `help` (`win64`, `linux-x64`, `linux-arm64`, `linux-riscv64`).
+  A driver cross-built for Linux x86-64, AArch64 and riscv64 prints the same
+  help body, `mir --dump` and `lir --dump --target win` as the Windows driver,
+  and a Linux build cross-builds a PE that runs on Windows.
+
+- A Linux build marks its executable. `write_file` creates 0666 less the
+  umask, so a freshly linked ELF could not be executed; `build` and `run` now
+  set 0755 on the image they just wrote. `run` on a POSIX host links and runs
+  the ELF instead of trying to exec a COFF/PE image, and the test lane uses the
+  same helper, which also covers riscv64 (`fchmodat`, not a per-arch syscall
+  number).
+
 - A `try` with only a `finally` no longer fails MIR verification inside a unit
   function. The tail was treated as the block's value and returned, so a
   function declared `-> unit` returned an `int64` temp. A unit function runs
