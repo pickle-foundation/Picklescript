@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A class or struct with an instance `handle` method converts to a matching
+  function type with `as`. The cast binds the receiver into a closure object,
+  the same value a method reference produces, so an object can sit in a
+  `List<Handler>` next to lambdas. The checker admits the cast only when the
+  method's parameters and return type agree with the target function type.
+  Assigning the object directly is still a type mismatch; the diagnostic
+  points at the explicit `as`.
+
 - Compiler diagnostics print `file:line:col`, the source line, and a caret
   under the span, instead of a code and message with no location. The sink
   keeps a source map keyed by the lexer base the loader gives each parsed
