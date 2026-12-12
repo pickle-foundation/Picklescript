@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   annotation, and a class constant may name a sibling declared below it.
   Shapes the resolver cannot type keep the old behavior and still report at
   the use site.
+- A function-value call that throws inside `try` now reaches the `catch`
+  instead of crashing the process. The pending-throw check was only emitted
+  after a direct call, where the callee is known. Every `callind` site now
+  checks too: pass 1 marks the enclosing body as a possible source because an
+  indirect callee cannot be named, and pass 2 branches to the innermost
+  `catch` or leaves the function when the flag is set. New test
+  `tests/compiler/indirect_throw_test.pkl`.
 
 - An empty interpolation such as `"{}"` reports
   ``empty interpolation; use `{{` and `}}` for literal braces`` at the closing
