@@ -97,13 +97,171 @@ class Diagnostic {
     }
 }
 
+/// Spans from different files are numbered in blocks of this stride. The
+/// loader gives each parsed file its own base that is a multiple of this
+/// constant, so `start / SOURCE_STRIDE` selects the source registered for it.
+const SOURCE_STRIDE: int = 1000000000
+
+/// One source file the sink can resolve a span against: its path, its text,
+/// and the byte offset of every line start.
+class SourceFile {
+    var path: string
+    var text: string
+    var lineStarts: List<int>
+
+    constructor(path: string, text: string) {
+        this.path = path
+        this.text = text
+        var starts = List<int>()
+        starts.push(0)
+        let bs = bytes(text)
+        var i = 0
+        while (i < len(bs)) {
+            if ((bs[i] as int) == 10) {
+                starts.push(i + 1)
+            }
+            i = i + 1
+        }
+        this.lineStarts = starts
+    }
+}
+
+/// A span resolved to a printable site: 1-based line and column, the source
+/// line with tabs expanded, and the display columns before the caret.
+class SpanSite {
+    var path: string
+    var line: int
+    var column: int
+    var text: string
+    var pad: int
+
+    constructor(path: string, line: int, column: int, text: string, pad: int) {
+        this.path = path
+        this.line = line
+        this.column = column
+        this.text = text
+        this.pad = pad
+    }
+}
+
+fn isContByte(b: int) -> bool {
+    b >= 128 && b < 192
+}
+
+fn spaceRun(n: int) -> string {
+    var bs = bytes("")
+    var i = 0
+    while (i < n) {
+        bs.push(32 as byte)
+        i = i + 1
+    }
+    str(bs)
+}
+
+/// Resolve a byte offset inside one source file. Tabs expand to the next
+/// multiple of four columns so the printed line and the caret agree.
+fn spanSite(sf: SourceFile, offset: int) -> SpanSite {
+    let bs = bytes(sf.text)
+    let n = len(bs)
+    var at = offset
+    if (at < 0) {
+        at = 0
+    }
+    if (at > n) {
+        at = n
+    }
+    var lineIndex = 0
+    var i = 0
+    while (i < len(sf.lineStarts) && sf.lineStarts[i] <= at) {
+        lineIndex = i
+        i = i + 1
+    }
+    let lineStart = sf.lineStarts[lineIndex]
+    var lineEnd = n
+    if (lineIndex + 1 < len(sf.lineStarts)) {
+        lineEnd = sf.lineStarts[lineIndex + 1] - 1
+    }
+    var shown = bytes("")
+    var shownCol = 0
+    var caretCol = 0
+    i = lineStart
+    while (i < lineEnd) {
+        let b = bs[i] as int
+        if (b == 9) {
+            var spaces = 4 - (shownCol % 4)
+            var k = 0
+            while (k < spaces) {
+                shown.push(32 as byte)
+                k = k + 1
+            }
+            shownCol = shownCol + spaces
+        } else if (b != 13) {
+            shown.push(bs[i])
+            if (!isContByte(b)) {
+                shownCol = shownCol + 1
+            }
+        }
+        if (i < at) {
+            caretCol = shownCol
+        }
+        i = i + 1
+    }
+    SpanSite(sf.path, lineIndex + 1, caretCol + 1, str(shown), caretCol)
+}
+
+/// The `file:line:col` header, the source line, and a caret under the span.
+fn renderSpanSite(site: SpanSite) -> string {
+    let number = str(site.line)
+    let gutter = spaceRun(len(number))
+    var out = "  --> " + site.path + ":" + number + ":" + str(site.column) + "\n"
+    out += " " + gutter + " |\n"
+    out += number + " | " + site.text + "\n"
+    out += " " + gutter + " | " + spaceRun(site.pad) + "^\n"
+    out
+}
+
 class DiagnosticSink {
     var diagnostics: List<Diagnostic>
     var errorsAbort: int
+    var sources: List<SourceFile>
 
     constructor() {
         this.diagnostics = List<Diagnostic>()
         this.errorsAbort = 50
+        this.sources = List<SourceFile>()
+    }
+
+    /// Record a file's text under the lexer base its spans carry. The loader
+    /// calls this as it parses each file, before any diagnostic can point into
+    /// that file.
+    fn addSource(base: int, path: string, text: string) {
+        var index = base / SOURCE_STRIDE
+        if (index < 0) {
+            index = 0
+        }
+        while (len(this.sources) <= index) {
+            this.sources.push(SourceFile("", ""))
+        }
+        this.sources[index] = SourceFile(path, text)
+    }
+
+    fn spanText(sp: Span) -> string {
+        if (sp.start == 0 && sp.end == 0) {
+            return ""
+        }
+        var start = sp.start
+        if (start < 0) {
+            start = 0
+        }
+        let index = start / SOURCE_STRIDE
+        if (index >= len(this.sources)) {
+            return ""
+        }
+        let sf = this.sources[index]
+        if (sf.path == "") {
+            return ""
+        }
+        renderSpanSite(spanSite(sf, start % SOURCE_STRIDE))
     }
 
     fn emit(d: Diagnostic) {
@@ -139,11 +297,10 @@ class DiagnosticSink {
         this.errorCount() >= this.errorsAbort
     }
 
-    /// The errors in this sink as text, one indented block each.
-    ///
-    /// Spans are not resolved here: rendering a caret needs the source text,
-    /// which the sink does not hold. Code and message are what a caller needs to
-    /// act on, and this is what the CLI prints instead of a bare "failed".
+    /// The errors in this sink as text, one block each: the code and message,
+    /// then `file:line:col` with the source line and a caret, then notes and
+    /// suggestions. A span into a source the loader never registered prints no
+    /// location rather than a guess.
     fn renderAll() -> string {
         var out = ""
         let ds = this.diagnostics
@@ -156,6 +313,9 @@ class DiagnosticSink {
                     out += "error -- "
                 }
                 out += ds[i].message + "\n"
+                if (let some(sp) = ds[i].span) {
+                    out += this.spanText(sp)
+                }
                 for (n in ds[i].notes) {
                     out += "    note: " + n.message + "\n"
                 }

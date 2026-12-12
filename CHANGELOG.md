@@ -7,7 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Compiler diagnostics print `file:line:col`, the source line, and a caret
+  under the span, instead of a code and message with no location. The sink
+  keeps a source map keyed by the lexer base the loader gives each parsed
+  file, so an error inside an imported module resolves to that module rather
+  than to the root file.
+
 ### Fixed
+
+- An empty interpolation such as `"{}"` reports
+  ``empty interpolation; use `{{` and `}}` for literal braces`` at the closing
+  brace. The lexer used to place its synthetic end token one character past
+  the brace, so the parser reported `expected an expression, found end of
+  file` with a caret in the wrong column.
 
 - `--target linux-riscv64` directory listings. The riscv64 syscall table had
   AArch64's `O_DIRECTORY` (`0x4000`) and `O_NOFOLLOW` (`0x8000`) copied into
