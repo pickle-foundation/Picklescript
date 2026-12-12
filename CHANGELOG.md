@@ -5,6 +5,20 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `--target linux-riscv64` directory listings. The riscv64 syscall table had
+  AArch64's `O_DIRECTORY` (`0x4000`) and `O_NOFOLLOW` (`0x8000`) copied into
+  it. On riscv64 `0x4000` is `O_DIRECT` and `0x8000` is unrelated, so every
+  `open(..., O_DIRECTORY)` asked the kernel for unbuffered direct I/O,
+  `opendir` failed with `EINVAL`, and `list_dir` answered `none`. riscv64
+  follows asm-generic like x86-64, so the bits are `0x10000` and `0x20000`.
+  A riscv64 host compiler could not scan the runtime and stdlib directories,
+  so it could not build anything. New portable regression test:
+  `tests/runtime/abi_fs_dirent_test.pkl`.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added
