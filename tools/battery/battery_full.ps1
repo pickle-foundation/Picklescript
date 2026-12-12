@@ -348,7 +348,8 @@ if (-not $placeholder) {
 }
 
 # ---- GATE 10: runtime unit suite — the ported runtime tested in Pickle ----
-# The runtime pillar's parallel to GATE7: every `tests/runtime/*_test.pkl` is compiled
+# The runtime pillar's parallel to GATE7: every `tests/runtime/*_test.pkl` plus
+# the Windows-only `*_win.pkl` fixtures is compiled
 # by the ported test driver (AOT-built cli/test.pkl), lowered with the pickle
 # runtime sources, spawned, and must report 0 failures — the ported runtime is exercised
 # by Pickle, with no Rust harness and no Rust interpreter in the loop. (The Rust `test`
@@ -366,7 +367,8 @@ if (-not $placeholder) {
     $pklcTestAbs = Abs $pklcTest
     $g10dirAbs = Abs $g10dir
     $g10items = @()
-    foreach ($f in @(Get-ChildItem "tests\runtime\*_test.pkl")) {
+    $g10files = @(Get-ChildItem "tests\runtime\*_test.pkl") + @(Get-ChildItem "tests\runtime\*_win.pkl")
+    foreach ($f in $g10files) {
         $g10items += [pscustomobject]@{
             gate = "GATE10"; tag = $f.BaseName
             kind = "result"; exitOnly = $false
@@ -378,7 +380,7 @@ if (-not $placeholder) {
         }
     }
     $g10r = Invoke-GateShards $g10items (Join-Path $g10dirAbs "g10.spec") (Join-Path $g10dirAbs "g10res")
-    foreach ($f in @(Get-ChildItem "tests\runtime\*_test.pkl")) {
+    foreach ($f in $g10files) {
         $cap = Join-Path $g10dirAbs ("g10_" + $f.BaseName + ".txt")
         foreach ($l in (Get-Content -LiteralPath $cap -ErrorAction SilentlyContinue | Select-String "test result:")) {
             if ($l.Line -match "test result: (\d+) passed; (\d+) failed") {

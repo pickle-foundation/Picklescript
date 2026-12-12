@@ -8,7 +8,8 @@
 # Gates:
 #   LITE GATE7  - the compiler corpus (tests\compiler\*_test.pkl), exit-only,
 #                 like GATE7's ancestral semantics, sharded.
-#   LITE GATE10 - the runtime suite (tests\runtime\*_test.pkl), requires exit 0 and
+#   LITE GATE10 - the runtime suite (tests\runtime\*_test.pkl plus the
+#                 Windows-only *_win.pkl fixtures), requires exit 0 and
 #                 zero failing tests per module, sharded.
 #
 # Parity gates (IR/IRX/lex/stdout goldens, mains 12/12b, CLI/UNCAUGHT, GATE8)
@@ -121,8 +122,9 @@ if ($g7r.fail -ne 0) {
 if ($SkipRuntime) {
     Write-Output "LITE GATE10 RUNTIME SUITE: SKIPPED (-SkipRuntime)"
 } else {
+    $g10files = @(Get-ChildItem "tests\runtime\*_test.pkl") + @(Get-ChildItem "tests\runtime\*_win.pkl")
     $g10items = @()
-    foreach ($f in @(Get-ChildItem "tests\runtime\*_test.pkl")) {
+    foreach ($f in $g10files) {
         $g10items += [pscustomobject]@{
             gate = "LITE-GATE10"; tag = $f.BaseName
             kind = "result"; exitOnly = $false
@@ -137,7 +139,7 @@ if ($SkipRuntime) {
     }
     $g10r = Invoke-LiteShards $g10items (Join-Path $gdir "lite_g10.spec") (Join-Path $gdir "lite_g10res")
     $g10pass = 0; $g10fail = 0
-    foreach ($f in @(Get-ChildItem "tests\runtime\*_test.pkl")) {
+    foreach ($f in $g10files) {
         $cap = Join-Path $gdir ("lite_g10_" + $f.BaseName + ".txt")
         foreach ($l in (Get-Content -LiteralPath $cap -ErrorAction SilentlyContinue | Select-String "test result:")) {
             if ($l.Line -match "test result: (\d+) passed; (\d+) failed") {
