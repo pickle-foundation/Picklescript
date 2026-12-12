@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `match` arm body may be a bare `return`, `break` or `continue`. The
+  parser wraps the statement in the same block an arm already accepts, so
+  `case Shape.Circle(r) -> return r * 2` means what
+  `case Shape.Circle(r) -> { return r * 2 }` means. Before, the parser
+  expected an expression and reported `expected an expression, found ?` at
+  the keyword.
+
 - An unannotated module `const` or top-level `var`, class constant, or class
   field now takes its type from its initializer. Literals, identifiers,
   arithmetic, comparisons, bitwise operators, unary operators, casts,
