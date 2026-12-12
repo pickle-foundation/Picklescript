@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Assigning the object directly is still a type mismatch; the diagnostic
   points at the explicit `as`.
 
+- Calls to user-defined functions, methods, static methods, constructors and
+  generic functions accept named arguments:
+  `connect(host: "example.com", tls: true)`. Positional arguments come first,
+  a named call may skip a defaulted parameter, and the named arguments may be
+  written in any order. An unknown name, a repeated name, a positional
+  argument after a named one, a named rest parameter and a named argument
+  combined with a spread are rejected with a note. Builtins, function values
+  and enum variants stay positional.
+
 - Compiler diagnostics print `file:line:col`, the source line, and a caret
   under the span, instead of a code and message with no location. The sink
   keeps a source map keyed by the lexer base the loader gives each parsed

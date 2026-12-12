@@ -2268,7 +2268,7 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                     return Ty.Unknown
                 }
                 if (let some(ctor) = c.ctor) {
-                    if (argsUseDefaults(ctor.params, args)) {
+                    if (argsUseDefaults(ctor.params, args) || argsHaveNamed(args)) {
                         checkArgsInfo(ck, e, ctor.params, args)
                     } else {
                         var cps = List<Ty>()
@@ -2374,14 +2374,14 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
             if (let some(entry) = ck.resolved.types.get(stName)) {
                 let gname = entryName(entry)
                 if (let some(m) = findMethod(ck, gname, smName)) {
-                    if (argsUseDefaults(m.params, args)) {
+                    if (argsUseDefaults(m.params, args) || argsHaveNamed(args)) {
                         checkArgsInfo(ck, e, m.params, args)
                         checkManualArgs(ck, manualFlagsOf(m.params), args)
                         return methodRetTy(ck, m, Map<string, Ty>())
                     }
                 }
                 if (let some(nc) = findNamedCtor(ck, gname, smName)) {
-                    if (argsUseDefaults(nc.params, args)) {
+                    if (argsUseDefaults(nc.params, args) || argsHaveNamed(args)) {
                         checkArgsInfo(ck, e, nc.params, args)
                         match (entry) {
                             case TypeTableEntry.Class(c) -> { return Ty.Class(c.name, tyVars(c.generics)) }
@@ -2440,7 +2440,7 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                 if (recvName != "") {
                     if (let some(m) = findMethod(ck, recvName, dmName)) {
                         manualFlags = manualFlagsOf(m.params)
-                        if (argsUseDefaults(m.params, args)) {
+                        if (argsUseDefaults(m.params, args) || argsHaveNamed(args)) {
                             var infos = List<ParamInfo>()
                             for (mp in m.params) {
                                 infos.push(ParamInfo(mp.name, subst(mp.ty, recvArgs), mp.hasDefault, mp.rest, mp.manual, mp.span))
@@ -2935,32 +2935,46 @@ fn inferGenericCall(ck: Checker, e: Expr, f: CallableInfo, args: List<CallArg>) 
     for (a in args) {
         let t = checkExpr(ck, a.value)
         got[spanKey(a.value.span)] = t
-        if (isNoneStr(a.name)) {
-            if (a.spread) {
-                // A spread supplies every remaining parameter from one
-                // list: infer each from the list's element type.
-                var elem = Ty.Unknown
-                var isList = false
-                match (t) {
-                    case Ty.List(inner) -> {
-                        elem = inner
-                        isList = true
-                    }
-                    case _ -> {}
+        if (!isNoneStr(a.name)) {
+            var an = ""
+            if (let some(s) = a.name) {
+                an = s
+            }
+            // A named argument infers from the parameter its name matches.
+            var ni = 0
+            while (ni < len(f.params)) {
+                if (!f.params[ni].rest && f.params[ni].name == an) {
+                    inferFrom(f.params[ni].ty, t, map)
                 }
-                if (isList && !spreadDone) {
-                    var j = position
-                    while (j < len(f.params)) {
-                        inferFrom(f.params[j].ty, elem, map)
-                        j = j + 1
-                    }
-                    spreadDone = true
+                ni = ni + 1
+            }
+        } else if (a.spread) {
+            // A spread supplies every remaining parameter from one
+            // list: infer each from the list's element type.
+            var elem = Ty.Unknown
+            var isList = false
+            match (t) {
+                case Ty.List(inner) -> {
+                    elem = inner
+                    isList = true
                 }
-            } else if (position < len(f.params)) {
+                case _ -> {}
+            }
+            if (isList && !spreadDone) {
+                var j = position
+                while (j < len(f.params)) {
+                    inferFrom(f.params[j].ty, elem, map)
+                    j = j + 1
+                }
+                spreadDone = true
+            }
+            position = position + 1
+        } else {
+            if (position < len(f.params)) {
                 inferFrom(f.params[position].ty, t, map)
             }
+            position = position + 1
         }
-        position = position + 1
     }
     var missing = List<string>()
     for (g in f.generics) {
@@ -2985,11 +2999,11 @@ fn inferGenericCall(ck: Checker, e: Expr, f: CallableInfo, args: List<CallArg>) 
         err(ck, e.span, "cannot infer the type argument{plural} {names} for `{f.name}`; specify them explicitly like `{f.name}<...>(...)`")
         return none
     }
-    var params = List<Ty>()
+    var infos = List<ParamInfo>()
     for (p in f.params) {
-        params.push(subst(p.ty, map))
+        infos.push(ParamInfo(p.name, subst(p.ty, map), p.hasDefault, p.rest, p.manual, p.span))
     }
-    checkArgsTyped(ck, e, params, args, got)
+    checkArgsInfoGot(ck, e, infos, args, got)
     var ret = subst(f.ret, map)
     // Calling an inferred `async fn` returns the future, not the body's
     // result: the future is a captured zero-argument function `() -> R`.
@@ -3024,6 +3038,22 @@ fn argsUseDefaults(params: List<ParamInfo>, args: List<CallArg>) -> bool {
 }
 
 fn checkArgsInfo(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallArg>) {
+    checkArgsInfoGot(ck, e, params, args, Map<string, Ty>())
+}
+
+/// Check a call against declaration parameters. `got` holds the type every
+/// argument already checked to; a generic call checks its arguments once to
+/// infer the type arguments, so the second pass must not check them again or
+/// the diagnostics would double up.
+fn checkArgsInfoGot(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallArg>, got: Map<string, Ty>) {
+    if (argsHaveNamed(args)) {
+        checkArgsInfoNamed(ck, e, params, args, got)
+        return
+    }
+    checkArgsInfoPositional(ck, e, params, args, got)
+}
+
+fn checkArgsInfoPositional(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallArg>, got: Map<string, Ty>) {
     var restTy: Ty? = none
     var pi = len(params) - 1
     while (pi >= 0) {
@@ -3050,16 +3080,6 @@ fn checkArgsInfo(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallA
     }
     var position = 0
     for (a in args) {
-        if (!isNoneStr(a.name)) {
-            var an = ""
-            if (let some(s) = a.name) {
-                an = s
-            }
-            errNote(ck, a.span, "named argument `" + an + "` is not supported for this call", "positional arguments are expected here")
-            let _ = checkExpr(ck, a.value)
-            position = position + 1
-            continue
-        }
         if (a.spread) {
             let _ = checkExpr(ck, a.value)
             position = position + 1
@@ -3067,11 +3087,19 @@ fn checkArgsInfo(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallA
         }
         if (position < fixed) {
             let want = params[position].ty
-            let got = checkExprExpecting(ck, a.value, want)
-            checkAssignable(ck, want, adoptEmptyList(ck, a.value, want, got), a.span, "argument")
+            if (let some(t) = got.get(spanKey(a.value.span))) {
+                checkAssignable(ck, want, adoptEmptyList(ck, a.value, want, t), a.span, "argument")
+            } else {
+                let gotTy = checkExprExpecting(ck, a.value, want)
+                checkAssignable(ck, want, adoptEmptyList(ck, a.value, want, gotTy), a.span, "argument")
+            }
         } else if (let some(rt) = restTy) {
-            let got = checkExpr(ck, a.value)
-            checkAssignable(ck, rt, got, a.span, "argument")
+            if (let some(t) = got.get(spanKey(a.value.span))) {
+                checkAssignable(ck, rt, t, a.span, "argument")
+            } else {
+                let gotTy = checkExpr(ck, a.value)
+                checkAssignable(ck, rt, gotTy, a.span, "argument")
+            }
         } else {
             let _ = checkExpr(ck, a.value)
             err(ck, e.span, "too many arguments in call")
@@ -3079,12 +3107,6 @@ fn checkArgsInfo(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallA
         position = position + 1
     }
     if (position < fixed && !hasSpread) {
-        var allNamed = true
-        for (a in args) {
-            if (isNoneStr(a.name)) {
-                allNamed = false
-            }
-        }
         var missingRequired = false
         var mj = position
         while (mj < fixed) {
@@ -3093,28 +3115,107 @@ fn checkArgsInfo(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallA
             }
             mj = mj + 1
         }
-        if (missingRequired && allNamed) {
-            var joined = ""
-            var plural = ""
-            var missCount = 0
-            mj = position
-            while (mj < fixed) {
-                if (!params[mj].hasDefault) {
-                    if (missCount > 0) {
-                        joined = joined + ", "
+        if (missingRequired) {
+            if (len(args) == 0) {
+                // A call with no arguments at all names the required
+                // parameters, the same way the named path does.
+                var joined = ""
+                var plural = ""
+                var missCount = 0
+                mj = position
+                while (mj < fixed) {
+                    if (!params[mj].hasDefault) {
+                        if (missCount > 0) {
+                            joined = joined + ", "
+                        }
+                        joined = joined + "`" + params[mj].name + "`"
+                        missCount = missCount + 1
                     }
-                    joined = joined + "`" + params[mj].name + "`"
-                    missCount = missCount + 1
+                    mj = mj + 1
                 }
-                mj = mj + 1
+                if (missCount != 1) {
+                    plural = "s"
+                }
+                errNote(ck, e.span, "missing argument" + plural + " for parameter" + plural + " " + joined, "all required parameters must be supplied")
+            } else {
+                err(ck, e.span, "expected {fixed} argument(s), found {position}")
             }
-            if (missCount != 1) {
-                plural = "s"
-            }
-            errNote(ck, e.span, "missing argument" + plural + " for parameter" + plural + " `" + joined + "`", "all required parameters must be supplied")
-        } else if (missingRequired) {
-            err(ck, e.span, "expected {fixed} argument(s), found {position}")
         }
+    }
+}
+
+fn checkArgsInfoNamed(ck: Checker, e: Expr, params: List<ParamInfo>, args: List<CallArg>, got: Map<string, Ty>) {
+    var names = List<string>()
+    var restName: string? = none
+    for (p in params) {
+        if (p.rest) {
+            restName = p.name
+        } else {
+            names.push(p.name)
+        }
+    }
+    let plan = planCallArgs(names, restName, args, e.span)
+    if (plan.problem != "") {
+        if (plan.problemNote == "") {
+            err(ck, plan.problemSpan, plan.problem)
+        } else {
+            errNote(ck, plan.problemSpan, plan.problem, plan.problemNote)
+        }
+        // Keep checking the argument expressions so one bad name does not
+        // hide the errors inside the other arguments.
+        for (a in args) {
+            let _ = checkExpr(ck, a.value)
+        }
+        return
+    }
+    var i = 0
+    while (i < len(params)) {
+        if (!params[i].rest) {
+            if (let some(a) = plan.slots[i]) {
+                if (a.spread) {
+                    let _ = checkExpr(ck, a.value)
+                } else {
+                    let want = params[i].ty
+                    if (let some(t) = got.get(spanKey(a.value.span))) {
+                        checkAssignable(ck, want, adoptEmptyList(ck, a.value, want, t), a.span, "argument")
+                    } else {
+                        let gotTy = checkExprExpecting(ck, a.value, want)
+                        checkAssignable(ck, want, adoptEmptyList(ck, a.value, want, gotTy), a.span, "argument")
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    var missing = List<string>()
+    i = 0
+    while (i < len(params)) {
+        if (!params[i].rest && !params[i].hasDefault) {
+            var provided = false
+            if (let some(_) = plan.slots[i]) {
+                provided = true
+            }
+            if (!provided) {
+                missing.push(params[i].name)
+            }
+        }
+        i = i + 1
+    }
+    if (len(missing) > 0) {
+        var joined = ""
+        var mi = 0
+        while (mi < len(missing)) {
+            if (mi > 0) {
+                joined = joined + ", "
+            }
+            joined = joined + "`" + missing[mi] + "`"
+            mi = mi + 1
+        }
+        var plural = ""
+        if (len(missing) != 1) {
+            plural = "s"
+        }
+        errNote(ck, e.span, "missing argument" + plural + " for parameter" + plural + " " + joined, "all required parameters must be supplied")
     }
 }
 
