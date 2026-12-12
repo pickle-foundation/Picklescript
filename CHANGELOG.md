@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A finished task's heap returns to the shared allocation buckets. A spawned
+  thread now reuses spans released by any thread, and its unused chunk tail is
+  released when its body returns, so a spawn-per-request server grows by its
+  live set instead of by every byte it has ever allocated. New test
+  `tests/runtime/abi_threads_test.pkl` case
+  `a_finished_task_heap_is_reused_by_the_next_task`.
+
 - A `match` arm body may be a bare `return`, `break` or `continue`. The
   parser wraps the statement in the same block an arm already accepts, so
   `case Shape.Circle(r) -> return r * 2` means what
