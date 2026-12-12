@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A list literal with an annotated element type checks every entry against
+  that type instead of inferring a container from its first entry. Two
+  implementors of one interface or subclasses of one base class now widen:
+  `let nodes: List<Node> = [A(), B()]` builds. Before, the second entry
+  reported `type mismatch in array element: expected A, found B`. An
+  unannotated literal still takes its type from the first entry.
+
 - A `match` arm body may be a bare `return`, `break` or `continue`. The
   parser wraps the statement in the same block an arm already accepts, so
   `case Shape.Circle(r) -> return r * 2` means what
