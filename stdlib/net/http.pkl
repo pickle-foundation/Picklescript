@@ -32,7 +32,12 @@ module std.net.http
 //
 // KEEP-ALIVE. HTTP/1.1 is persistent by default; HTTP/1.0 is not, unless the
 // peer sends `Connection: keep-alive`. `HttpRequest.closeAfter` and
-// `HttpResponse.closeAfter` are the computed decision for that message.
+// `HttpResponse.closeAfter` are the computed decision for that message, and a
+// handler may set `HttpResponse.closeAfter` to end the connection.
+//
+// IDLE. A kept-alive socket that stays quiet pins the task serving it, so
+// `HttpServer.idleTimeoutMs` bounds the wait for the next request. A timeout
+// is a clean close: the peer simply gets no further response.
 //
 // ERRORS. Every parse/framing failure returns `none` and records a
 // `NetError` in `HttpConn.lastError()`. End of stream before a message starts
@@ -46,7 +51,7 @@ module std.net.http
 // `HttpServer.serveOnceDetached` runs the same accept-and-serve path on a new
 // task, so a caller can run several workers against one listener.
 
-import { Conn, NetError, TcpStream, TcpListener, ERR_NONE, ERR_OTHER, ERR_PROTOCOL, ERR_TOO_LARGE, READ_CHUNK } from std.net
+import { Conn, NetError, TcpStream, TcpListener, ERR_NONE, ERR_OTHER, ERR_TIMEOUT, ERR_PROTOCOL, ERR_TOO_LARGE, READ_CHUNK } from std.net
 import { Task, spawn } from std.thread
 
 // ---------------------------------------------------------------------------
@@ -61,6 +66,12 @@ const HTTP_MAX_BODY: int = 8388608
 const HTTP_MAX_LINE: int = 8192
 /// Longest chunk-size line (size plus extensions).
 const HTTP_MAX_CHUNK_LINE: int = 1024
+
+/// Idle bound a detached worker uses when the server left `idleTimeoutMs` at
+/// 0. A finite default matters most here: `serveOnceDetached` exists to run one
+/// worker per connection, and a browser keeps a pool of sockets open without
+/// sending anything.
+const DETACHED_IDLE_MS: int = 30000
 
 const BODY_NONE: int = 0
 const BODY_LENGTH: int = 1
@@ -662,6 +673,12 @@ fn requestWantsKeepAlive(req: HttpRequest) -> bool {
 }
 
 fn responseWantsKeepAlive(res: HttpResponse) -> bool {
+    // A handler's decision wins over the header text. `serveConn` breaks its
+    // loop on this flag, and the serializer emits `Connection: close` for it,
+    // so setting `closeAfter` is enough on its own.
+    if (res.closeAfter) {
+        return false
+    }
     if (headerHasToken(res.headers, "Connection", "close")) {
         return false
     }
@@ -1796,12 +1813,28 @@ class HttpServer {
     var handler: fn (HttpRequest) -> HttpResponse
     var error: NetError
     var closed: bool
+    /// How long a kept-alive connection may wait for its next request before
+    /// `serveConn` closes it. 0 disables the bound for `serveOnce` and
+    /// `serveOnceTimeout`; a detached worker falls back to `DETACHED_IDLE_MS`.
+    var idleTimeoutMs: int
 
     constructor(listener: TcpListener, handler: fn (HttpRequest) -> HttpResponse) {
         this.listener = listener
         this.handler = handler
         this.error = NetError()
         this.closed = false
+        this.idleTimeoutMs = 0
+    }
+
+    /// Set the idle bound and return the server, so a bind-and-route chain can
+    /// stay one expression. Negative values mean "no bound", like 0.
+    fn setIdleTimeout(ms: int) -> HttpServer {
+        if (ms < 0) {
+            this.idleTimeoutMs = 0
+        } else {
+            this.idleTimeoutMs = ms
+        }
+        this
     }
 
     static fn bind(host: string, port: int, handler: fn (HttpRequest) -> HttpResponse, err: NetError? = none) -> HttpServer? {
@@ -1819,9 +1852,22 @@ class HttpServer {
         this.error
     }
 
-    /// Serve requests on one already-accepted transport (plain or TLS).
-    /// Returns the number of requests handled and closes the connection.
+    /// Serve requests on one already-accepted transport (plain or TLS) until
+    /// the peer closes, a response says close, or no next request arrives
+    /// within `idleTimeoutMs`. Returns the number of requests handled and
+    /// closes the connection. An idle timeout is a clean close: `lastError()`
+    /// stays clear for it.
     fn serveConn(conn: Conn) -> int {
+        this.serveAccepted(conn, this.idleTimeoutMs)
+    }
+
+    /// One accepted connection with an explicit idle bound (0 disables it).
+    /// `serveConn` uses the server field; a detached worker passes the finite
+    /// default it was started with instead of mutating shared server state.
+    fn serveAccepted(conn: Conn, idleMs: int) -> int {
+        if (idleMs > 0) {
+            let _ = conn.setRecvTimeoutMs(idleMs)
+        }
         let hc = HttpConn(conn)
         var served = 0
         while (true) {
@@ -1829,7 +1875,9 @@ class HttpServer {
             match (reqOpt) {
                 case none -> {
                     let e = hc.lastError()
-                    if (e.isSet()) {
+                    // A quiet kept-alive peer is the bound doing its job, not
+                    // a transport failure worth reporting to the caller.
+                    if (e.isSet() && e.kind != ERR_TIMEOUT) {
                         this.error.copyFrom(e)
                     }
                     break
@@ -1878,7 +1926,8 @@ class HttpServer {
         }
     }
 
-    /// `serveOnce` with a bound on how long to wait for the peer.
+    /// `serveOnce` with a bound on `acceptTimeout` only. It does not bound the
+    /// connection once accepted; use `idleTimeoutMs` for that.
     fn serveOnceTimeout(ms: int) -> bool {
         if (this.closed) {
             this.error.set(ERR_OTHER, 0, "server is closed")
@@ -1886,7 +1935,7 @@ class HttpServer {
         }
         match (this.listener.acceptTimeout(ms)) {
             case some(t) -> {
-                this.serveConn(t)
+                this.serveAccepted(t, this.idleTimeoutMs)
                 true
             }
             case none -> {
@@ -1896,17 +1945,39 @@ class HttpServer {
         }
     }
 
+    /// Detached worker body. Kept as its own void method because a lambda
+    /// whose last statement is a match is typed from its arms, and `spawn`
+    /// requires a `() -> void` body.
+    fn serveDetachedWorker(ms: int, idleMs: int) {
+        match (this.listener.acceptTimeout(ms)) {
+            case some(t) -> {
+                let _ = this.serveAccepted(t, idleMs)
+            }
+            case none -> {
+                let _ = this.error.copyFrom(this.listener.lastError())
+            }
+        }
+    }
+
     /// Accept and serve one connection on a new task. `none` when the server
-    /// is already closed; the caller joins the task to wait for the
-    /// connection to finish. Several detached workers may share one listener.
+    /// is already closed; the caller joins the task to wait for the connection
+    /// to finish. Several detached workers may share one listener.
+    ///
+    /// The worker closes a kept-alive connection that stays quiet for
+    /// `idleTimeoutMs`, or `DETACHED_IDLE_MS` when the server left it at 0, so
+    /// an idle peer cannot pin the task forever.
     fn serveOnceDetached(ms: int) -> Task? {
         if (this.closed) {
             this.error.set(ERR_OTHER, 0, "server is closed")
             return none
         }
         let srv = this
+        var idle = this.idleTimeoutMs
+        if (idle <= 0) {
+            idle = DETACHED_IDLE_MS
+        }
         spawn(fn () {
-            let _ = srv.serveOnceTimeout(ms)
+            srv.serveDetachedWorker(ms, idle)
         })
     }
 

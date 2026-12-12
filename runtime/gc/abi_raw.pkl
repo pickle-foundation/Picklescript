@@ -332,9 +332,10 @@ const MANAGED_CHUNK: int = 1048576
 const MANAGED_MAX_BUMP: int = 262144
 /// Chunk header in front of the bump area: `[previous chunk, chunk size]`.
 /// `abiManagedRelease` walks this list to recognise arena blocks. Bit 0 of the
-/// size word marks a process-wide chunk. Per-thread chunks stay unflagged: a
-/// block from one must never enter the shared free buckets, because the owning
-/// thread's bump pointer would hand the same bytes out again.
+/// size word marks a process-wide chunk. A private chunk needs no mark: a dead
+/// span always lies behind its owner's bump pointer, so returning it to the
+/// shared buckets cannot be handed out twice. Only the unused tail (the part
+/// above `used`) is released in bulk, and only after the owner stops bumping.
 const MANAGED_CHUNK_HEADER: int = 16
 const MANAGED_MAIN_FLAG: int = 1
 /// Free-list buckets. Sizes up to 8 KiB get an exact 8-byte bucket, which is
@@ -377,6 +378,17 @@ var parallelMode: int = 0
 /// block on a lock whose owner can never run again.
 var managedChunkLock: int = 0
 
+/// Serialises the shared free buckets once `spawn` turns on parallel mode.
+/// Serial allocation reaches the buckets from one thread, so it needs no lock;
+/// the parallel path takes this lock around each take/give. Lock order is
+/// always chunk lock (released) then bins lock, never the two held together.
+var managedBinsLock: int = 0
+
+/// Hint for the parallel allocator: the number of blocks sitting in the shared
+/// buckets. It is only a hint, read without the lock, so a stale zero does not
+/// lose a block; it just bumps one more span before looking again.
+var managedFreeCount: int = 0
+
 fn abiRawParallelMode() -> int {
     return parallelMode
 }
@@ -385,12 +397,16 @@ fn abiRawParallelMode() -> int {
 /// world lock still serialises Pickle execution, so the flip is observed by
 /// every thread at a call boundary.
 ///
+/// The shared bucket array is created here, on the one thread that still
+/// exists, so the parallel take/give paths never race on its lazy init.
+///
 /// Zeroing `managedArenaCap` is what keeps the emitter's inline allocation
 /// fast path free of a mode test. That path's existing `used + n <= cap`
 /// check now fails on every request, so the call reaches `abiManagedAlloc`,
 /// whose `parallelMode` branch owns the per-thread arena. The registry gets
 /// the same treatment in `abiEngineParallelOn`.
 fn abiRawSetParallel() {
+    managedFreeInit()
     parallelMode = 1
     managedArenaCap = 0
     abiEngineParallelOn()
@@ -411,6 +427,13 @@ fn managedChunkNew() -> int {
 /// Per-thread bump allocation. The thread's record is private, so `base`,
 /// `used` and `cap` need no atomics: only the chunk-list link is shared, and
 /// that happens once per megabyte under `managedChunkLock`.
+///
+/// Freed blocks come first. The collector releases dead objects from every
+/// thread into the shared buckets, and a dead span is always behind its
+/// owner's bump pointer, so any thread may reuse it. Without this lookup a
+/// spawned worker's garbage was never reusable: `parallelMode` bypassed the
+/// serial bucket path, and a server grew by the total bytes it had ever
+/// allocated instead of by its live set.
 fn abiManagedAllocParallel(n: int) -> int {
     // Every Pickle thread registers its shadow node in the function prologue,
     // so the lock-free lookup answers here. The locking form stays as the
@@ -425,7 +448,16 @@ fn abiManagedAllocParallel(n: int) -> int {
     abiGcPoll()
     let rec = self as *int
     unsafe {
+        if (managedFreeCount > 0) {
+            let reused = managedTakeShared(n)
+            if (reused != 0) {
+                return reused
+            }
+        }
         if (rec[SHADOW_W_ARENA_BASE] == 0 || rec[SHADOW_W_ARENA_USED] + n > rec[SHADOW_W_ARENA_CAP]) {
+            let oldBase = rec[SHADOW_W_ARENA_BASE]
+            let oldUsed = rec[SHADOW_W_ARENA_USED]
+            let oldCap = rec[SHADOW_W_ARENA_CAP]
             rawLockAcquire((&managedChunkLock) as int)
             let base = managedChunkNew()
             rawLockRelease((&managedChunkLock) as int)
@@ -433,6 +465,12 @@ fn abiManagedAllocParallel(n: int) -> int {
             rec[SHADOW_W_ARENA_BASE] = base
             rec[SHADOW_W_ARENA_USED] = 0
             rec[SHADOW_W_ARENA_CAP] = MANAGED_CHUNK - MANAGED_CHUNK_HEADER
+            // The old chunk's bump tail is dead as soon as the record points
+            // at the new chunk. Releasing it before `used` moves keeps every
+            // byte of the chunk either live or available to the shared bins.
+            if (oldBase != 0 && oldCap > oldUsed) {
+                managedGiveShared(oldBase + oldUsed, oldCap - oldUsed)
+            }
         }
         let addr = rec[SHADOW_W_ARENA_BASE] + rec[SHADOW_W_ARENA_USED]
         rec[SHADOW_W_ARENA_USED] = rec[SHADOW_W_ARENA_USED] + n
@@ -510,13 +548,35 @@ fn managedGive(block: int, size: int) {
         (block as *int)[1] = bytes
     }
     managedBinSetHead(bin, block)
+    managedFreeCount = managedFreeCount + 1
+}
+
+/// Give a block to the shared buckets. Parallel callers hold no other lock:
+/// the chunk walk releases `managedChunkLock` before reaching here.
+///
+/// The bucket code can hit a loop-header safepoint poll, so it runs inside a
+/// runtime-internal critical section: parking here would leave the bins lock
+/// held while the collector waits for this thread at the barrier, and the
+/// collector's own sweep then blocks on the same lock.
+fn managedGiveShared(block: int, size: int) {
+    if (block == 0) {
+        return
+    }
+    shadowCriticalEnter()
+    unsafe {
+        let lockAddr = (&managedBinsLock) as int
+        rawLockAcquire(lockAddr)
+        managedGive(block, size)
+        rawLockRelease(lockAddr)
+    }
+    shadowCriticalExit()
 }
 
 /// Hand a block back at exactly `size` bytes, returning the unused tail to its
-/// own bucket. Without the split, a coarse power-of-two bucket silently loses
-/// the difference every time a larger block serves a smaller request: the
-/// caller records only the size it asked for, so the excess can never be
-/// released again.
+/// own bucket. Without the split, a coarse bucket silently loses the
+/// difference every time a larger block serves a smaller request: the caller
+/// records only the size it asked for, so the excess can never be released
+/// again.
 fn managedTakeSplit(block: int, blockSize: int, size: int) -> int {
     let remainder = blockSize - size
     if (remainder >= 16) {
@@ -525,12 +585,10 @@ fn managedTakeSplit(block: int, blockSize: int, size: int) -> int {
     return block
 }
 
-/// Pop a block that can hold `size` bytes, or 0. Exact buckets match on the
-/// first block; the power-of-two buckets can mix sizes, so those walk until a
-/// block is large enough (the common case is the head).
-fn managedTake(size: int) -> int {
-    managedFreeInit()
-    let bin = managedBinOf(size)
+/// Pop a block from one bucket that can hold `size` bytes, or 0. The exact
+/// small buckets match on the first block; the five coarse buckets can mix
+/// sizes, so those walk until a block is large enough.
+fn managedTakeFromBin(bin: int, size: int) -> int {
     var head = managedBinHead(bin)
     if (head == 0) {
         return 0
@@ -545,6 +603,7 @@ fn managedTake(size: int) -> int {
             next = (head as *int)[0]
         }
         managedBinSetHead(bin, next)
+        managedFreeCount = managedFreeCount - 1
         return managedTakeSplit(head, headSize, size)
     }
     var prev = head
@@ -563,6 +622,7 @@ fn managedTake(size: int) -> int {
                 next = (cur as *int)[0]
                 (prev as *int)[0] = next
             }
+            managedFreeCount = managedFreeCount - 1
             return managedTakeSplit(cur, curSize, size)
         }
         prev = cur
@@ -570,7 +630,48 @@ fn managedTake(size: int) -> int {
             cur = (cur as *int)[0]
         }
     }
-    return 0
+    0
+}
+
+/// Pop a block that can hold `size` bytes, or 0. The primary bucket is the one
+/// the request size maps to; when it is empty, the five coarse buckets are
+/// tried largest-first so a released 1 MiB tail can serve small objects too.
+fn managedTake(size: int) -> int {
+    managedFreeInit()
+    let primary = managedBinOf(size)
+    let direct = managedTakeFromBin(primary, size)
+    if (direct != 0) {
+        return direct
+    }
+    var bin = 0
+    if (size <= MANAGED_BIN_LIMIT) {
+        bin = MANAGED_SMALL_BINS
+    } else {
+        bin = primary + 1
+    }
+    while (bin < MANAGED_BIN_COUNT) {
+        let got = managedTakeFromBin(bin, size)
+        if (got != 0) {
+            return got
+        }
+        bin = bin + 1
+    }
+    0
+}
+
+/// Take from the shared buckets under the bins lock. The bucket walk loops, so
+/// it runs inside a critical section for the same reason as `managedGiveShared`.
+fn managedTakeShared(size: int) -> int {
+    shadowCriticalEnter()
+    var got = 0
+    unsafe {
+        let lockAddr = (&managedBinsLock) as int
+        rawLockAcquire(lockAddr)
+        got = managedTake(size)
+        rawLockRelease(lockAddr)
+    }
+    shadowCriticalExit()
+    return got
 }
 
 /// Allocate `size` bytes for a managed object, 8-byte aligned. Reuses a span
@@ -657,7 +758,9 @@ fn abiManagedRelease(addr: int, size: int) {
     }
     // Fast path, no lock: the cached chunk is a single word and its header is
     // immutable, so the range check cannot tear. The sweep usually releases
-    // many objects from the same chunk in a row.
+    // many objects from the same chunk in a row. A dead span is behind its
+    // thread's bump pointer whether the chunk is process-wide or private, so
+    // both kinds go into the shared buckets.
     let cached = managedLastChunk
     if (cached != 0) {
         var csize = 0
@@ -666,9 +769,7 @@ fn abiManagedRelease(addr: int, size: int) {
         }
         let span = csize & (0 - 2)
         if (addr >= cached && addr < cached + span) {
-            if ((csize & MANAGED_MAIN_FLAG) != 0) {
-                managedGive(addr, size)
-            }
+            managedGiveShared(addr, size)
             return
         }
     }
@@ -700,9 +801,7 @@ fn abiManagedRelease(addr: int, size: int) {
             managedLastChunk = chunk
             rawLockRelease(lockAddr)
             shadowCriticalExit()
-            if ((csize & MANAGED_MAIN_FLAG) != 0) {
-                managedGive(addr, size)
-            }
+            managedGiveShared(addr, size)
             return
         }
         chunk = next
@@ -710,6 +809,34 @@ fn abiManagedRelease(addr: int, size: int) {
     rawLockRelease(lockAddr)
     shadowCriticalExit()
     abiRawFree(addr)
+}
+
+/// Release the bump tail of the calling thread's current chunk. Called by a
+/// spawned task once its body has returned and no further Pickle allocation
+/// can happen on that thread. The record's arena words are cleared first, so a
+/// stray allocation during the exit path starts a fresh chunk instead of
+/// bumping into bytes this call just handed to another thread.
+fn abiManagedReleaseThreadArena() {
+    if (parallelMode == 0) {
+        return
+    }
+    let self = abiShadowSelfIfRegistered()
+    if (self == 0) {
+        return
+    }
+    let rec = self as *int
+    unsafe {
+        let base = rec[SHADOW_W_ARENA_BASE]
+        let used = rec[SHADOW_W_ARENA_USED]
+        let cap = rec[SHADOW_W_ARENA_CAP]
+        rec[SHADOW_W_ARENA_BASE] = 0
+        rec[SHADOW_W_ARENA_USED] = 0
+        rec[SHADOW_W_ARENA_CAP] = 0
+        rec[SHADOW_W_ARENA_CHUNK] = 0
+        if (base != 0 && cap > used) {
+            managedGiveShared(base + used, cap - used)
+        }
+    }
 }
 
 // ---------------------------------------- delegating wrappers (see abi_gcengine)

@@ -10,7 +10,7 @@ import { IrBlock, IrFunc, IrGlobal, IrModule, IrParam, IrTy, emptyModule, irTySt
 import { CallableInfo, ClassTable, CtorInfo, entryGenerics, EnumTable, FieldInfo, ParamInfo, PropertyInfo, ResolvedProgram, TypeTableEntry } from compiler.semantic.resolvebag
 
 import { collectExprTypes, strUnionOk } from compiler.semantic.checkcore
-import { containsStr, isNoneStr, spanKey, constIntIndex } from compiler.semantic.checkutil
+import { containsStr, isNoneStr, spanKey, constIntIndex, argsHaveNamed, planCallArgs } from compiler.semantic.checkutil
 import * from compiler.semantic.ty
 import { sizeOfTy, crtCallSymbol } from compiler.target
 import { f64ToBits } from compiler.backend.arch
@@ -4094,17 +4094,16 @@ fn call(em: Emitter, e: Expr, callee: Expr, args: List<CallArg>) -> int? {
     r
 }
 
-/// Fill trailing omitted arguments with their declared default expressions.
-/// Only plain positional calls are handled; named arguments and spreads have
-/// their own resolution paths. A default is evaluated at the call site, so a
-/// default may not refer to another parameter. The checker has already
-/// type-checked every default against its parameter type.
+/// Map a call's arguments onto the callee's parameter positions. A positional
+/// call may omit trailing parameters that declare defaults. A named call may
+/// omit any defaulted parameter and supply the rest by name in any order; the
+/// plan reorders them. The result lists one argument per parameter, in
+/// declaration order. A default is evaluated at the call site, so a default
+/// may not refer to another parameter. The checker has already exercised every
+/// argument and default.
 fn fillDefaultArgs(em: Emitter, span: Span, fid: int, args: List<CallArg>) -> List<CallArg>? {
     for (a in args) {
         if (a.spread) {
-            return args
-        }
-        if (let some(_) = a.name) {
             return args
         }
     }
@@ -4122,7 +4121,42 @@ fn fillDefaultArgs(em: Emitter, span: Span, fid: int, args: List<CallArg>) -> Li
             case _ -> {}
         }
     }
-    if (len(params) == 0 || len(args) >= len(params)) {
+    if (len(params) == 0) {
+        return args
+    }
+    if (argsHaveNamed(args)) {
+        var names = List<string>()
+        var restName: string? = none
+        for (p in params) {
+            if (p.rest) {
+                restName = p.name
+            } else {
+                names.push(p.name)
+            }
+        }
+        let plan = planCallArgs(names, restName, args, span)
+        if (plan.problem != "") {
+            bad(em, plan.problemSpan, plan.problem)
+            return none
+        }
+        var out = List<CallArg>()
+        var slot = 0
+        for (p in params) {
+            if (!p.rest) {
+                if (let some(a) = plan.slots[slot]) {
+                    out.push(a)
+                } else if (let some(d) = p.default) {
+                    out.push(CallArg(none, d, false, d.span))
+                } else {
+                    bad(em, span, "missing argument for parameter `" + p.name + "`")
+                    return none
+                }
+                slot = slot + 1
+            }
+        }
+        return out
+    }
+    if (len(args) >= len(params)) {
         return args
     }
     var out = List<CallArg>()
@@ -4230,6 +4264,40 @@ fn methodCallFits(em: Emitter, fid: int, args: List<CallArg>, isStatic: bool) ->
             fixed = fixed + 1
         }
     }
+    if (argsHaveNamed(args)) {
+        var names = List<string>()
+        var restName: string? = none
+        for (p in params) {
+            if (p.rest) {
+                restName = p.name
+            } else {
+                names.push(p.name)
+            }
+        }
+        let plan = planCallArgs(names, restName, args, Span(0, 0))
+        if (plan.problem != "") {
+            return false
+        }
+        var slot = 0
+        for (p in params) {
+            if (p.rest) {
+                break
+            }
+            if (let some(a) = plan.slots[slot]) {
+                if (let some(stys) = em.srcParamTys.get(fid)) {
+                    if (slot < len(stys)) {
+                        if (let some(gt) = tyOf(em, a.value.span)) {
+                            if (primitiveArgMismatch(stys[slot], gt)) {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+            slot = slot + 1
+        }
+        return true
+    }
     var positional = 0
     var sawSpread = false
     for (a in args) {
@@ -4238,8 +4306,6 @@ fn methodCallFits(em: Emitter, fid: int, args: List<CallArg>, isStatic: bool) ->
             // arity and per-slot types below cannot decide this call. The
             // spread lowering checks the count when it runs.
             sawSpread = true
-        } else if (let some(_) = a.name) {
-            return false
         } else {
             if (!sawSpread) {
                 if (let some(stys) = em.srcParamTys.get(fid)) {
