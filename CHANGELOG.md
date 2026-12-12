@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the parser skips just that member and keeps the rest, instead of resyncing
   at the class's closing brace and reparsing its other methods as top-level
   functions.
+- Diagnostics print one separator style per path. A Windows root kept its
+  backslashes while imported modules were joined with `/`, so a header showed
+  `C:\Users\...\Temp/opencode/helper.pkl`. The renderer now normalizes a path
+  that already contains a backslash to backslashes; other paths keep `/`.
 
 - A `match` arm body may be a bare `return`, `break` or `continue`. The
   parser wraps the statement in the same block an arm already accepts, so
