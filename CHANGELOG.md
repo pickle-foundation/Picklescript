@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A keyword used as a name reports the word instead of `?`. `fn match(...)`
+  said `expected a function name, found `?`` because `describeTok` had no case
+  for keyword tokens. The message now says `found reserved word `match`` and
+  a note explains that a keyword cannot be a name. The expected side of a
+  parse error prints keyword spellings too, so a missing `from` says
+  `expected `from``. A malformed class member no longer discards the class:
+  the parser skips just that member and keeps the rest, instead of resyncing
+  at the class's closing brace and reparsing its other methods as top-level
+  functions.
+- Diagnostics print one separator style per path. A Windows root kept its
+  backslashes while imported modules were joined with `/`, so a header showed
+  `C:\Users\...\Temp/opencode/helper.pkl`. The renderer now normalizes a path
+  that already contains a backslash to backslashes; other paths keep `/`.
+
 - A `match` arm body may be a bare `return`, `break` or `continue`. The
   parser wraps the statement in the same block an arm already accepts, so
   `case Shape.Circle(r) -> return r * 2` means what
