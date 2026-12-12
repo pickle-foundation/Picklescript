@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HttpServer.idleTimeoutMs` and `setIdleTimeout` bound the wait for the next
+  request on a kept-alive connection. `serveOnceDetached` falls back to a
+  finite 30 second bound, so a quiet peer cannot pin its task.
+  `serveOnceTimeout` now documents that it bounds accept only, a handler's
+  `response.closeAfter` ends keep-alive on its own, and an idle read timeout
+  closes the connection without setting `lastError()`.
+
 - A class or struct with an instance `handle` method converts to a matching
   function type with `as`. The cast binds the receiver into a closure object,
   the same value a method reference produces, so an object can sit in a
