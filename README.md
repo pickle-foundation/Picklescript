@@ -46,7 +46,7 @@ pklc build hello.pkl --target win --release
 - **Self-hosting compiler:** The compiler rebuilds itself from PickleScript source.
 - **Static typing:** Compile-time type checking with type inference.
 - **Native compilation:** Windows PE/COFF and Linux ELF targets.
-- **Multiple architectures:** x86-64 and AArch64.
+- **Multiple architectures:** x86-64, AArch64 and RISC-V 64.
 - **Memory management:** Integrated garbage collector.
 - **Concurrency:** Async operations, threads and synchronization.
 - **Native interoperability:** Import C functions and export native libraries.
@@ -60,8 +60,9 @@ pklc build hello.pkl --target win --release
 | `win` | PE/COFF | x86-64 |
 | `linux` | ELF | x86-64 |
 | `linux-arm64` | ELF | AArch64 |
+| `linux-riscv64` | ELF | RISC-V 64 (RV64GC) |
 
-Linux ARM64 has been tested under QEMU. Physical ARM64 hardware verification is still pending.
+Linux ARM64 and RISC-V 64 have been tested under QEMU. Physical hardware verification for both is still pending.
 
 See [CHANGELOG.md](CHANGELOG.md) for current platform and test status.
 
