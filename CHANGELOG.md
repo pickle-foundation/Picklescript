@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An unannotated module `const` or top-level `var`, class constant, or class
+  field now takes its type from its initializer. Literals, identifiers,
+  arithmetic, comparisons, bitwise operators, unary operators, casts,
+  constructor calls, enum variants, and array, map, and tuple literals all
+  infer. A fixpoint over the pending declarations resolves forward references,
+  so `const SUM = 2 + 1` and `const TOTAL = SUM + 1` build without an
+  annotation, and a class constant may name a sibling declared below it.
+  Shapes the resolver cannot type keep the old behavior and still report at
+  the use site.
+
 - An empty interpolation such as `"{}"` reports
   ``empty interpolation; use `{{` and `}}` for literal braces`` at the closing
   brace. The lexer used to place its synthetic end token one character past

@@ -204,9 +204,13 @@ fn resolve(rs: Resolver, prog: Program) -> ResolvedProgram {
     for (g in pendingGlobal) {
         declareGlobal(rs, g)
     }
+    inferBindingTypes(rs, pendingConst, pendingGlobal)
     for (k in pendingKind) {
         fillKind(rs, k)
     }
+    // A module binding may name a class constant, and class members are only
+    // filled above, so run the fixpoint again to pick those up.
+    inferBindingTypes(rs, pendingConst, pendingGlobal)
 
     postChecks(rs)
 
@@ -680,21 +684,63 @@ fn declareGlobal(rs: Resolver, g: GlobalDecl) {
     var gt = Ty.Unknown
     if (let some(t) = g.ty) {
         gt = resolveTy(rs, t, List<string>())
-    } else {
-        gt = inferGlobalTy(rs, g.value)
     }
     rs.globals.push(FieldInfo(g.name, g.visibility, true, true, false, false, gt, g.span))
 }
 
-fn inferGlobalTy(rs: Resolver, value: Expr) -> Ty {
-    match (value.kind) {
-        case ExprKind.Lit(Lit.Int(_)) -> Ty.Int
-        case ExprKind.Unary(_, operand) -> match (operand.kind) {
-            case ExprKind.Lit(Lit.Int(_)) -> Ty.Int
-            case _ -> Ty.Unknown
+/// Fill in the type of every unannotated `const` and top-level `var` from its
+/// initializer. A forward reference to another unannotated binding only gains a
+/// type once that binding has one, so keep passing over the pending
+/// declarations until a pass makes no progress. Anything still unresolved keeps
+/// `Ty.Unknown`, and the existing taint then surfaces at the use site exactly
+/// as before.
+fn inferBindingTypes(rs: Resolver, consts: List<ConstDecl>, globals: List<GlobalDecl>) {
+    var progress = true
+    while (progress) {
+        progress = false
+        for (c in consts) {
+            if (inferConstDecl(rs, c)) {
+                progress = true
+            }
         }
-        case _ -> Ty.Unknown
+        for (g in globals) {
+            if (inferGlobalDecl(rs, g)) {
+                progress = true
+            }
+        }
     }
+}
+
+fn inferConstDecl(rs: Resolver, c: ConstDecl) -> bool {
+    var i = 0
+    while (i < len(rs.consts)) {
+        let info = rs.consts[i]
+        if (info.name == c.name && info.ty == Ty.Unknown) {
+            if (let some(t) = initExprTy(rs, c.value, List<string>(), List<FieldInfo>())) {
+                info.ty = t
+                return true
+            }
+            return false
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn inferGlobalDecl(rs: Resolver, g: GlobalDecl) -> bool {
+    var i = 0
+    while (i < len(rs.globals)) {
+        let info = rs.globals[i]
+        if (info.name == g.name && info.ty == Ty.Unknown) {
+            if (let some(t) = initExprTy(rs, g.value, List<string>(), List<FieldInfo>())) {
+                info.ty = t
+                return true
+            }
+            return false
+        }
+        i = i + 1
+    }
+    false
 }
 
 fn typeCtx(rs: Resolver) -> TypeCtx {
@@ -738,7 +784,7 @@ fn resolveRet(rs: Resolver, rt: TypeExpr?, generics: List<string>) -> Ty {
     }
 }
 
-fn initExprTy(rs: Resolver, e: Expr, generics: List<string>) -> Ty? {
+fn initExprTy(rs: Resolver, e: Expr, generics: List<string>, scope: List<FieldInfo>) -> Ty? {
     match (e.kind) {
         case ExprKind.Lit(l) -> match (l) {
             case Lit.String(_) -> Ty.String
@@ -748,11 +794,16 @@ fn initExprTy(rs: Resolver, e: Expr, generics: List<string>) -> Ty? {
             case Lit.Bool(_) -> Ty.Bool
             case Lit.None -> Ty.None
         }
+        case ExprKind.Ident(name) -> initIdentTy(rs, name, scope)
+        case ExprKind.Binary(op, lhs, rhs) -> initBinaryTy(op, initExprTyOrUnknown(rs, lhs, generics, scope), initExprTyOrUnknown(rs, rhs, generics, scope))
+        case ExprKind.Unary(op, operand) -> initUnaryTy(op, initExprTyOrUnknown(rs, operand, generics, scope))
+        case ExprKind.Cast(inner, te, kind) -> initCastTy(rs, te, kind, generics)
+        case ExprKind.Member(obj, member) -> initMemberTy(rs, obj, member)
         case ExprKind.Array(items) -> {
             var elem = Ty.Unknown
             if (len(items) > 0) {
                 let first = items[0]
-                if (let some(t) = initExprTy(rs, first, generics)) {
+                if (let some(t) = initExprTy(rs, first, generics, scope)) {
                     match (first.kind) {
                         case ExprKind.Spread(_) -> {
                             match (t) {
@@ -766,15 +817,15 @@ fn initExprTy(rs: Resolver, e: Expr, generics: List<string>) -> Ty? {
             }
             Ty.List(elem)
         }
-        case ExprKind.Spread(inner) -> initExprTy(rs, inner, generics)
+        case ExprKind.Spread(inner) -> initExprTy(rs, inner, generics, scope)
         case ExprKind.Map(entries) -> {
             var kt = Ty.Unknown
             var vt = Ty.Unknown
             if (len(entries) > 0) {
-                if (let some(t) = initExprTy(rs, entries[0].key, generics)) {
+                if (let some(t) = initExprTy(rs, entries[0].key, generics, scope)) {
                     kt = t
                 }
-                if (let some(t) = initExprTy(rs, entries[0].value, generics)) {
+                if (let some(t) = initExprTy(rs, entries[0].value, generics, scope)) {
                     vt = t
                 }
             }
@@ -783,7 +834,7 @@ fn initExprTy(rs: Resolver, e: Expr, generics: List<string>) -> Ty? {
         case ExprKind.Tuple(parts) -> {
             let ts = List<Ty>()
             for (i in parts) {
-                if (let some(t) = initExprTy(rs, i, generics)) {
+                if (let some(t) = initExprTy(rs, i, generics, scope)) {
                     ts.push(t)
                 } else {
                     ts.push(Ty.Unknown)
@@ -797,31 +848,225 @@ fn initExprTy(rs: Resolver, e: Expr, generics: List<string>) -> Ty? {
             } else {
                 none
             }
-            case ExprKind.Ident(n) -> match (rs.types.get(n)) {
-                case some(e) -> match (e) {
-                    case TypeTableEntry.Class(t) -> if (len(t.generics) == 0) {
-                        Ty.Class(n, List<Ty>())
-                    } else {
-                        none
-                    }
-                    case TypeTableEntry.Struct(t) -> if (len(t.generics) == 0) {
-                        Ty.Struct(n, List<Ty>())
-                    } else {
-                        none
-                    }
-                    case TypeTableEntry.Enum(t) -> if (len(t.generics) == 0) {
-                        Ty.Enum(n, List<Ty>())
-                    } else {
-                        none
-                    }
-                    case _ -> none
-                }
-                case none -> none
+            case ExprKind.Ident(n) -> initTypeNameTy(rs, n)
+            case ExprKind.Member(obj, member) -> initMemberCallTy(rs, obj, member)
+            case _ -> none
+        }
+        case _ -> none
+    }
+}
+
+/// The type of a constructor call named by a bare type name, mirroring the
+/// `Ident` arm of the call case. Generic types need arguments and stay
+/// unresolved here.
+fn initTypeNameTy(rs: Resolver, name: string) -> Ty? {
+    match (rs.types.get(name)) {
+        case some(e) -> match (e) {
+            case TypeTableEntry.Class(t) -> if (len(t.generics) == 0) {
+                Ty.Class(name, List<Ty>())
+            } else {
+                none
+            }
+            case TypeTableEntry.Struct(t) -> if (len(t.generics) == 0) {
+                Ty.Struct(name, List<Ty>())
+            } else {
+                none
+            }
+            case TypeTableEntry.Enum(t) -> if (len(t.generics) == 0) {
+                Ty.Enum(name, List<Ty>())
+            } else {
+                none
+            }
+            case _ -> none
+        }
+        case none -> none
+    }
+}
+
+/// `Type.Member(...)`: an enum variant constructor or a named constructor.
+/// A static method with the same spelling is left unresolved, since its result
+/// type is not known until the class is filled.
+fn initMemberCallTy(rs: Resolver, object: Expr, member: string) -> Ty? {
+    match (object.kind) {
+        case ExprKind.Ident(typeName) -> match (rs.types.get(typeName)) {
+            case some(TypeTableEntry.Enum(t)) -> if (len(t.generics) == 0 && hasEnumVariant(t, member)) {
+                Ty.Enum(typeName, List<Ty>())
+            } else {
+                none
+            }
+            case some(TypeTableEntry.Class(t)) -> if (len(t.generics) == 0 && hasNamedCtor(t, member)) {
+                Ty.Class(typeName, List<Ty>())
+            } else {
+                none
+            }
+            case some(TypeTableEntry.Struct(t)) -> if (len(t.generics) == 0 && hasNamedCtor(t, member)) {
+                Ty.Struct(typeName, List<Ty>())
+            } else {
+                none
             }
             case _ -> none
         }
         case _ -> none
     }
+}
+
+fn hasEnumVariant(t: EnumTable, name: string) -> bool {
+    for (v in t.variants) {
+        if (v.name == name) {
+            return true
+        }
+    }
+    false
+}
+
+fn hasNamedCtor(t: ClassTable, name: string) -> bool {
+    for (c in t.namedCtors) {
+        if (c.name == name) {
+            return true
+        }
+    }
+    false
+}
+
+/// `Type.Member` used as a value: a payload-less enum variant, or a class
+/// constant whose type is already resolved. A variant that carries fields is a
+/// constructor, not a value, so it stays unresolved here.
+fn initMemberTy(rs: Resolver, object: Expr, member: string) -> Ty? {
+    var found: Ty? = none
+    match (object.kind) {
+        case ExprKind.Ident(typeName) -> match (rs.types.get(typeName)) {
+            case some(TypeTableEntry.Enum(t)) -> {
+                if (len(t.generics) == 0) {
+                    for (v in t.variants) {
+                        if (v.name == member && len(v.fields) == 0) {
+                            found = Ty.Enum(typeName, List<Ty>())
+                        }
+                    }
+                }
+            }
+            case some(TypeTableEntry.Class(t)) -> {
+                for (c in t.consts) {
+                    if (c.name == member && c.ty != Ty.Unknown) {
+                        found = c.ty
+                    }
+                }
+            }
+            case _ -> {}
+        }
+        case _ -> {}
+    }
+    found
+}
+
+/// The initializer type of a `const`/`var` declaration, or `Ty.Unknown` when
+/// the expression is not one the resolver can type ahead of the checker.
+fn initExprTyOrUnknown(rs: Resolver, e: Expr, generics: List<string>, scope: List<FieldInfo>) -> Ty {
+    if (let some(t) = initExprTy(rs, e, generics, scope)) {
+        return t
+    }
+    Ty.Unknown
+}
+
+/// A bare name resolves to an already-typed member of the enclosing class
+/// constant scope, then a module `const`, then a top-level `var`.
+fn initIdentTy(rs: Resolver, name: string, scope: List<FieldInfo>) -> Ty? {
+    for (c in scope) {
+        if (c.name == name && c.ty != Ty.Unknown) {
+            return c.ty
+        }
+    }
+    for (c in rs.consts) {
+        if (c.name == name && c.ty != Ty.Unknown) {
+            return c.ty
+        }
+    }
+    for (g in rs.globals) {
+        if (g.name == name && g.ty != Ty.Unknown) {
+            return g.ty
+        }
+    }
+    none
+}
+
+/// Mirror of the result-type half of `checkBinary`, used only to give an
+/// unannotated binding a type. An operand the resolver cannot type leaves the
+/// whole expression unresolved rather than guessing a numeric type.
+fn initBinaryTy(op: BinOp, lt: Ty, rt: Ty) -> Ty? {
+    if (op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul || op == BinOp.Div || op == BinOp.Mod || op == BinOp.Pow) {
+        if (isNumeric(lt) && isNumeric(rt)) {
+            if (lt == Ty.Float || rt == Ty.Float) {
+                return Ty.Float
+            }
+            return Ty.Int
+        }
+        if (op == BinOp.Add && lt == Ty.String && rt == Ty.String) {
+            return Ty.String
+        }
+        return none
+    }
+    if (op == BinOp.Shl || op == BinOp.Shr || op == BinOp.BitAnd || op == BinOp.BitOr || op == BinOp.BitXor) {
+        return Ty.Int
+    }
+    if (op == BinOp.Eq || op == BinOp.Ne || op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge) {
+        return Ty.Bool
+    }
+    if (op == BinOp.And || op == BinOp.Or) {
+        return Ty.Bool
+    }
+    if (op == BinOp.Range || op == BinOp.RangeIncl) {
+        if (lt == Ty.Unknown) {
+            return none
+        }
+        return Ty.Range(lt)
+    }
+    if (op == BinOp.NullCoalesce) {
+        match (lt) {
+            case Ty.Option(inner) -> inner
+            case _ -> none
+        }
+    } else if (op == BinOp.Send) {
+        Ty.Empty
+    } else {
+        Ty.Bool
+    }
+}
+
+/// Mirror of the result-type half of `checkUnary`.
+fn initUnaryTy(op: UnOp, t: Ty) -> Ty? {
+    if (op == UnOp.Neg) {
+        if (isNumeric(t)) {
+            return t
+        }
+        return none
+    }
+    if (op == UnOp.Not) {
+        return Ty.Bool
+    }
+    if (op == UnOp.BitNot) {
+        return Ty.Int
+    }
+    if (op == UnOp.AddrOf) {
+        if (t == Ty.Unknown) {
+            return none
+        }
+        return Ty.Ptr(t)
+    }
+    match (t) {
+        case Ty.Ptr(inner) -> inner
+        case Ty.Ref(inner) -> inner
+        case _ -> none
+    }
+}
+
+fn initCastTy(rs: Resolver, te: TypeExpr, kind: CastKind, generics: List<string>) -> Ty {
+    let target = resolveTy(rs, te, generics)
+    if (kind == CastKind.Is) {
+        return Ty.Bool
+    }
+    if (kind == CastKind.TryAs) {
+        return optOf(target)
+    }
+    target
 }
 
 fn registerClassShell(rs: Resolver, c: ClassDecl) {
@@ -967,10 +1212,6 @@ fn resolveClassMembers(rs: Resolver, members: List<ClassMember>, generics: List<
                 var ft = Ty.Unknown
                 if (let some(t) = ty) {
                     ft = resolveTy(rs, t, generics)
-                } else if (let some(e) = init) {
-                    if (let some(t2) = initExprTy(rs, e, generics)) {
-                        ft = t2
-                    }
                 }
                 fields.push(FieldInfo(name, visibility, isStatic, !isConst, isConst, hasAttr(attrs, "manualAlloc"), ft, span))
             }
@@ -1020,7 +1261,72 @@ fn resolveClassMembers(rs: Resolver, members: List<ClassMember>, generics: List<
         }
     }
 
+    inferClassConstTypes(rs, members, consts, generics)
+    inferClassFieldTypes(rs, members, fields, consts, generics)
     MemberTables(fields, methods, properties, ctor, namedCtors, consts)
+}
+
+/// Give every unannotated class constant a type from its initializer. Sibling
+/// constants are in scope, and one may name another declared later, so iterate
+/// until a pass assigns nothing new. Anything still untyped keeps
+/// `Ty.Unknown`, which surfaces at the use site as before.
+fn inferClassConstTypes(rs: Resolver, members: List<ClassMember>, consts: List<FieldInfo>, generics: List<string>) {
+    var progress = true
+    while (progress) {
+        progress = false
+        for (m in members) {
+            match (m) {
+                case ClassMember.Const(name, visibility, ty, value, span) -> {
+                    if (let none = ty) {
+                        if (setConstTy(consts, name, initExprTy(rs, value, generics, consts))) {
+                            progress = true
+                        }
+                    }
+                }
+                case _ -> {}
+            }
+        }
+    }
+}
+
+fn setConstTy(consts: List<FieldInfo>, name: string, t: Ty?) -> bool {
+    if (let some(v) = t) {
+        for (c in consts) {
+            if (c.name == name && c.ty == Ty.Unknown) {
+                c.ty = v
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Fields are inferred after the class constants so `var rate = RATE` sees the
+/// resolved constant type regardless of declaration order.
+fn inferClassFieldTypes(rs: Resolver, members: List<ClassMember>, fields: List<FieldInfo>, consts: List<FieldInfo>, generics: List<string>) {
+    for (m in members) {
+        match (m) {
+            case ClassMember.Field(name, ty, init, visibility, isStatic, isConst, attrs, span) -> {
+                if (let none = ty) {
+                    if (let some(e) = init) {
+                        setFieldTy(fields, name, initExprTy(rs, e, generics, consts))
+                    }
+                }
+            }
+            case _ -> {}
+        }
+    }
+}
+
+fn setFieldTy(fields: List<FieldInfo>, name: string, t: Ty?) {
+    if (let some(v) = t) {
+        for (f in fields) {
+            if (f.name == name && f.ty == Ty.Unknown) {
+                f.ty = v
+                return
+            }
+        }
+    }
 }
 
 fn recordMember(rs: Resolver, seen: List<string>, className: string, name: string, span: Span) {
