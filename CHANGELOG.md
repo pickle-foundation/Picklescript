@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expected an expression and reported `expected an expression, found ?` at
   the keyword.
 
+- A lambda may call a method on `this`, or read a field through it. The
+  capture walk recorded every `this` token as a write, so
+  `fn () { this.bump() }` was rejected with the assignment-inside-a-lambda
+  error at a call that assigns nothing, and the lambda was never registered
+  for lowering. `this` is a read in the write pass now, so the receiver is
+  captured by value like any other enclosing binding.
+
 - An unannotated module `const` or top-level `var`, class constant, or class
   field now takes its type from its initializer. Literals, identifiers,
   arithmetic, comparisons, bitwise operators, unary operators, casts,
