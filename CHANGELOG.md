@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A class or struct with an instance `handle` method converts to a matching
+  function type with `as`. The cast binds the receiver into a closure object,
+  the same value a method reference produces, so an object can sit in a
+  `List<Handler>` next to lambdas. The checker admits the cast only when the
+  method's parameters and return type agree with the target function type.
+  Assigning the object directly is still a type mismatch; the diagnostic
+  points at the explicit `as`.
+
 - Compiler diagnostics print `file:line:col`, the source line, and a caret
   under the span, instead of a code and message with no location. The sink
   keeps a source map keyed by the lexer base the loader gives each parsed
@@ -16,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than to the root file.
 
 ### Fixed
+
+- An import list may span lines and may end with a trailing comma. The
+  parser skipped newlines only after a comma, so `import {` followed by a
+  newline reported `expected identifier for import path, found end of line`,
+  and a list ending `{ a, b, }` reported the same at the closing brace.
+
+- A list literal with an annotated element type checks every entry against
+  that type instead of inferring a container from its first entry. Two
+  implementors of one interface or subclasses of one base class now widen:
+  `let nodes: List<Node> = [A(), B()]` builds. Before, the second entry
+  reported `type mismatch in array element: expected A, found B`. An
+  unannotated literal still takes its type from the first entry.
 
 - A keyword used as a name reports the word instead of `?`. `fn match(...)`
   said `expected a function name, found `?`` because `describeTok` had no case
@@ -38,6 +58,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expected an expression and reported `expected an expression, found ?` at
   the keyword.
 
+- A lambda may call a method on `this`, or read a field through it. The
+  capture walk recorded every `this` token as a write, so
+  `fn () { this.bump() }` was rejected with the assignment-inside-a-lambda
+  error at a call that assigns nothing, and the lambda was never registered
+  for lowering. `this` is a read in the write pass now, so the receiver is
+  captured by value like any other enclosing binding.
+
 - An unannotated module `const` or top-level `var`, class constant, or class
   field now takes its type from its initializer. Literals, identifiers,
   arithmetic, comparisons, bitwise operators, unary operators, casts,
@@ -47,6 +74,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   annotation, and a class constant may name a sibling declared below it.
   Shapes the resolver cannot type keep the old behavior and still report at
   the use site.
+- A function-value call that throws inside `try` now reaches the `catch`
+  instead of crashing the process. The pending-throw check was only emitted
+  after a direct call, where the callee is known. Every `callind` site now
+  checks too: pass 1 marks the enclosing body as a possible source because an
+  indirect callee cannot be named, and pass 2 branches to the innermost
+  `catch` or leaves the function when the flag is set. New test
+  `tests/compiler/indirect_throw_test.pkl`.
 
 - An empty interpolation such as `"{}"` reports
   ``empty interpolation; use `{{` and `}}` for literal braces`` at the closing
