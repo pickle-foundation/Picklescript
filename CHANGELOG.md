@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HttpServer.idleTimeoutMs` and `setIdleTimeout` bound the wait for the next
+  request on a kept-alive connection. `serveOnceDetached` falls back to a
+  finite 30 second bound, so a quiet peer cannot pin its task.
+  `serveOnceTimeout` now documents that it bounds accept only, a handler's
+  `response.closeAfter` ends keep-alive on its own, and an idle read timeout
+  closes the connection without setting `lastError()`.
+
 - A class or struct with an instance `handle` method converts to a matching
   function type with `as`. The cast binds the receiver into a closure object,
   the same value a method reference produces, so an object can sit in a
@@ -16,6 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   method's parameters and return type agree with the target function type.
   Assigning the object directly is still a type mismatch; the diagnostic
   points at the explicit `as`.
+
+- Calls to user-defined functions, methods, static methods, constructors and
+  generic functions accept named arguments:
+  `connect(host: "example.com", tls: true)`. Positional arguments come first,
+  a named call may skip a defaulted parameter, and the named arguments may be
+  written in any order. An unknown name, a repeated name, a positional
+  argument after a named one, a named rest parameter and a named argument
+  combined with a spread are rejected with a note. Builtins, function values
+  and enum variants stay positional.
 
 - Compiler diagnostics print `file:line:col`, the source line, and a caret
   under the span, instead of a code and message with no location. The sink
@@ -25,6 +41,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An import list may span lines and may end with a trailing comma. The
+  parser skipped newlines only after a comma, so `import {` followed by a
+  newline reported `expected identifier for import path, found end of line`,
+  and a list ending `{ a, b, }` reported the same at the closing brace.
+
+- A list literal with an annotated element type checks every entry against
+  that type instead of inferring a container from its first entry. Two
+  implementors of one interface or subclasses of one base class now widen:
+  `let nodes: List<Node> = [A(), B()]` builds. Before, the second entry
+  reported `type mismatch in array element: expected A, found B`. An
+  unannotated literal still takes its type from the first entry.
+
+- A keyword used as a name reports the word instead of `?`. `fn match(...)`
+  said `expected a function name, found `?`` because `describeTok` had no case
+  for keyword tokens. The message now says `found reserved word `match`` and
+  a note explains that a keyword cannot be a name. The expected side of a
+  parse error prints keyword spellings too, so a missing `from` says
+  `expected `from``. A malformed class member no longer discards the class:
+  the parser skips just that member and keeps the rest, instead of resyncing
+  at the class's closing brace and reparsing its other methods as top-level
+  functions.
+- Diagnostics print one separator style per path. A Windows root kept its
+  backslashes while imported modules were joined with `/`, so a header showed
+  `C:\Users\...\Temp/opencode/helper.pkl`. The renderer now normalizes a path
+  that already contains a backslash to backslashes; other paths keep `/`.
+- The `std.fs` path helpers (`pathName`, `pathDir`, `pathJoin`,
+  `pathNormalize`, `pathAbsolute`) and `Dir.list` accept both `/` and `\` and
+  return `/`. A native Windows path from `Dir.list` can be passed straight back
+  into any helper, and a drive prefix such as `C:` is treated as a root that
+  `..` does not pop.
 - A finished task's heap returns to the shared allocation buckets. A spawned
   thread now reuses spans released by any thread, and its unused chunk tail is
   released when its body returns, so a spawn-per-request server grows by its

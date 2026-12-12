@@ -1948,47 +1948,166 @@ fn expectSource(ck: Checker, e: Expr) -> Expr? {
     }
 }
 
-fn checkArgsTyped(ck: Checker, e: Expr, params: List<Ty>, args: List<CallArg>, got: Map<string, Ty>) {
-    var position = 0
-    let fixed = len(params)
-    // A spread contributes an unknown number of arguments; the emitter
-    // checks the real element count at runtime.
-    var hasSpread = false
-    for (a in args) {
-        if (a.spread) {
-            hasSpread = true
-        }
-    }
+fn argsHaveNamed(args: List<CallArg>) -> bool {
     for (a in args) {
         if (!isNoneStr(a.name)) {
+            return true
+        }
+    }
+    false
+}
+
+/// How a call's arguments map onto a declaration's parameter positions.
+/// Positional arguments fill slots from the left, a named argument fills the
+/// slot its name matches, and a positional argument past the last fixed slot
+/// belongs to the rest parameter. The planner is pure so the checker and the
+/// emitter share one mapping.
+class CallArgPlan {
+    /// One slot per non-rest parameter, in declaration order. A `none` slot
+    /// is an omitted argument; the caller decides whether a default covers it.
+    var slots: List<CallArg?>
+    /// Positional arguments past the last fixed parameter.
+    var tail: List<CallArg>
+    /// True when at least one argument was written `name: value`.
+    var hasNamed: bool
+    /// True when at least one argument was written `...value`.
+    var hasSpread: bool
+    /// Empty when the call maps cleanly, otherwise the first problem found.
+    var problem: string
+    var problemSpan: Span
+    var problemNote: string
+
+    constructor(slots: List<CallArg?>, tail: List<CallArg>, hasNamed: bool, hasSpread: bool, problem: string, problemSpan: Span, problemNote: string) {
+        this.slots = slots
+        this.tail = tail
+        this.hasNamed = hasNamed
+        this.hasSpread = hasSpread
+        this.problem = problem
+        this.problemSpan = problemSpan
+        this.problemNote = problemNote
+    }
+}
+
+fn paramNamesNote(names: List<string>) -> string {
+    if (len(names) == 0) {
+        return "this call takes no named arguments"
+    }
+    var out = ""
+    var i = 0
+    while (i < len(names)) {
+        if (i > 0) {
+            out = out + ", "
+        }
+        out = out + "`" + names[i] + "`"
+        i = i + 1
+    }
+    "parameters are " + out
+}
+
+/// Map `args` onto the parameter names of a declaration. `restName` is the
+/// rest parameter (`...values`) when there is one; a rest parameter collects
+/// the positional tail and cannot be supplied by name. `fallback` locates a
+/// problem that no single argument owns, such as an excess positional.
+fn planCallArgs(names: List<string>, restName: string?, args: List<CallArg>, fallback: Span) -> CallArgPlan {
+    var hasRest = false
+    if (let some(_) = restName) {
+        hasRest = true
+    }
+    var slots = List<CallArg?>()
+    var i = 0
+    while (i < len(names)) {
+        slots.push(none)
+        i = i + 1
+    }
+    var tail = List<CallArg>()
+    var hasNamed = false
+    var hasSpread = false
+    var problem = ""
+    var problemSpan = fallback
+    var problemNote = ""
+    var seenNamed = false
+    var position = 0
+    for (a in args) {
+        if (!isNoneStr(a.name)) {
+            hasNamed = true
+            seenNamed = true
             var an = ""
             if (let some(s) = a.name) {
                 an = s
             }
-            errNote(ck, a.span, "named argument `" + an + "` is not supported for this call", "positional arguments are expected here")
-            position = position + 1
+            if (hasSpread) {
+                if (problem == "") {
+                    problem = "named arguments cannot be combined with a spread argument"
+                    problemSpan = a.span
+                    problemNote = "the spread fills the remaining positions at run time"
+                }
+                continue
+            }
+            var idx = -1
+            var k = 0
+            while (k < len(names)) {
+                if (names[k] == an) {
+                    idx = k
+                }
+                k = k + 1
+            }
+            if (idx < 0) {
+                if (problem == "") {
+                    var restHit = false
+                    if (let some(rn) = restName) {
+                        restHit = rn == an
+                    }
+                    if (restHit) {
+                        problem = "the rest parameter `" + an + "` cannot be supplied by name"
+                        problemSpan = a.span
+                        problemNote = "pass the extra values positionally"
+                    } else {
+                        problem = "no parameter named `" + an + "`"
+                        problemSpan = a.span
+                        problemNote = paramNamesNote(names)
+                    }
+                }
+                continue
+            }
+            if (let some(_) = slots[idx]) {
+                if (problem == "") {
+                    problem = "parameter `" + an + "` is supplied twice"
+                    problemSpan = a.span
+                    problemNote = "remove the duplicate named argument"
+                }
+                continue
+            }
+            slots[idx] = a
             continue
         }
         if (a.spread) {
-            position = position + 1
+            hasSpread = true
+            if (seenNamed && problem == "") {
+                problem = "a positional argument cannot follow a named argument"
+                problemSpan = a.span
+                problemNote = "supply the positional arguments first"
+            }
             continue
         }
-        if (position < fixed) {
-            let want = params[position]
-            let gotTy = if (let some(t) = got.get(spanKey(a.value.span))) {
-                t
-            } else {
-                Ty.Unknown
+        if (seenNamed) {
+            if (problem == "") {
+                problem = "a positional argument cannot follow a named argument"
+                problemSpan = a.span
+                problemNote = "supply the positional arguments first"
             }
-            checkAssignable(ck, want, adoptEmptyList(ck, a.value, want, gotTy), a.span, "argument")
-        } else if (!hasSpread) {
-            err(ck, e.span, "too many arguments in call")
+            continue
         }
-        position = position + 1
+        if (position < len(names)) {
+            slots[position] = a
+            position = position + 1
+        } else if (hasRest) {
+            tail.push(a)
+        } else if (problem == "") {
+            problem = "too many arguments in call"
+            problemSpan = fallback
+        }
     }
-    if (position < fixed && !hasSpread) {
-        err(ck, e.span, "expected {fixed} argument(s), found {position}")
-    }
+    CallArgPlan(slots, tail, hasNamed, hasSpread, problem, problemSpan, problemNote)
 }
 
 fn checkMapIndex(ck: Checker, keyTy: Ty, indexTy: Ty, index: Expr, span: Span) {
