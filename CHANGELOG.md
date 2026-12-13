@@ -75,6 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frame home while later float uses read the register. A small float-returning
   function came back as zero, and `(-2.0) ** 0.5` returned zero instead of NaN.
 
+- `pklc build --shared-runtime` keeps going instead of spinning forever. The
+  option parser set the flag but did not advance past the argument, so the
+  build loop never reached the source. The shared-runtime test now parses a
+  full command line.
+
 - A Linux build reports compiler diagnostics with the normal error block and
   source caret instead of the old `DIAG <message> span=(start,end)` debug dump.
 
