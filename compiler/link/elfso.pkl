@@ -36,13 +36,36 @@ import { LinkSym, LinkOut, LinkArch, rdU16, rdU32, rdU64, rdI64, wrU32, shOff, s
 ///   file 0x1000  init thunk, runtime stubs, object `.text`, PLT (R|X)
 ///   next page    object `.rdata`, `.dynstr`, `.dynsym`, `.hash`, `.rela.plt` (R)
 ///   next page    object `.data`, GOT, `.dynamic`                  (RW)
+///   after that   `.shstrtab` and the section header table
 ///
 /// PT_GNU_STACK marks the stack read-write, never executable.
+///
+/// SECTION HEADERS. A loader reads the program headers, but a link-time
+/// consumer (GNU `ld` when a host executable names the shared object) reads
+/// the section header table to find `.dynsym`, `.dynstr` and `.hash`, and
+/// rejects an image that has none with "file in wrong format". The table is
+/// appended after the last segment and only describes bytes that are already
+/// there, so it adds no data to any mapped page.
 
 const SO_PAGE: int = 0x1000
 const SO_EHDR: int = 64
 const SO_PHDR: int = 56
 const SO_PHNUM: int = 5
+
+/// Write one 64-byte `.shdr` entry. `link` and `info` are the header cross
+/// references (`sh_link` and `sh_info`); a section that has none passes 0.
+fn writeShdr(bs: List<int>, at: int, name: int, typ: int, flags: int, addr: int, off: int, size: int, link: int, info: int, addralign: int, entsize: int) {
+    setU32(bs, at, name)
+    setU32(bs, at + 4, typ)
+    setU64(bs, at + 8, flags)
+    setU64(bs, at + 16, addr)
+    setU64(bs, at + 24, off)
+    setU64(bs, at + 32, size)
+    setU32(bs, at + 40, link)
+    setU32(bs, at + 44, info)
+    setU64(bs, at + 48, addralign)
+    setU64(bs, at + 56, entsize)
+}
 
 class SoExport {
     var name: string
@@ -886,6 +909,51 @@ fn linkElfSoArchEx(obj: List<int>, arch: LinkArch, exports: List<IrExport>, sona
     padTo(blob, dataFileOff)
     appendBytes(blob, dataBytes)
 
+    // Section header table. A link-time consumer reads it to find the dynamic
+    // tables, and every entry points at bytes already written above, so no
+    // mapped content moves. Section indices follow this order.
+    var shstr = List<int>()
+    shstr.push(0)
+    let textName = pushName(shstr, ".text")
+    let rdataName = pushName(shstr, ".rdata")
+    let dataName = pushName(shstr, ".data")
+    let dynstrName = pushName(shstr, ".dynstr")
+    let dynsymName = pushName(shstr, ".dynsym")
+    let hashName = pushName(shstr, ".hash")
+    let relaName = pushName(shstr, ".rela.plt")
+    let dynamicName = pushName(shstr, ".dynamic")
+    let shstrName = pushName(shstr, ".shstrtab")
+    padTo(blob, 8)
+    let shstrOff = len(blob)
+    appendBytes(blob, shstr)
+    padTo(blob, 8)
+    let shoff = len(blob)
+    var shdrs = List<int>()
+    var shi = 0
+    while (shi < 10 * 64) {
+        shdrs.push(0)
+        shi = shi + 1
+    }
+    // 1 `.text`: thunk, runtime stubs, object text and PLT.
+    writeShdr(shdrs, 64, textName, 1, 6, textVaddr, SO_PAGE, textTotal, 0, 0, 16, 0)
+    // 2 `.rdata`: object read-only data then the dynamic tables.
+    writeShdr(shdrs, 128, rdataName, 1, 2, rdataVaddr, rdataFileOff, rdataTotal, 0, 0, 16, 0)
+    // 3 `.data`: object writable data then GOT and `.dynamic`.
+    writeShdr(shdrs, 192, dataName, 1, 3, dataVaddr, dataFileOff, dataTotal, 0, 0, 8, 0)
+    // 4 `.dynstr`.
+    writeShdr(shdrs, 256, dynstrName, 3, 2, rdataVaddr + dynstrOff, rdataFileOff + dynstrOff, len(dynstr), 0, 0, 1, 0)
+    // 5 `.dynsym`, linked to `.dynstr`; only the null entry is local.
+    writeShdr(shdrs, 320, dynsymName, 11, 2, rdataVaddr + dynsymOff, rdataFileOff + dynsymOff, dynsymLen, 4, 1, 8, 24)
+    // 6 `.hash`, linked to `.dynsym`.
+    writeShdr(shdrs, 384, hashName, 5, 2, rdataVaddr + hashOff, rdataFileOff + hashOff, hashLen, 5, 0, 4, 4)
+    // 7 `.rela.plt`, linked to `.dynsym`.
+    writeShdr(shdrs, 448, relaName, 4, 2, rdataVaddr + dynRelaOff, rdataFileOff + dynRelaOff, relaBytes, 5, 0, 8, 24)
+    // 8 `.dynamic`, linked to `.dynstr`.
+    writeShdr(shdrs, 512, dynamicName, 6, 3, dataVaddr + dynamicOff, dataFileOff + dynamicOff, len(dyn), 4, 0, 8, 16)
+    // 9 `.shstrtab`: the names above, outside every mapped segment.
+    writeShdr(shdrs, 576, shstrName, 3, 0, 0, shstrOff, len(shstr), 0, 0, 1, 0)
+    appendBytes(blob, shdrs)
+
     blob[0] = 0x7F
     blob[1] = 0x45
     blob[2] = 0x4C
@@ -898,7 +966,7 @@ fn linkElfSoArchEx(obj: List<int>, arch: LinkArch, exports: List<IrExport>, sona
     setU32(blob, 20, 1)
     setU64(blob, 24, 0)
     setU64(blob, 32, SO_EHDR)
-    setU64(blob, 40, 0)
+    setU64(blob, 40, shoff)
     if (arch.riscv64) {
         setU32(blob, 48, E_FLAGS_RISCV64)
     } else {
@@ -907,9 +975,9 @@ fn linkElfSoArchEx(obj: List<int>, arch: LinkArch, exports: List<IrExport>, sona
     setU16(blob, 52, SO_EHDR)
     setU16(blob, 54, SO_PHDR)
     setU16(blob, 56, SO_PHNUM)
-    setU16(blob, 58, 0)
-    setU16(blob, 60, 0)
-    setU16(blob, 62, 0)
+    setU16(blob, 58, 64)
+    setU16(blob, 60, 10)
+    setU16(blob, 62, 9)
 
     writePhdr(blob, 64, 1, 5, 0, 0, textFileEnd, textFileEnd)
     writePhdr(blob, 64 + SO_PHDR, 1, 4, rdataFileOff, rdataVaddr, rdataTotal, rdataTotal)

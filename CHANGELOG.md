@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read-only attribute and `setPermissions` maps the owner-write bit back to
   it; creating a symlink there needs developer mode or
   SeCreateSymbolicLinkPrivilege and returns `false` without it.
+- Library builds now write the files a host needs to link without guessing.
+  Every `--dll` or `--so` build writes `<artifact>.pki`, `<artifact>.h`,
+  `<artifact>.pc` and `<artifact-stem>-config.cmake` beside the library, and a
+  DLL build also writes `<artifact>.def` with `pickle_init` and every exported
+  name. The `.pc` file works with `pkg-config`; the CMake config defines an
+  imported target named after the artifact stem and finds a MinGW or MSVC
+  import library beside the DLL. ELF shared objects now carry a section header
+  table, so GNU `ld` accepts them as link input and a C or C++ host links the
+  library directly instead of resolving every symbol at run time. The
+  `examples/host` directory holds C, C++ and Python hosts for the four
+  boundary cases.
 - `pklc build --dll --shared-runtime` on Windows and
   `pklc build --so --shared-runtime` on Linux x86-64, AArch64 and riscv64 write
   the runtime artifact beside a library and link the library against it, so the
