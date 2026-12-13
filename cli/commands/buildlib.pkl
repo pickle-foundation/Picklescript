@@ -1,10 +1,10 @@
 module cli.commands.buildlib
 
 import { DiagnosticSink, Diagnostic } from compiler.support.diag
-import { IrExport, IrModule } from compiler.midend.ir
+import { IrExport, IrModule, IrTy } from compiler.midend.ir
 import { frontend, setBuildPlatform, setBuildArch } from compiler.front
-import { emitIrEx, EmitOut } from compiler.lower.emit
-import { x64LowerModuleRelease, x64LowerModuleExRelease } from compiler.isa.x64.sel
+import { emitIrEx, EmitOut, irFuncSymbol } from compiler.lower.emit
+import { x64LowerModuleRelease, x64LowerModuleEx, x64LowerModuleExRelease } from compiler.isa.x64.sel
 import { arm64LowerModuleRelease, arm64LowerModuleExRelease } from compiler.isa.a64.sel
 import { rv64LowerModuleRelease, rv64LowerModuleExRelease } from compiler.isa.rv64.sel
 import { win64Abi, sysvAbi } from compiler.isa.x64.desc
@@ -12,8 +12,10 @@ import { coffObjFor, coffObjFromOut } from compiler.link.coff
 import { elfObjFor, elfObjForArm64, elfObjForRiscv64 } from compiler.link.elf
 import { CoffObj } from compiler.link.objread
 import { scanDefs, select, mergeAll, strFrom } from compiler.link.linklib
-import { buildDll, buildExe, FailBox } from compiler.link.pelink
+import { buildDll, buildExe, buildRuntimeDll, FailBox } from compiler.link.pelink
+import { ObjFunc, ObjOut, Reloc } from compiler.backend.arch
 import { OrderedMap } from std.collections.orderedmap
+import { Set } from std.collections.set
 
 fn newObjs() -> List<CoffObj> {
     var objs = [CoffObj("seed")]
@@ -68,9 +70,9 @@ fn finishLower(target: string, emitted: EmitOut, sinks: DiagnosticSink) -> Lower
 /// only `EmitOut` drops this frame first, and the next allocation lets the
 /// collector reclaim the AST. The inliner skips the helper because it calls
 /// other Pickle functions.
-fn frontendEmit(target: string, src: string, sinks: DiagnosticSink, cidSalt: int, moduleSetupSymbol: string, extraSetups: List<string>) -> EmitOut? {
+fn frontendEmit(target: string, src: string, sinks: DiagnosticSink, cidSalt: int, moduleSetupSymbol: string, extraSetups: List<string>, runtimeLib: string = "") -> EmitOut? {
     if (let some(loaded) = frontend(target, src, sinks)) {
-        return emitIrEx(loaded.program, loaded.resolved, sinks, cidSalt, moduleSetupSymbol, extraSetups)
+        return emitIrEx(loaded.program, loaded.resolved, sinks, cidSalt, moduleSetupSymbol, extraSetups, runtimeLib)
     }
     none
 }
@@ -93,6 +95,117 @@ fn lowerModuleObjEx(target: string, src: string, sinks: DiagnosticSink, cidSalt:
         return finishLower(target, emitted, sinks)
     }
     none
+}
+
+// ---------------------------------------------------------------------------
+// Shared runtime
+// ---------------------------------------------------------------------------
+
+/// The runtime artifact a `--shared-runtime` library imports.
+///
+/// The name is fixed, not a path: a PE import table stores the DLL name, and
+/// the Windows loader searches the application directory first, so the runtime
+/// artifact and the library sit side by side.
+fn sharedRuntimeName(target: string) -> string {
+    if (target == "win") {
+        return "pickle_runtime.dll"
+    }
+    "libpickle_runtime.so"
+}
+
+/// The exports of the shared runtime artifact: exactly the runtime bodies the
+/// library imports, never synthesized module glue such as `pkl_library_setup`
+/// or the spread trampolines of user calls. `pickle_library_begin` is excluded
+/// because it guards one library's module setup and cannot be shared.
+fn runtimeExportsOf(emitted: EmitOut) -> List<IrExport> {
+    var wanted = Set<string>("")
+    for (sym in emitted.runtimeSymbols) {
+        if (sym != "pickle_library_begin") {
+            wanted.add(sym)
+        }
+    }
+    var out = List<IrExport>()
+    for (f in emitted.ir.funcs) {
+        let sym = irFuncSymbol(f)
+        if (wanted.contains(sym)) {
+            var ps = List<IrTy>()
+            for (p in f.params) {
+                ps.push(p.ty)
+            }
+            out.push(IrExport(sym, sym, ps, f.ret))
+        }
+    }
+    out
+}
+
+/// A jump stub that stands in for a runtime body the library no longer carries.
+///
+/// `jmp qword ptr [rip + disp32]` with a REL32 reloc against the import symbol
+/// makes the linker resolve the displacement to the IAT slot, so the stub
+/// loads the imported address and jumps to it. Direct calls in the library keep
+/// their normal shape: they target this symbol, which is defined right here.
+fn runtimeStub(sym: string, lib: string) -> ObjFunc {
+    var bytes = List<int>()
+    bytes.push(255)
+    bytes.push(37)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(0)
+    var relocs = List<Reloc>()
+    relocs.push(Reloc(2, "__imp_" + sym + "#" + lib, 4))
+    ObjFunc(sym, bytes, relocs, 0, 0)
+}
+
+class SharedSplit {
+    var library: CoffObj
+    var runtime: CoffObj
+
+    constructor(library: CoffObj, runtime: CoffObj) {
+        this.library = library
+        this.runtime = runtime
+    }
+}
+
+/// Lower one emitted module twice: once as the runtime artifact with the real
+/// bodies, and once as the library with those bodies replaced by import stubs.
+///
+/// Both views come from the same IR, so class ids, string ids and every other
+/// compile-time constant agree by construction. That is the property a separate
+/// runtime build could not guarantee: class registration order is driven by
+/// which classes a particular root uses.
+fn splitSharedRuntime(target: string, emitted: EmitOut, sinks: DiagnosticSink) -> SharedSplit? {
+    let lib = sharedRuntimeName(target)
+    if (let some(xout) = x64LowerModuleEx(emitted.ir, sinks, win64Abi(), emitted.exports)) {
+        let runtimeSymbols = Set<string>("")
+        for (s in emitted.runtimeSymbols) {
+            runtimeSymbols.add(s)
+        }
+        // The runtime artifact needs the real bodies, so build it from the
+        // unmodified lower result first.
+        let runtimeObj = coffObjFromOut(target, emitted.ir, xout)
+        var libraryFuncs = List<ObjFunc>()
+        for (f in xout.funcs) {
+            if (runtimeSymbols.contains(f.symbol) && f.symbol != "pickle_library_begin") {
+                libraryFuncs.push(runtimeStub(f.symbol, lib))
+            } else {
+                libraryFuncs.push(f)
+            }
+        }
+        let sharedOut = ObjOut(libraryFuncs)
+        let libraryObj = coffObjFromOut(target, emitted.ir, sharedOut)
+        return SharedSplit(libraryObj, runtimeObj)
+    }
+    none
+}
+
+/// Build the shared runtime artifact from one emitted module. The artifact
+/// exports every runtime body under its own symbol; it has no `pickle_init`
+/// and no module setup of its own.
+fn linkRuntimeArtifact(runtimeObj: CoffObj, outputPath: string, exported: List<IrExport>) -> string? {
+    let objects = newObjs()
+    objects.push(runtimeObj)
+    linkArtifact(objects, outputPath, List<string>(), "runtime", exported)
 }
 
 /// A module's raw COFF bytes plus its class-table size.
@@ -332,7 +445,10 @@ fn linkArtifact(objects: List<CoffObj>, outputPath: string, progOverrides: List<
     if (kind == "dll" && len(exports) == 0) {
         return "a DLL needs at least one #[export] function"
     }
-    if (kind != "exe" && kind != "dll") {
+    if (kind == "runtime" && len(exports) == 0) {
+        return "a runtime artifact needs at least one exported body"
+    }
+    if (kind != "exe" && kind != "dll" && kind != "runtime") {
         return "unsupported artifact kind: " + kind
     }
     let definitions = OrderedMap<string, int>("", 0)
@@ -368,6 +484,11 @@ fn linkArtifact(objects: List<CoffObj>, outputPath: string, progOverrides: List<
         var linked = false
         if (kind == "dll") {
             if (let some(b) = buildDll(merged, exports, outputPath, failure)) {
+                imageBytes = b
+                linked = true
+            }
+        } else if (kind == "runtime") {
+            if (let some(b) = buildRuntimeDll(merged, exports, outputPath, failure)) {
                 imageBytes = b
                 linked = true
             }
