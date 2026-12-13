@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The host surface covers the process environment and the filesystem.
+  `std.os` gains `env`, `envAll`, `homeDir`, `tempDir`, `hostname`,
+  `platformName`, `platformArch`, `cpuCount` and `pageSize`. Windows reads the
+  process environment block and the `COMPUTERNAME`/`NUMBER_OF_PROCESSORS`
+  variables; Linux reads `getenv`, `/proc/sys/kernel/hostname`,
+  `/proc/stat` and the `AT_PAGESZ` entry of the ELF auxiliary vector. There is
+  no setter: a child process gets its own environment through
+  `std.process.Proc.withEnv`. Environment names are case-insensitive on
+  Windows as the host defines them.
+- `std.io` gains `stdinStream`, `readLine` and `readAll`, and the
+  `stdin_stream()` builtin returns a stream over one shared buffered reader,
+  so a line helper cannot swallow bytes the next read needs. `readLine`
+  returns `none` at end of input and treats an empty line as `some("")`.
+- `std.fs` gains metadata (`stat`, with size, permission bits, kind, modified
+  time and a symlink flag), permission changes, atomic `replaceFile`,
+  recursive `createAll` and `removeAll`, symlink creation and reading,
+  `createTempFile` and `createTempDir`, advisory whole-file locks through
+  `FileLock`, `File.openWrite` and `File.openAppend` streams, and matching
+  methods on `File`, `Dir` and `Path`. Failures still return `none` or
+  `false`. Windows has no permission bits, so `stat` synthesizes them from the
+  read-only attribute and `setPermissions` maps the owner-write bit back to
+  it; creating a symlink there needs developer mode or
+  SeCreateSymbolicLinkPrivilege and returns `false` without it.
 - `pklc build --dll --shared-runtime` on Windows and
   `pklc build --so --shared-runtime` on Linux x86-64, AArch64 and riscv64 write
   the runtime artifact beside a library and link the library against it, so the
@@ -79,6 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An `#[extern]` declaration that names a narrow return width (`u8`, `u16`,
+  `u32`, `i8`, `i16`, `i32`, `bool`) now builds. The narrowing step wrote the
+  mask result back into the temp that already held the call result, so MIR
+  verification rejected the whole program with `is defined more than once`.
+  Each narrowing step now writes a fresh temp, and the returned temp is the
+  masked one.
 - A float value copied through a temporary keeps its value on AArch64. The
   selector lowered every copy through an integer register, so a float
   destination the allocator had placed in a float register was written to its

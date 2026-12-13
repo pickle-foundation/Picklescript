@@ -1,0 +1,173 @@
+module runtime.system.abi_env
+
+/// POSIX body of `runtime.system.abi_env`, over the runtime's own primitives.
+///
+/// WHY A SEPARATE MODULE FROM `abi_sys`. `abi_sys` sits under the collector:
+/// its environment readers (`sysEnvPresent`, `sysEnvInt`, `sysEnvFlag`) must
+/// not allocate a managed string, because the GC engine calls them before the
+/// first managed allocation exists. The public `std.os` surface wants strings
+/// and lists, so it lives one layer up, in a module only the programs that
+/// call it pull in.
+///
+/// NO LIBC. The environment comes from the runtime's own copy of the process
+/// environment (`sysEnviron`/`sysGetenv`), and the host facts come from the
+/// `/proc` and ELF auxiliary-vector files the kernel publishes.
+
+import { cstrOf, cstrToStr } from runtime.io.abi_cstr
+import { sysEnviron, sysGetenv } from runtime.system.abi_sys
+
+/// The value of `key`, or "" when it is absent. The runtime copies the
+/// environment into its own buffer once, so the returned pointer is stable
+/// for the life of the process. The key block is owned here and freed after
+/// the lookup; the value belongs to the runtime.
+fn envText(key: string) -> string {
+    unsafe {
+        let c = cstrOf(key)
+        let p = sysGetenv(c as int)
+        free(c)
+        if (p == 0) {
+            return ""
+        }
+        return cstrToStr(p as *int)
+    }
+}
+
+/// Every entry as `NAME=value`, in block order. Entries without an `=` are
+/// skipped: they cannot be reached through `envText` either.
+fn envAll() -> List<string> {
+    var out = List<string>()
+    unsafe {
+        let envp = sysEnviron()
+        if (envp == 0) {
+            return out
+        }
+        var i = 0
+        while (true) {
+            let entry = (envp as *int)[i]
+            if (entry == 0) {
+                break
+            }
+            let text = cstrToStr(entry as *int)
+            if (containsEqual(text)) {
+                out.push(text)
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Whether `text` holds an `=` byte.
+fn containsEqual(text: string) -> bool {
+    var i = 0
+    while (i < len(text)) {
+        if ((text[i] as int) == 61) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// The whole text of `path`, or "" when it cannot be read.
+fn readText(path: string) -> string {
+    match (read_file(path)) {
+        case some(text) -> text
+        case none -> ""
+    }
+}
+
+/// `text` without trailing spaces, tabs, carriage returns and newlines.
+fn trimEnd(text: string) -> string {
+    var end = len(text)
+    while (end > 0) {
+        let c = text[end - 1] as int
+        if (c == 10 || c == 13 || c == 32 || c == 9) {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if (end == len(text)) {
+        return text
+    }
+    text.substring(0, end)
+}
+
+/// The machine name from `/proc/sys/kernel/hostname`, falling back to
+/// `HOSTNAME` and then to "".
+fn hostName() -> string {
+    let name = trimEnd(readText("/proc/sys/kernel/hostname"))
+    if (name != "") {
+        return name
+    }
+    return envText("HOSTNAME")
+}
+
+/// The logical CPU count, from the `cpuN` lines of `/proc/stat`.
+fn cpuCount() -> int {
+    let text = readText("/proc/stat")
+    var count = 0
+    var lineStart = true
+    var i = 0
+    while (i < len(text)) {
+        let c = text[i] as int
+        if (lineStart) {
+            if (c == 99 && (i + 3) < len(text)) {
+                let second = text[i + 1] as int
+                let third = text[i + 2] as int
+                let digit = text[i + 3] as int
+                if (second == 112 && third == 117 && digit >= 48 && digit <= 57) {
+                    count = count + 1
+                }
+            }
+            lineStart = false
+        }
+        if (c == 10) {
+            lineStart = true
+        }
+        i = i + 1
+    }
+    if (count < 1) {
+        return 1
+    }
+    count
+}
+
+/// The low four bytes of the little-endian 64-bit word at `at`.
+fn wordAt(text: string, at: int) -> int {
+    let b0 = (text[at] as int) & 255
+    let b1 = (text[at + 1] as int) & 255
+    let b2 = (text[at + 2] as int) & 255
+    let b3 = (text[at + 3] as int) & 255
+    b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216)
+}
+
+/// The system page size from the ELF auxiliary vector (`AT_PAGESZ`, type 6),
+/// falling back to 4 KiB when the vector is unavailable.
+///
+/// The vector is an array of 16-byte pairs: a type word and a value word,
+/// both 64-bit little-endian on every target the runtime builds for. Page
+/// sizes and types fit the low four bytes, so only those are read.
+fn pageSize() -> int {
+    match (read_file("/proc/self/auxv")) {
+        case some(text) -> {
+            var at = 0
+            while ((at + 16) <= len(text)) {
+                let kind = wordAt(text, at)
+                if (kind == 0) {
+                    break
+                }
+                if (kind == 6) {
+                    let value = wordAt(text, at + 8)
+                    if (value >= 4096) {
+                        return value
+                    }
+                }
+                at = at + 16
+            }
+        }
+        case none -> {}
+    }
+    4096
+}
