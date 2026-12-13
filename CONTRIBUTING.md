@@ -6,6 +6,18 @@ Please keep contributions focused, follow the existing coding conventions, and e
 
 If you're planning a major change, consider opening an issue first to discuss the proposed approach.
 
+## Portability checks
+
+`.github/workflows/portability.yml` runs nightly and on demand. It builds the
+compiler from the pinned seed on Windows x64, cross-builds the Linux x64,
+AArch64 and riscv64 compilers, then runs focused compiler tests and the runtime
+lane on Windows x64, Linux x64 and native AArch64. The riscv64 job runs the
+compiler under `qemu-riscv64` and checks the output of a built program.
+
+The workflow is advisory and is not a required check. Local validation on the
+merge tree remains the gate. The AArch64 job runs on real hardware; qemu still
+proves output parity only, never speed.
+
 ## Versioning and releases
 
 PickleScript follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
