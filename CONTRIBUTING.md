@@ -38,7 +38,9 @@ To cut a release:
 2. Set `VERSION` in `compiler/version.pkl` to the release version.
 3. Run the qualification battery (`tools\battery\battery_lite.ps1`, and the full
    battery for a release). The full battery fails closed on an unpinned
-   self-host seed.
+   self-host seed. The release manager also records the merged-tree gate in an
+   `EVIDENCE.txt` file beside the archives; that command is a maintainer tool
+   and is not part of the public checkout.
 4. Build the distribution and run
    `tools\release\release_manifest.ps1 -Dir <dist> -Strict -SignKey <ed25519-key.pem>`.
    This writes `PROVENANCE.txt` (full commit SHA, platform, seed pin),
