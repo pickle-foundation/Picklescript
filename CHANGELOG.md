@@ -162,6 +162,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for lowering. `this` is a read in the write pass now, so the receiver is
   captured by value like any other enclosing binding.
 
+- An `if` used as a statement no longer requires its branches to produce the
+  same type. The branch values are discarded, so each block is checked on its
+  own, and the same holds for an `if` that is the last expression of a unit
+  function. An `if` used as a value still merges the branch types and reports
+  the mismatch. New test `tests/compiler/if_stmt_type_test.pkl`.
+
+- A method read through an interface-typed receiver can be used as a function
+  value. `g.greet` binds the receiver into a closure and dispatches on the
+  receiver's runtime class, so every implementing class contributes its own
+  method and a subclass override is honored. The value can be passed to a
+  higher-order function, stored in a variable, or taken from an expression
+  receiver. New test `tests/pickle/iface_fnvalue_test.pkl`.
+
+- `m.set(k, v)` on a map now suggests the language spelling `m[k] = v`
+  instead of only reporting a missing member. `unwrapOr` on a value that is
+  not an `Option` names the inferred concrete type and suggests annotating the
+  local as `T?` or checking it with `if (let some(v) = ...)`.
+  `tests/compiler/check_test.pkl` covers both notes.
+
 - An unannotated module `const` or top-level `var`, class constant, or class
   field now takes its type from its initializer. Literals, identifiers,
   arithmetic, comparisons, bitwise operators, unary operators, casts,
