@@ -110,6 +110,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps a source map keyed by the lexer base the loader gives each parsed
   file, so an error inside an imported module resolves to that module rather
   than to the root file.
+- Release archives are reproducible. `tools\release\release_package.ps1`
+  writes the zip itself: entries are sorted by archive path, every file
+  carries one fixed timestamp taken from `SOURCE_DATE_EPOCH`, and executable
+  members are marked 0755. The manifest takes its `generated-utc` line from
+  the same epoch, so two clean builds of a release tree produce the same zip
+  hash.
 
 ### Fixed
 
