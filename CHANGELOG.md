@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pklc build --dll --shared-runtime` writes `pickle_runtime.dll` beside a
+  Windows library and links the library against it, so the library carries only
+  its own code. Both images are lowered from one emitted module, which keeps
+  class ids, string ids and other compile-time constants identical. Runtime
+  bodies in the library become jump stubs through the import table, and the
+  runtime artifact exports every body the library imports. The runtime artifact
+  has no `pickle_init`; the library's `pickle_init` runs the runtime body first,
+  then registers classes and static initializers. One runtime artifact serves
+  one library in this release; Linux `--so` builds still embed the runtime and
+  reject `--shared-runtime`.
 - `pklc check --json` and `pklc build --json` print one JSON object per
   diagnostic, one per line, with a schema version, severity, code, resolved
   path, 1-based line and column, message, notes and suggestions. Warnings are
