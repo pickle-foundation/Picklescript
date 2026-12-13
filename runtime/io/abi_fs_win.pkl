@@ -844,3 +844,341 @@ fn abiListDir(path: string) -> List<string>? {
         return out
     }
 }
+
+// ------------------------------------------------- metadata, links, locks
+// The host surface beyond whole-file I/O. Each function is a plain module
+// export (no `#[symbol]` slot) because only `std.fs` calls it; a program that
+// never imports `std.fs` never links this block.
+//
+// WINDOWS HAS NO POSIX MODE. `fsMetadata` synthesizes one: 0o444/0o666 for a
+// writable or read-only file, 0o555/0o777 for a directory, 0o777 for a link.
+// `fsSetMode` looks only at the owner-write bit and maps it to the read-only
+// attribute, so a mode round trip is stable and the POSIX bits with no
+// Windows meaning are reported rather than stored.
+
+/// Attribute bits this block reads.
+const FILE_ATTRIBUTE_READONLY: int = 1
+
+/// `CreateFileW` dispositions and flags.
+const CREATE_NEW: int = 1
+const OPEN_ALWAYS: int = 4
+const FILE_FLAG_BACKUP_SEMANTICS: int = 33554432
+
+/// `MoveFileExW` flags: replace the destination and wait for the move to be
+/// durable before returning.
+const MOVEFILE_REPLACE_EXISTING: int = 1
+const MOVEFILE_WRITE_THROUGH: int = 8
+
+/// `CreateSymbolicLinkW` flags: mark a directory link, and ask for the
+/// unprivileged path (developer mode). Without the second bit creating a link
+/// needs SeCreateSymbolicLinkPrivilege.
+const SYMBOLIC_LINK_FLAG_DIRECTORY: int = 1
+const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED: int = 2
+
+/// `LockFileEx` flags.
+const LOCKFILE_FAIL_IMMEDIATELY: int = 1
+const LOCKFILE_EXCLUSIVE_LOCK: int = 2
+
+/// FILETIME counts 100 ns ticks from 1601-01-01; Unix milliseconds count from
+/// 1970-01-01. The difference in ticks is fixed.
+const FILETIME_UNIX_TICKS: int = 116444736000000000
+
+// --------------------------------------------------------- KERNEL32 externs
+// The Win32 entry points this block needs that have no intrinsic. An
+// `#[extern]` declaration keeps them out of the compiler's builtin table and
+// uses the PE import path a user library already goes through; the C ABI v2
+// boundary carries the integers and pointers these signatures take.
+//
+// C returns a `BOOL` or a `BOOLEAN` in the low 32 bits. No width is declared,
+// so the wrapper reads the full register and each caller masks what it needs
+// (`dword` for a BOOL, 255 for a BOOLEAN). The boundary stays a plain 64-bit
+// read, and the mask makes the value exact.
+
+#[extern("kernel32.dll", "GetFileAttributesExW")]
+fn winGetFileAttributesEx(path: *int, level: int, data: *int) -> int
+
+#[extern("kernel32.dll", "SetFileAttributesW")]
+fn winSetFileAttributes(path: *int, attrs: int) -> int
+
+#[extern("kernel32.dll", "MoveFileExW")]
+fn winMoveFileEx(existing: *int, newName: *int, flags: int) -> int
+
+#[extern("kernel32.dll", "CreateSymbolicLinkW")]
+fn winCreateSymbolicLink(sym: *int, target: *int, flags: int) -> int
+
+#[extern("kernel32.dll", "GetFinalPathNameByHandleW")]
+fn winGetFinalPathNameByHandle(handle: int, buf: *int, cap: int, flags: int) -> int
+
+#[extern("kernel32.dll", "LockFileEx")]
+fn winLockFileEx(handle: int, flags: int, reserved: int, low: int, high: int, ov: *int) -> int
+
+#[extern("kernel32.dll", "UnlockFileEx")]
+fn winUnlockFileEx(handle: int, reserved: int, low: int, high: int, ov: *int) -> int
+
+#[extern("kernel32.dll", "GetCurrentProcessId", "u32")]
+fn winGetCurrentProcessId() -> int
+
+/// The 32-bit word at byte `off` of a raw block.
+fn u32At(base: *int, off: int) -> int {
+    unsafe {
+        let w = (((base as int) + (off & 4294967288)) as *int)[0]
+        return (w >> ((off & 7) * 8)) & 4294967295
+    }
+}
+
+/// The `FILETIME` at byte `off`, as Unix milliseconds.
+fn fileTimeMs(base: *int, off: int) -> int {
+    let ticks = u32At(base, off) + (u32At(base, off + 4) * 4294967296)
+    return (ticks - FILETIME_UNIX_TICKS) / 10000
+}
+
+/// The reparse bit, which is how Windows marks a symlink or junction.
+fn fsIsLink(path: string) -> bool {
+    unsafe {
+        let w = wideBuf(path)
+        worldRelease()
+        let attrs = dword(win_get_file_attributes_w(w))
+        worldAcquire()
+        free(w)
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            return false
+        }
+        return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+}
+
+/// The final path of the handle behind `path`, with the `\\?\` namespace
+/// prefix removed. `none` when the path cannot be opened.
+fn resolvedPath(path: string) -> string? {
+    unsafe {
+        let w = wideBuf(path)
+        worldRelease()
+        let handle = win_create_file_w(w, 0, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
+        worldAcquire()
+        free(w)
+        if (handle == INVALID_HANDLE || handle == 0) {
+            return none
+        }
+        let buf = alloc(int, 2048)
+        var i = 0
+        while (i < 2048) {
+            buf[i] = 0
+            i = i + 1
+        }
+        worldRelease()
+        let n = dword(winGetFinalPathNameByHandle(handle, buf, 8192, 0))
+        worldAcquire()
+        let _ = win_close_handle(handle)
+        if (n == 0 || n >= 8192) {
+            free(buf)
+            return none
+        }
+        var text = wideToStr(buf, n)
+        free(buf)
+        if (text.startsWith("\\\\?\\UNC\\")) {
+            text = "\\\\" + text.substring(8, len(text))
+        } else if (text.startsWith("\\\\?\\")) {
+            text = text.substring(4, len(text))
+        }
+        return text
+    }
+}
+
+/// Metadata for `path`, in the same five-slot shape the POSIX body returns:
+/// size, mode, kind, modified milliseconds, link flag. A symlink reports kind
+/// 2 and its own attributes; `readLink` and `file_exists` follow it.
+fn fsMetadata(path: string) -> List<int>? {
+    unsafe {
+        let w = wideBuf(path)
+        let data = alloc(int, 5)
+        var i = 0
+        while (i < 5) {
+            data[i] = 0
+            i = i + 1
+        }
+        worldRelease()
+        let ok = dword(winGetFileAttributesEx(w, 0, data)) != 0
+        worldAcquire()
+        free(w)
+        if (!ok) {
+            free(data)
+            return none
+        }
+        let attrs = u32At(data, 0)
+        let size = u32At(data, 32) + (u32At(data, 28) * 4294967296)
+        let mtime = fileTimeMs(data, 20)
+        free(data)
+        var link = 0
+        var kind = 0
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            // A link reports itself as kind 2 whether or not its target still
+            // resolves; `readLink` gives the target and `file_exists` follows
+            // it.
+            link = 1
+            kind = 2
+        } else if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            kind = 1
+        }
+        let readOnly = (attrs & FILE_ATTRIBUTE_READONLY) != 0
+        var mode = 438
+        if (kind == 1) {
+            mode = 511
+        }
+        if (link == 1) {
+            mode = 511
+        } else if (readOnly) {
+            if (kind == 1) {
+                mode = 365
+            } else {
+                mode = 292
+            }
+        }
+        var out = List<int>()
+        out.push(size)
+        out.push(mode)
+        out.push(kind)
+        out.push(mtime)
+        out.push(link)
+        out
+    }
+}
+
+/// Change the read-only attribute to match the owner-write bit of `mode`.
+fn fsSetMode(path: string, mode: int) -> bool {
+    unsafe {
+        let w = wideBuf(path)
+        worldRelease()
+        var attrs = dword(win_get_file_attributes_w(w))
+        worldAcquire()
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            free(w)
+            return false
+        }
+        if ((mode & 128) == 0) {
+            attrs = attrs | FILE_ATTRIBUTE_READONLY
+        } else {
+            attrs = attrs & (INVALID_FILE_ATTRIBUTES - FILE_ATTRIBUTE_READONLY)
+        }
+        worldRelease()
+        let ok = dword(winSetFileAttributes(w, attrs)) != 0
+        worldAcquire()
+        free(w)
+        return ok
+    }
+}
+
+/// Create `link` pointing at `target`. `directory` marks a directory link.
+/// The unprivileged flag lets this succeed in developer mode without the
+/// SeCreateSymbolicLinkPrivilege; elsewhere it returns `false`.
+fn fsCreateSymlink(target: string, link: string, directory: bool) -> bool {
+    unsafe {
+        let t = wideBuf(target)
+        let l = wideBuf(link)
+        var flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED
+        if (directory) {
+            flags = flags | SYMBOLIC_LINK_FLAG_DIRECTORY
+        }
+        worldRelease()
+        let r = winCreateSymbolicLink(l, t, flags) & 255
+        worldAcquire()
+        free(l)
+        free(t)
+        return r != 0
+    }
+}
+
+/// The target of the link at `path`, or `none` when `path` is not a link.
+/// Windows reports the resolved final path rather than the stored text, so a
+/// relative target comes back absolute.
+fn fsReadLink(path: string) -> string? {
+    if (!fsIsLink(path)) {
+        return none
+    }
+    resolvedPath(path)
+}
+
+/// Rename `source` onto `dest`, replacing `dest` when it exists.
+fn fsReplace(source: string, dest: string) -> bool {
+    unsafe {
+        let s = wideBuf(source)
+        let d = wideBuf(dest)
+        worldRelease()
+        let ok = dword(winMoveFileEx(s, d, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) != 0
+        worldAcquire()
+        free(d)
+        free(s)
+        return ok
+    }
+}
+
+/// Create an empty file only when `path` is free.
+fn fsTouchExclusive(path: string) -> bool {
+    unsafe {
+        let w = wideBuf(path)
+        worldRelease()
+        let handle = win_create_file_w(w, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0)
+        worldAcquire()
+        free(w)
+        if (handle == INVALID_HANDLE || handle == 0) {
+            return false
+        }
+        let _ = win_close_handle(handle)
+        return true
+    }
+}
+
+/// Take a whole-file lock, creating the file when absent. Returns the open
+/// handle, or -1 when the lock is already held elsewhere.
+fn fsLockTry(path: string, exclusive: bool) -> int {
+    unsafe {
+        let w = wideBuf(path)
+        worldRelease()
+        let handle = win_create_file_w(w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_ALL, 0, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+        worldAcquire()
+        free(w)
+        if (handle == INVALID_HANDLE || handle == 0) {
+            return -1
+        }
+        let ov = alloc(int, 4)
+        var i = 0
+        while (i < 4) {
+            ov[i] = 0
+            i = i + 1
+        }
+        var flags = LOCKFILE_FAIL_IMMEDIATELY
+        if (exclusive) {
+            flags = flags | LOCKFILE_EXCLUSIVE_LOCK
+        }
+        let ok = dword(winLockFileEx(handle, flags, 0, 4294967295, 4294967295, ov)) != 0
+        free(ov)
+        if (!ok) {
+            let _ = win_close_handle(handle)
+            return -1
+        }
+        return handle
+    }
+}
+
+/// Release a lock taken by `fsLockTry` and close its handle.
+fn fsUnlock(handle: int) -> bool {
+    if (handle == INVALID_HANDLE || handle == 0) {
+        return false
+    }
+    unsafe {
+        let ov = alloc(int, 4)
+        var i = 0
+        while (i < 4) {
+            ov[i] = 0
+            i = i + 1
+        }
+        let _ = winUnlockFileEx(handle, 0, 4294967295, 4294967295, ov)
+        free(ov)
+        let _ = win_close_handle(handle)
+    }
+    true
+}
+
+/// The process id, for names that must not collide between two processes.
+fn fsProcessId() -> int {
+    return winGetCurrentProcessId() & 4294967295
+}

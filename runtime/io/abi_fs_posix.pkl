@@ -35,7 +35,7 @@ import { rawByteAt } from runtime.object.abi_string
 import { cstrOf, cstrToStr, putRawByte } from runtime.io.abi_cstr
 import { abiRawAlloc } from runtime.gc.abi_raw
 import { worldAcquire, worldRelease } from runtime.system.abi_world
-import { O_DIRECTORY, O_NOFOLLOW } from runtime.system.abi_sysno
+import { AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_DIRECTORY, O_NOFOLLOW, SYS_ARCH, sysnoNewfstatat, sysnoRenameat, sysnoSymlinkat, sysnoReadlinkat, sysnoFlock, sysnoGetpid } from runtime.system.abi_sysno
 
 /// The read chunk `fs.rs::imp` uses: 16 KiB. The loop is driven by the answer
 /// each `read` gives, not by a size taken up front, so pipes work too.
@@ -330,4 +330,255 @@ fn abiListDir(path: string) -> List<string>? {
         worldAcquire()
         return out
     }
+}
+
+// ------------------------------------------------- metadata, links, locks
+// The host surface beyond whole-file I/O. Each function is a plain module
+// export (no `#[symbol]` slot) because only `std.fs` calls it; a program that
+// never imports `std.fs` never links this block. The syscall numbers live in
+// the per-architecture `abi_sysno` files, and the `struct stat` offsets below
+// are the two Linux layouts:
+//
+//   x86-64   st_mode at 24, st_size at 48, st_mtim at 88/96
+//   aarch64  st_mode at 16, st_size at 48, st_mtim at 88/96   (asm-generic)
+//   riscv64  st_mode at 16, st_size at 48, st_mtim at 88/96   (asm-generic)
+//
+// The mode word is the only field whose offset differs, and it is selected
+// from `SYS_ARCH` in `fsModeOf`, so one body serves all three targets.
+
+/// `O_RDWR|O_CREAT`: an existing file is opened in place, a missing one is
+/// created, and nothing is truncated. Used by the lock path.
+const O_RDWR_CREAT: int = 66
+
+/// `O_WRONLY|O_CREAT|O_EXCL`: create a file only when the name is free.
+const O_WRONLY_CREAT_EXCL: int = 193
+
+/// `flock(2)` operations.
+const LOCK_SH: int = 1
+const LOCK_EX: int = 2
+const LOCK_NB: int = 4
+const LOCK_UN: int = 8
+
+/// The 64-bit little-endian word at byte `off` of `base`.
+fn statWord(base: *int, off: int) -> int {
+    unsafe {
+        return (((base as int) + off) as *int)[0]
+    }
+}
+
+/// The low 32 bits of the word at byte `off`. Every field read this way is
+/// 8-aligned in `struct stat`, so no byte assembly is needed.
+fn statU32(base: *int, off: int) -> int {
+    return statWord(base, off) & 4294967295
+}
+
+/// `st_mode` for the running architecture.
+fn fsModeOf(base: *int) -> int {
+    if (SYS_ARCH == "x64") {
+        return statU32(base, 24)
+    }
+    statU32(base, 16)
+}
+
+/// Whether the path itself is a symlink, without following it. A one-byte
+/// buffer is enough: `readlinkat` copies at most that much and any real link
+/// has a nonempty target.
+fn fsIsLink(path: string) -> bool {
+    unsafe {
+        let buf = alloc(int, 1)
+        buf[0] = 0
+        let c = cstrOf(path)
+        worldRelease()
+        let n = sysnoReadlinkat(AT_FDCWD, c as int, buf as int, 1)
+        worldAcquire()
+        free(c)
+        free(buf)
+        return n > 0
+    }
+}
+
+/// `List<int>?` metadata for `path`: size, mode, kind, modified milliseconds
+/// and a link flag. kind is 0 file, 1 directory, 2 symlink, 3 other. A symlink
+/// reports kind 2 and its target's size, mode and time when the target still
+/// resolves; a dangling link reports the link's own fields. `none` when the
+/// path cannot be examined at all.
+fn fsMetadata(path: string) -> List<int>? {
+    unsafe {
+        let buf = alloc(int, 18)
+        var i = 0
+        while (i < 18) {
+            buf[i] = 0
+            i = i + 1
+        }
+        let c = cstrOf(path)
+        worldRelease()
+        var r = sysnoNewfstatat(AT_FDCWD, c as int, buf as int, 0)
+        if (r != 0) {
+            // The target is gone or the path is a dangling link. A link still
+            // has to report itself, so ask again without following it.
+            r = sysnoNewfstatat(AT_FDCWD, c as int, buf as int, AT_SYMLINK_NOFOLLOW)
+        }
+        worldAcquire()
+        free(c)
+        if (r != 0) {
+            free(buf)
+            return none
+        }
+        let mode = fsModeOf(buf)
+        let size = statWord(buf, 48)
+        let seconds = statWord(buf, 88)
+        let nanos = statWord(buf, 96)
+        let mtime = (seconds * 1000) + (nanos / 1000000)
+        let bits = mode & 61440
+        var kind = 3
+        if (bits == 32768) {
+            kind = 0
+        } else if (bits == 16384) {
+            kind = 1
+        } else if (bits == 40960) {
+            kind = 2
+        }
+        free(buf)
+        var link = 0
+        if (fsIsLink(path)) {
+            link = 1
+            kind = 2
+        }
+        var out = List<int>()
+        out.push(size)
+        out.push(mode)
+        out.push(kind)
+        out.push(mtime)
+        out.push(link)
+        out
+    }
+}
+
+/// Change `path`'s permission bits, following symlinks.
+fn fsSetMode(path: string, mode: int) -> bool {
+    unsafe {
+        let c = cstrOf(path)
+        worldRelease()
+        let r = posix_chmod(c, mode)
+        worldAcquire()
+        free(c)
+        return r == 0
+    }
+}
+
+/// Create `link` pointing at `target`. `directory` is accepted for parity
+/// with the Windows body, which needs it; POSIX records the kind in `stat`.
+fn fsCreateSymlink(target: string, link: string, directory: bool) -> bool {
+    unsafe {
+        let _ = directory
+        let t = cstrOf(target)
+        let l = cstrOf(link)
+        worldRelease()
+        let r = sysnoSymlinkat(t as int, AT_FDCWD, l as int)
+        worldAcquire()
+        free(l)
+        free(t)
+        return r == 0
+    }
+}
+
+/// The target text of the symlink at `path`, or `none` when `path` is not a
+/// link. Absolute and relative targets are returned as stored.
+fn fsReadLink(path: string) -> string? {
+    unsafe {
+        let buf = alloc(int, 512)
+        let c = cstrOf(path)
+        worldRelease()
+        let n = sysnoReadlinkat(AT_FDCWD, c as int, buf as int, 4096)
+        worldAcquire()
+        free(c)
+        if (n <= 0) {
+            free(buf)
+            return none
+        }
+        var out = bytes("")
+        var i = 0
+        while (i < n) {
+            out.push(rawByteAt(buf, i) as byte)
+            i = i + 1
+        }
+        free(buf)
+        return str(out)
+    }
+}
+
+/// Rename `source` onto `dest`, replacing `dest` atomically when both live on
+/// the same filesystem.
+fn fsReplace(source: string, dest: string) -> bool {
+    unsafe {
+        let s = cstrOf(source)
+        let d = cstrOf(dest)
+        worldRelease()
+        let r = sysnoRenameat(AT_FDCWD, s as int, AT_FDCWD, d as int)
+        worldAcquire()
+        free(d)
+        free(s)
+        return r == 0
+    }
+}
+
+/// Create an empty file only when `path` is free. The exclusive-create flag
+/// makes the check and the creation one syscall, which is what makes the temp
+/// name loop race-free.
+fn fsTouchExclusive(path: string) -> bool {
+    unsafe {
+        let c = cstrOf(path)
+        worldRelease()
+        let fd = posix_open(c, O_WRONLY_CREAT_EXCL, CREATE_MODE)
+        worldAcquire()
+        free(c)
+        if (fd < 0) {
+            return false
+        }
+        let _ = posix_close(fd)
+        return true
+    }
+}
+
+/// Take an advisory lock on `path`, creating the file when absent. Returns the
+/// open descriptor, or -1 when the lock is already held elsewhere. A shared
+/// lock lets other shared holders in; an exclusive lock excludes everyone.
+fn fsLockTry(path: string, exclusive: bool) -> int {
+    unsafe {
+        let c = cstrOf(path)
+        worldRelease()
+        let fd = posix_open(c, O_RDWR_CREAT, CREATE_MODE)
+        worldAcquire()
+        free(c)
+        if (fd < 0) {
+            return -1
+        }
+        var op = LOCK_SH | LOCK_NB
+        if (exclusive) {
+            op = LOCK_EX | LOCK_NB
+        }
+        worldRelease()
+        let r = sysnoFlock(fd, op)
+        worldAcquire()
+        if (r != 0) {
+            let _ = posix_close(fd)
+            return -1
+        }
+        return fd
+    }
+}
+
+/// Release a lock taken by `fsLockTry` and close its descriptor.
+fn fsUnlock(handle: int) -> bool {
+    if (handle < 0) {
+        return false
+    }
+    let _ = sysnoFlock(handle, LOCK_UN)
+    let _ = posix_close(handle)
+    true
+}
+
+/// The process id, for names that must not collide between two processes.
+fn fsProcessId() -> int {
+    return sysnoGetpid()
 }

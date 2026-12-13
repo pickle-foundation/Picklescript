@@ -1,12 +1,255 @@
 module std.fs
 
 import { sliceRange } from std.text.format
+import { tempDir } from std.os
+import { fsMetadata, fsIsLink, fsSetMode, fsCreateSymlink, fsReadLink, fsReplace, fsTouchExclusive, fsLockTry, fsUnlock, fsProcessId } from runtime.io.abi_fs
 
 /// Whole-file and stream I/O seeds (`std.fs`). Path helpers accept both `/`
 /// and `\` as a separator and return `/`, so a native Windows path from
 /// `Dir.list` can be passed straight to `pathName`, `pathJoin` or `Path`.
 /// `File`/`Dir` wrap the read/write/delete/mkdir/list_dir/stream intrinsics.
 /// Whole-file intrinsics report failure as `none`/`false` — errors are values.
+///
+/// The metadata, links, atomic replace and locking entry points live in
+/// `runtime.io.abi_fs` as plain module exports; only a program that imports
+/// this module links them. Failures still come back as `none` or `false`.
+
+/// File metadata from `stat`.
+///
+/// `kind` is 0 for a regular file, 1 for a directory, 2 for a symlink and 3
+/// for anything else (a pipe, socket or device). The size, mode and modified
+/// time describe the link target when the path is a symlink; `symlink` says
+/// whether the path itself is one.
+class Stat {
+    var sizeBytes: int
+    var modeBits: int
+    var kind: int
+    var modifiedMs: int
+    var symlink: bool
+
+    constructor(sizeBytes: int, modeBits: int, kind: int, modifiedMs: int, symlink: bool) {
+        this.sizeBytes = sizeBytes
+        this.modeBits = modeBits
+        this.kind = kind
+        this.modifiedMs = modifiedMs
+        this.symlink = symlink
+    }
+
+    /// Whether the target is a regular file.
+    fn isFile() -> bool {
+        this.kind == 0
+    }
+
+    /// Whether the target is a directory.
+    fn isDir() -> bool {
+        this.kind == 1
+    }
+
+    /// Whether the path itself is a symlink.
+    fn isSymlink() -> bool {
+        this.symlink
+    }
+
+    /// The permission bits. On Windows the value is synthesized from the
+    /// read-only attribute and the directory bit: 0o444/0o666 for files,
+    /// 0o555/0o777 for directories and 0o777 for links.
+    fn mode() -> int {
+        this.modeBits
+    }
+
+    /// The last-modified time in Unix milliseconds.
+    fn modified() -> int {
+        this.modifiedMs
+    }
+}
+
+/// Metadata for `path`; `none` when it cannot be examined. A path that does
+/// not exist reports `none`, so this cannot tell "missing" from "denied".
+fn stat(path: string) -> Stat? {
+    match (fsMetadata(path)) {
+        case some(fields) -> {
+            if (len(fields) < 5) {
+                return none
+            }
+            Stat(fields[0], fields[1], fields[2], fields[3], fields[4] != 0)
+        }
+        case none -> none
+    }
+}
+
+/// Whether `path` itself is a symbolic link, with no follow. A dangling link
+/// answers `true`, which is what makes it removable by `removeAll`.
+fn isSymlink(path: string) -> bool {
+    fsIsLink(path)
+}
+
+/// Change `path`'s permission bits. Symbolic links are followed. On Windows
+/// only the owner-write bit is stored, as the read-only attribute.
+fn setPermissions(path: string, mode: int) -> bool {
+    fsSetMode(path, mode)
+}
+
+/// Create `link` pointing at `target`. `directory` marks a directory link,
+/// which Windows needs and POSIX ignores. Creating a link on Windows needs
+/// developer mode or SeCreateSymbolicLinkPrivilege; otherwise this returns
+/// `false`.
+fn createSymlink(target: string, link: string, directory: bool) -> bool {
+    fsCreateSymlink(target, link, directory)
+}
+
+/// The target text of the symlink at `path`, or `none` when `path` is not a
+/// link. POSIX returns the stored target, relative or absolute; Windows
+/// returns the resolved final path with the `\\?\` prefix removed.
+fn readLink(path: string) -> string? {
+    fsReadLink(path)
+}
+
+/// Rename `source` onto `dest`, replacing `dest` atomically when both live on
+/// the same filesystem.
+fn replaceFile(source: string, dest: string) -> bool {
+    fsReplace(source, dest)
+}
+
+/// A generated name and the counter that keeps two calls in one millisecond
+/// apart.
+class TempName {
+    static var serial: int = 0
+}
+
+/// Create an empty temp file under `tempDir()` and return its path. `prefix`
+/// names the file; the rest of the name is process id, time and a counter.
+/// The caller owns the file and removes it.
+fn createTempFile(prefix: string) -> string? {
+    let base = tempDir()
+    var attempt = 0
+    while (attempt < 64) {
+        TempName.serial = TempName.serial + 1
+        let name = prefix + "-" + str(fsProcessId()) + "-" + str(time_unix_ms()) + "-" + str(TempName.serial)
+        let full = pathJoin(base, name)
+        if (fsTouchExclusive(full)) {
+            return full
+        }
+        attempt = attempt + 1
+    }
+    none
+}
+
+/// Create a temp directory under `tempDir()` and return its path. The caller
+/// owns the directory and removes it.
+fn createTempDir(prefix: string) -> string? {
+    let base = tempDir()
+    var attempt = 0
+    while (attempt < 64) {
+        TempName.serial = TempName.serial + 1
+        let name = prefix + "-" + str(fsProcessId()) + "-" + str(time_unix_ms()) + "-" + str(TempName.serial)
+        let full = pathJoin(base, name)
+        if (mkdir(full)) {
+            return full
+        }
+        attempt = attempt + 1
+    }
+    none
+}
+
+/// Create `path` and every missing parent, like `mkdir -p`. An existing
+/// directory is success; an existing file is failure.
+fn createAll(path: string) -> bool {
+    let p = pathNormalize(path)
+    if (p == "." || p == "/" || isDrivePart(p)) {
+        return true
+    }
+    if (file_exists(p)) {
+        match (stat(p)) {
+            case some(s) -> { return s.isDir() }
+            case none -> { return false }
+        }
+    }
+    let parent = pathDir(p)
+    if (parent != "" && parent != p) {
+        if (!createAll(parent)) {
+            return false
+        }
+    }
+    if (mkdir(p)) {
+        return true
+    }
+    match (stat(p)) {
+        case some(s) -> s.isDir()
+        case none -> false
+    }
+}
+
+/// Remove `path` and everything under it, like `rm -rf`. A symlink is removed
+/// as a link, never followed, and a dangling link is removed like any other.
+/// Refuses the root, a drive root, `.` and `..`, the same set `rm` rejects.
+fn removeAll(path: string) -> bool {
+    let p = pathNormalize(path)
+    if (p == "." || p == ".." || p == "/" || isDrivePart(p)) {
+        return false
+    }
+    if (isDriveRoot(p)) {
+        return false
+    }
+    // This has to run before the existence check: `file_exists` follows a
+    // link, and a link whose target is gone still has to be removed.
+    if (isSymlink(p)) {
+        return delete(p)
+    }
+    if (!file_exists(p)) {
+        return true
+    }
+    match (list_dir(p)) {
+        case some(children) -> {
+            for (child in children) {
+                if (!removeAll(pathForward(child))) {
+                    return false
+                }
+            }
+        }
+        case none -> {}
+    }
+    delete(p)
+}
+
+/// An advisory whole-file lock held through a descriptor or handle. Release
+/// it explicitly; the owner is the process, so a second lock attempt in the
+/// same process succeeds on POSIX `flock` and fails on Windows.
+class FileLock {
+    var handle: int
+
+    constructor(handle: int) {
+        this.handle = handle
+    }
+
+    /// Take an exclusive lock on `path`, creating the file when absent;
+    /// `none` when another holder has it.
+    static fn tryExclusive(path: string) -> FileLock? {
+        let h = fsLockTry(path, true)
+        if (h < 0) {
+            return none
+        }
+        FileLock(h)
+    }
+
+    /// Take a shared lock on `path`; other shared holders may hold it too.
+    static fn tryShared(path: string) -> FileLock? {
+        let h = fsLockTry(path, false)
+        if (h < 0) {
+            return none
+        }
+        FileLock(h)
+    }
+
+    /// Release the lock and close the underlying handle. Idempotent.
+    fn release() -> bool {
+        if (this.handle < 0) {
+            return false
+        }
+        let ok = fsUnlock(this.handle)
+        this.handle = -1
+        ok
+    }
+}
 
 /// Whether `c` is `/` or `\`.
 fn isPathSep(c: int) -> bool {
@@ -167,6 +410,11 @@ fn isDrivePart(seg: string) -> bool {
     len(seg) == 2 && (seg[1] as int) == 0x3A
 }
 
+/// A drive root such as `C:/`, which `removeAll` must not touch.
+fn isDriveRoot(p: string) -> bool {
+    len(p) == 3 && (p[1] as int) == 0x3A && isPathSep(p[2] as int)
+}
+
 /// The absolute form of `p`: an already-absolute path is normalized in place,
 /// a relative one is joined to the current directory first. The result uses
 /// `/` as its separator.
@@ -228,6 +476,11 @@ class Path {
     fn exists() -> bool {
         file_exists(this.p)
     }
+
+    /// Metadata for the path; `none` when it cannot be examined.
+    fn stat() -> Stat? {
+        stat(this.p)
+    }
 }
 
 /// A whole-file wrapper bound to one path.
@@ -278,9 +531,12 @@ class File {
         }
     }
 
-    /// Move this file to `dest` (copy then delete); `false` when either step
-    /// fails, leaving the source in place if the copy failed.
+    /// Move this file to `dest`. Uses an atomic rename when both paths are on
+    /// one filesystem, and falls back to copy then delete across filesystems.
     fn move(dest: string) -> bool {
+        if (fsReplace(this.p, dest)) {
+            return true
+        }
         let text = read_file(this.p)
         match (text) {
             case some(t) -> {
@@ -291,6 +547,12 @@ class File {
             }
             case none -> false
         }
+    }
+
+    /// Rename this file onto `dest`, replacing it atomically when both paths
+    /// are on one filesystem.
+    fn replace(dest: string) -> bool {
+        fsReplace(this.p, dest)
     }
 
     fn exists() -> bool {
@@ -305,6 +567,35 @@ class File {
     /// A buffered read stream; `none` when the file cannot be opened.
     fn openRead() -> Stream? {
         stream_open_read(this.p)
+    }
+
+    /// A buffered create-or-truncate stream; `none` when the file cannot be
+    /// opened.
+    fn openWrite() -> Stream? {
+        stream_open_write(this.p)
+    }
+
+    /// A buffered append stream; `none` when the file cannot be opened.
+    fn openAppend() -> Stream? {
+        stream_open_append(this.p)
+    }
+
+    /// Metadata for the file; `none` when it cannot be examined.
+    fn stat() -> Stat? {
+        stat(this.p)
+    }
+
+    /// The permission bits, or `none` when the file cannot be examined.
+    fn mode() -> int? {
+        match (stat(this.p)) {
+            case some(s) -> s.mode()
+            case none -> none
+        }
+    }
+
+    /// Set the permission bits; see `setPermissions`.
+    fn setMode(mode: int) -> bool {
+        setPermissions(this.p, mode)
     }
 }
 
@@ -346,8 +637,24 @@ class Dir {
         mkdir(this.p)
     }
 
+    /// Create the directory and every missing parent.
+    fn createAll() -> bool {
+        createAll(this.p)
+    }
+
     /// Remove the empty directory; `false` when it cannot be.
     fn remove() -> bool {
         delete(this.p)
+    }
+
+    /// Remove the directory and everything under it. A symlink is removed as
+    /// a link, never followed.
+    fn removeAll() -> bool {
+        removeAll(this.p)
+    }
+
+    /// Metadata for the directory; `none` when it cannot be examined.
+    fn stat() -> Stat? {
+        stat(this.p)
     }
 }

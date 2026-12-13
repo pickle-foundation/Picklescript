@@ -1,0 +1,208 @@
+module runtime.system.abi_env
+
+/// Windows body of `runtime.system.abi_env`: the process environment, host
+/// name, CPU count and page size over the Win32 primitives the runtime
+/// already imports.
+///
+/// WHY A SEPARATE MODULE FROM `abi_sys`. `abi_sys` sits under the collector:
+/// its environment readers (`sysEnvPresent`, `sysEnvInt`, `sysEnvFlag`) must
+/// not allocate a managed string, because `abi_gcengine` calls them before the
+/// first managed allocation exists. The public `std.os` surface wants strings
+/// and lists, so it lives one layer up, in a module only the programs that
+/// call it pull in.
+
+/// One UTF-16 code unit of the packed environment block.
+fn wideUnitAt(w: *int, i: int) -> int {
+    unsafe {
+        return (w[i >> 2] >> ((i & 3) * 16)) & 65535
+    }
+}
+
+/// How many UTF-16 units the scalar at `i` occupies.
+fn wideStep(w: *int, i: int, n: int) -> int {
+    let u = wideUnitAt(w, i)
+    if (u >= 55296 && u <= 56319 && (i + 1) < n) {
+        let lo = wideUnitAt(w, i + 1)
+        if (lo >= 56320 && lo <= 57343) {
+            return 2
+        }
+    }
+    1
+}
+
+/// The scalar at `i`, with a lone surrogate mapped to U+FFFD.
+fn wideCp(w: *int, i: int, n: int) -> int {
+    let u = wideUnitAt(w, i)
+    if (wideStep(w, i, n) == 2) {
+        let lo = wideUnitAt(w, i + 1)
+        return 65536 + ((u - 55296) * 1024) + (lo - 56320)
+    }
+    if (u >= 55296 && u <= 57343) {
+        return 65533
+    }
+    u
+}
+
+/// Append `cp` to `out` as UTF-8.
+fn pushCp(out: List<byte>, cp: int) {
+    if (cp < 128) {
+        out.push(cp as byte)
+    } else if (cp < 2048) {
+        out.push((192 + (cp / 64)) as byte)
+        out.push((128 + (cp % 64)) as byte)
+    } else if (cp < 65536) {
+        out.push((224 + (cp / 4096)) as byte)
+        out.push((128 + ((cp / 64) % 64)) as byte)
+        out.push((128 + (cp % 64)) as byte)
+    } else {
+        out.push((240 + (cp / 262144)) as byte)
+        out.push((128 + ((cp / 4096) % 64)) as byte)
+        out.push((128 + ((cp / 64) % 64)) as byte)
+        out.push((128 + (cp % 64)) as byte)
+    }
+}
+
+/// Copy `n` UTF-16 units starting at `start` into a UTF-8 string.
+fn wideSlice(w: *int, start: int, n: int) -> string {
+    let out = bytes("")
+    var i = 0
+    let stop = start + n
+    while (i < n) {
+        pushCp(out, wideCp(w, start + i, stop))
+        i = i + wideStep(w, start + i, stop)
+    }
+    str(out)
+}
+
+/// ASCII case-insensitive prefix test. Windows environment names are
+/// case-insensitive and the block keeps whatever case the variable was set
+/// with (`Path` is the usual one), so the lookup has to fold A-Z.
+fn prefixFolded(text: string, prefix: string) -> bool {
+    if (len(text) < len(prefix)) {
+        return false
+    }
+    var i = 0
+    while (i < len(prefix)) {
+        var a = text[i] as int
+        var b = prefix[i] as int
+        if (a >= 65 && a <= 90) {
+            a = a + 32
+        }
+        if (b >= 65 && b <= 90) {
+            b = b + 32
+        }
+        if (a != b) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// The value of `key`, or "" when it is absent.
+fn envText(key: string) -> string {
+    unsafe {
+        let w = win_get_environment_strings_w()
+        if (w == 0) {
+            return ""
+        }
+        let wp = w as *int
+        let prefix = key + "="
+        var pos = 0
+        var found = ""
+        var have = false
+        while (!have) {
+            var end = pos
+            while (wideUnitAt(wp, end) != 0) {
+                end = end + 1
+            }
+            if (end == pos) {
+                have = true
+            } else {
+                let entry = wideSlice(wp, pos, end - pos)
+                if (prefixFolded(entry, prefix)) {
+                    found = entry.substring(len(prefix), len(entry))
+                    have = true
+                } else {
+                    pos = end + 1
+                }
+            }
+        }
+        let _ = win_free_environment_strings_w(w)
+        found
+    }
+}
+
+/// Every visible entry as `NAME=value`, in block order.
+///
+/// `GetEnvironmentStringsW` also carries the per-drive current-directory
+/// variables, whose names begin with `=`; those are not names the caller can
+/// pass back to `envText`, so they are skipped. Duplicates are kept: Windows
+/// names are case-insensitive and a block may hold both `Path` and `PATH`.
+fn envAll() -> List<string> {
+    var out = List<string>()
+    unsafe {
+        let w = win_get_environment_strings_w()
+        if (w == 0) {
+            return out
+        }
+        let wp = w as *int
+        var pos = 0
+        while (true) {
+            var end = pos
+            while (wideUnitAt(wp, end) != 0) {
+                end = end + 1
+            }
+            if (end == pos) {
+                break
+            }
+            let entry = wideSlice(wp, pos, end - pos)
+            pos = end + 1
+            if (len(entry) > 0 && (entry[0] as int) != 61) {
+                out.push(entry)
+            }
+        }
+        let _ = win_free_environment_strings_w(w)
+    }
+    out
+}
+
+/// The leading decimal run in `text`, or `fallback` when there is none.
+fn decimalOf(text: string, fallback: int) -> int {
+    var value = 0
+    var seen = false
+    var i = 0
+    while (i < len(text)) {
+        let c = text[i] as int
+        if (c >= 48 && c <= 57) {
+            if (value < 1000000) {
+                value = value * 10 + (c - 48)
+            }
+            seen = true
+        } else if (seen) {
+            break
+        }
+        i = i + 1
+    }
+    if (!seen || value < 1) {
+        return fallback
+    }
+    value
+}
+
+/// The machine name, as `hostname` reports it. Windows sets `COMPUTERNAME`
+/// for every process.
+fn hostName() -> string {
+    envText("COMPUTERNAME")
+}
+
+/// The number of logical processors. Windows sets `NUMBER_OF_PROCESSORS` for
+/// every process; a block without it falls back to one.
+fn cpuCount() -> int {
+    decimalOf(envText("NUMBER_OF_PROCESSORS"), 1)
+}
+
+/// The system page size. Windows user pages are 4 KiB on x86-64 and ARM64.
+fn pageSize() -> int {
+    4096
+}
