@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pklc doctor` prints the version, the binary target, the supported build
+  targets, the embedded bundle hash, the extracted source location, the cache
+  and project directories, the checkout's seed pin when there is one, and the
+  last build or check failure. `pklc clean [--dry-run]` removes the test
+  harness cache, the IR cache and the executables a plain build leaves beside
+  their sources.
+
 - `HttpServer.idleTimeoutMs` and `setIdleTimeout` bound the wait for the next
   request on a kept-alive connection. `serveOnceDetached` falls back to a
   finite 30 second bound, so a quiet peer cannot pin its task.
