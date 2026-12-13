@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pklc check --json` and `pklc build --json` print one JSON object per
+  diagnostic, one per line, with a schema version, severity, code, resolved
+  path, 1-based line and column, message, notes and suggestions. Warnings are
+  included. Progress text is suppressed so stdout is a parseable stream, and
+  the human renderer is unchanged when the flag is absent.
+
 - `HttpServer.idleTimeoutMs` and `setIdleTimeout` bound the wait for the next
   request on a kept-alive connection. `serveOnceDetached` falls back to a
   finite 30 second bound, so a quiet peer cannot pin its task.
@@ -40,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than to the root file.
 
 ### Fixed
+
+- A Linux build reports compiler diagnostics with the normal error block and
+  source caret instead of the old `DIAG <message> span=(start,end)` debug dump.
 
 - The release driver builds and runs on every supported host. `cli/pklc.pkl`
   read the console through `WriteConsoleW`, the environment through
