@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path, 1-based line and column, message, notes and suggestions. Warnings are
   included. Progress text is suppressed so stdout is a parseable stream, and
   the human renderer is unchanged when the flag is absent.
+- `pklc doctor` prints the version, the binary target, the supported build
+  targets, the bundle hash or `none (source build)`, where the sources resolve
+  from, the cache and project directories, the checkout's seed pin when there
+  is one, and the last build or check failure. A failure is recorded only
+  inside a project that has `picklescript.toml`, so a check in a scratch
+  directory leaves nothing behind. `pklc clean [--dry-run]` removes the test
+  harness cache, the IR cache, the recorded failure and the executables a plain
+  build leaves beside their sources.
 
 - `HttpServer.idleTimeoutMs` and `setIdleTimeout` bound the wait for the next
   request on a kept-alive connection. `serveOnceDetached` falls back to a
