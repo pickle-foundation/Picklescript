@@ -102,12 +102,82 @@ class Diagnostic {
 /// constant, so `start / SOURCE_STRIDE` selects the source registered for it.
 const SOURCE_STRIDE: int = 1000000000
 
+/// The JSON diagnostics schema version. One line of `renderJson` is one
+/// diagnostic object, so a reader can consume the stream without buffering the
+/// whole run. Bump the trailing number when an existing field changes meaning;
+/// adding a field keeps the version.
+const DIAGNOSTIC_SCHEMA: string = "pickle.diagnostic/1"
+
+fn hex4(n: int) -> string {
+    let digits = bytes("0123456789abcdef")
+    var bs = bytes("")
+    bs.push(digits[(n >> 12) % 16])
+    bs.push(digits[(n >> 8) % 16])
+    bs.push(digits[(n >> 4) % 16])
+    bs.push(digits[n % 16])
+    str(bs)
+}
+
+fn pushAscii(bs: List<byte>, s: string) {
+    for (b in bytes(s)) {
+        bs.push(b)
+    }
+}
+
+/// One JSON string literal for `s`, escaping only what JSON requires. Source
+/// text is UTF-8, so bytes above 0x1F pass through unchanged.
+fn jsonString(s: string) -> string {
+    var bs = bytes("")
+    bs.push(0x22 as byte)
+    for (b in bytes(s)) {
+        let c = b as int
+        if (c == 0x22) {
+            pushAscii(bs, "\\\"")
+        } else if (c == 0x5C) {
+            pushAscii(bs, "\\\\")
+        } else if (c == 0x08) {
+            pushAscii(bs, "\\b")
+        } else if (c == 0x0C) {
+            pushAscii(bs, "\\f")
+        } else if (c == 0x0A) {
+            pushAscii(bs, "\\n")
+        } else if (c == 0x0D) {
+            pushAscii(bs, "\\r")
+        } else if (c == 0x09) {
+            pushAscii(bs, "\\t")
+        } else if (c < 0x20) {
+            pushAscii(bs, "\\u" + hex4(c))
+        } else {
+            bs.push(b)
+        }
+    }
+    bs.push(0x22 as byte)
+    str(bs)
+}
+
+/// A diagnostic with no source site, for CLI failures that are not tied to a
+/// span (a link error, an unreadable file). Same schema as every other line.
+fn bareDiagnosticJson(message: string) -> string {
+    "\{\"schema\":\"" + DIAGNOSTIC_SCHEMA + "\",\"severity\":\"error\",\"code\":null,\"path\":null,\"line\":null,\"column\":null,\"message\":" + jsonString(message) + ",\"notes\":[],\"suggestions\":[]\}"
+}
+
+fn severityJson(s: Severity) -> string {
+    match (s) {
+        case Severity.Error -> "error"
+        case Severity.Warning -> "warning"
+    }
+}
+
 /// One source file the sink can resolve a span against: its path, its text,
 /// and the byte offset of every line start.
 class SourceFile {
     var path: string
     var text: string
     var lineStarts: List<int>
+    /// True for a runtime module (`module runtime.*`). A shared-runtime library
+    /// build imports these bodies from the runtime artifact instead of emitting
+    /// them into its own object.
+    var runtime: bool
 
     constructor(path: string, text: string) {
         this.path = path
@@ -123,6 +193,7 @@ class SourceFile {
             i = i + 1
         }
         this.lineStarts = starts
+        this.runtime = false
     }
 }
 
@@ -272,23 +343,28 @@ class DiagnosticSink {
         this.sources[index] = SourceFile(path, text)
     }
 
+    /// Mark the file registered under `base` as a runtime module.
+    fn markRuntimeSource(base: int) {
+        let index = base / SOURCE_STRIDE
+        if (index >= 0 && index < len(this.sources)) {
+            this.sources[index].runtime = true
+        }
+    }
+
+    /// True when `span` points into a runtime module.
+    fn isRuntimeSpan(sp: Span) -> bool {
+        let index = sp.start / SOURCE_STRIDE
+        if (index < 0 || index >= len(this.sources)) {
+            return false
+        }
+        this.sources[index].runtime
+    }
+
     fn spanText(sp: Span) -> string {
-        if (sp.start == 0 && sp.end == 0) {
-            return ""
+        if (let some(site) = this.siteOf(sp)) {
+            return renderSpanSite(site)
         }
-        var start = sp.start
-        if (start < 0) {
-            start = 0
-        }
-        let index = start / SOURCE_STRIDE
-        if (index >= len(this.sources)) {
-            return ""
-        }
-        let sf = this.sources[index]
-        if (sf.path == "") {
-            return ""
-        }
-        renderSpanSite(spanSite(sf, start % SOURCE_STRIDE))
+        ""
     }
 
     fn emit(d: Diagnostic) {
@@ -322,6 +398,105 @@ class DiagnosticSink {
 
     fn tooManyErrors() -> bool {
         this.errorCount() >= this.errorsAbort
+    }
+
+    /// Resolve an optional span to a site with the same rules as `spanText`:
+    /// an unregistered file or a synthetic zero span has no site.
+    fn siteOf(span: Span?) -> SpanSite? {
+        if (let some(sp) = span) {
+            if (sp.start == 0 && sp.end == 0) {
+                return none
+            }
+            var start = sp.start
+            if (start < 0) {
+                start = 0
+            }
+            let index = start / SOURCE_STRIDE
+            if (index >= len(this.sources)) {
+                return none
+            }
+            let sf = this.sources[index]
+            if (sf.path == "") {
+                return none
+            }
+            return spanSite(sf, start % SOURCE_STRIDE)
+        }
+        none
+    }
+
+    fn sitePathJson(site: SpanSite?) -> string {
+        if (let some(s) = site) {
+            return jsonString(displayPath(s.path))
+        }
+        "null"
+    }
+
+    fn siteLineJson(site: SpanSite?) -> string {
+        if (let some(s) = site) {
+            return str(s.line)
+        }
+        "null"
+    }
+
+    fn siteColumnJson(site: SpanSite?) -> string {
+        if (let some(s) = site) {
+            return str(s.column)
+        }
+        "null"
+    }
+
+    /// One diagnostic as one JSON object: schema, severity, code, site,
+    /// message, notes and suggestions. `code`, `path`, `line` and `column` are
+    /// null when the diagnostic has no source site.
+    fn diagnosticJson(d: Diagnostic) -> string {
+        let site = this.siteOf(d.span)
+        var out = "\{\"schema\":\"" + DIAGNOSTIC_SCHEMA + "\""
+        out += ",\"severity\":\"" + severityJson(d.severity) + "\""
+        out += ",\"code\":"
+        if (let some(code) = d.code) {
+            out += jsonString(code)
+        } else {
+            out += "null"
+        }
+        out += ",\"path\":" + this.sitePathJson(site)
+        out += ",\"line\":" + this.siteLineJson(site)
+        out += ",\"column\":" + this.siteColumnJson(site)
+        out += ",\"message\":" + jsonString(d.message)
+        out += ",\"notes\":["
+        var i = 0
+        while (i < len(d.notes)) {
+            if (i > 0) {
+                out += ","
+            }
+            let ns = this.siteOf(d.notes[i].span)
+            out += "\{\"message\":" + jsonString(d.notes[i].message)
+            out += ",\"path\":" + this.sitePathJson(ns)
+            out += ",\"line\":" + this.siteLineJson(ns)
+            out += ",\"column\":" + this.siteColumnJson(ns) + "\}"
+            i = i + 1
+        }
+        out += "],\"suggestions\":["
+        i = 0
+        while (i < len(d.suggestions)) {
+            if (i > 0) {
+                out += ","
+            }
+            out += jsonString(d.suggestions[i])
+            i = i + 1
+        }
+        out += "]\}"
+        out
+    }
+
+    /// Every diagnostic in this sink as JSON Lines. Warnings are included even
+    /// though `renderAll` prints errors only, so an editor sees everything the
+    /// compiler recorded. Empty text means the sink heard nothing.
+    fn renderJson() -> string {
+        var out = ""
+        for (d in this.diagnostics) {
+            out += this.diagnosticJson(d) + "\n"
+        }
+        out
     }
 
     /// The errors in this sink as text, one block each: the code and message,

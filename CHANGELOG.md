@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pklc build --dll --shared-runtime` writes `pickle_runtime.dll` beside a
+  Windows library and links the library against it, so the library carries only
+  its own code. Both images are lowered from one emitted module, which keeps
+  class ids, string ids and other compile-time constants identical. Runtime
+  bodies in the library become jump stubs through the import table, and the
+  runtime artifact exports every body the library imports. The runtime artifact
+  has no `pickle_init`; the library's `pickle_init` runs the runtime body first,
+  then registers classes and static initializers. One runtime artifact serves
+  one library in this release; Linux `--so` builds still embed the runtime and
+  reject `--shared-runtime`.
+- `pklc check --json` and `pklc build --json` print one JSON object per
+  diagnostic, one per line, with a schema version, severity, code, resolved
+  path, 1-based line and column, message, notes and suggestions. Warnings are
+  included. Progress text is suppressed so stdout is a parseable stream, and
+  the human renderer is unchanged when the flag is absent.
 - `pklc doctor` prints the version, the binary target, the supported build
   targets, the bundle hash or `none (source build)`, where the sources resolve
   from, the cache and project directories, the checkout's seed pin when there
@@ -49,6 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than to the root file.
 
 ### Fixed
+
+- A Linux build reports compiler diagnostics with the normal error block and
+  source caret instead of the old `DIAG <message> span=(start,end)` debug dump.
 
 - The release driver builds and runs on every supported host. `cli/pklc.pkl`
   read the console through `WriteConsoleW`, the environment through
