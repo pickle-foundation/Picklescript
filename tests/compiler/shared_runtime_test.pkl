@@ -1,0 +1,149 @@
+module compiler.shared_runtime_test
+
+import { DiagnosticSink } from compiler.support.diag
+import { frontendEmit, splitSharedRuntime, runtimeExportsOf, sharedRuntimeName } from cli.commands.buildlib
+import { EmitOut } from compiler.lower.emit
+import { CoffObj, CoffSym } from compiler.link.objread
+import { Set } from std.collections.set
+
+/// Source braces are generated through character interpolation because a
+/// string literal cannot contain a bare `{` or `}`.
+fn ob() -> string {
+    "{(123 as char)}"
+}
+
+fn cb() -> string {
+    "{(125 as char)}"
+}
+
+fn splitSource() -> string {
+    let o = ob()
+    let c = cb()
+    "module libp\n\n" +
+    "class Pair " + o + "\n" +
+    "    var n: int\n" +
+    "    constructor(n: int) " + o + " this.n = n " + c + "\n" +
+    "    fn doubled() -> int " + o + " this.n + this.n " + c + "\n" +
+    c + "\n\n" +
+    "#[export] fn describe(n: int) -> string " + o + "\n" +
+    "    let p = Pair(n)\n" +
+    "    let xs: List<int> = [p.doubled()]\n" +
+    "    \"sum \" + str(len(xs))\n" +
+    c
+}
+
+/// Emit `splitSource()` as a shared-runtime library.
+fn emitLibrary() -> EmitOut? {
+    let diags = DiagnosticSink()
+    frontendEmit("win", splitSource(), diags, 0, "pkl_library_setup", List<string>(), sharedRuntimeName("win"))
+}
+
+fn symOf(ob: CoffObj, name: string) -> CoffSym? {
+    for (s in ob.syms) {
+        if (s.name == name) {
+            return s
+        }
+    }
+    none
+}
+
+fn firstBytes(ob: CoffObj, sym: CoffSym, count: int) -> List<int> {
+    var out = List<int>()
+    if (sym.sec < 1 || sym.sec > len(ob.secs)) {
+        return out
+    }
+    let raw = ob.secs[sym.sec - 1].raw
+    var i = 0
+    while (i < count && sym.value + i < len(raw)) {
+        out.push(raw[sym.value + i])
+        i = i + 1
+    }
+    out
+}
+
+test fn the_library_imports_runtime_bodies() {
+    let em = emitLibrary()
+    expect(em).toExist()
+    if (let some(out) = em) {
+        // The runtime prelude always registers its own entry body, so the
+        // classification cannot come back empty for a program of any shape.
+        expect(len(out.runtimeSymbols) > 0).toBe(true)
+        var found = false
+        for (s in out.runtimeSymbols) {
+            if (s == "pickle_runtime_init") {
+                found = true
+            }
+        }
+        expect(found).toBe(true)
+    }
+}
+
+test fn the_library_body_becomes_an_import_jump() {
+    let em = emitLibrary()
+    expect(em).toExist()
+    if (let some(out) = em) {
+        let diags = DiagnosticSink()
+        let split = splitSharedRuntime("win", out, diags)
+        expect(split).toExist()
+        if (let some(sp) = split) {
+            let libSym = symOf(sp.library, "pickle_runtime_init")
+            expect(libSym).toExist()
+            if (let some(sy) = libSym) {
+                // `jmp qword ptr [rip + 0]` with a REL32 reloc on the slot.
+                expect(sy.sec).toBe(1)
+                let head = firstBytes(sp.library, sy, 2)
+                expect(len(head)).toBe(2)
+                expect(head[0]).toBe(255)
+                expect(head[1]).toBe(37)
+            }
+            // The runtime artifact keeps the real body for the same symbol.
+            let rtSym = symOf(sp.runtime, "pickle_runtime_init")
+            expect(rtSym).toExist()
+            if (let some(sy) = rtSym) {
+                let head = firstBytes(sp.runtime, sy, 2)
+                expect(len(head)).toBe(2)
+                let stub = head[0] == 255 && head[1] == 37
+                expect(stub).toBe(false)
+            }
+        }
+    }
+}
+
+test fn the_library_has_no_undefined_runtime_body() {
+    let em = emitLibrary()
+    expect(em).toExist()
+    if (let some(out) = em) {
+        let wanted = Set<string>("")
+        for (s in out.runtimeSymbols) {
+            wanted.add(s)
+        }
+        let diags = DiagnosticSink()
+        if (let some(sp) = splitSharedRuntime("win", out, diags)) {
+            var leaked = 0
+            for (s in sp.library.syms) {
+                if (s.sec == 0 && wanted.contains(s.name)) {
+                    leaked = leaked + 1
+                }
+            }
+            expect(leaked).toBe(0)
+        }
+    }
+}
+
+test fn the_runtime_artifact_exports_only_runtime_bodies() {
+    let em = emitLibrary()
+    expect(em).toExist()
+    if (let some(out) = em) {
+        let names = Set<string>("")
+        for (e in runtimeExportsOf(out)) {
+            names.add(e.name)
+        }
+        expect(names.contains("pickle_runtime_init")).toBe(true)
+        // Module glue belongs to the library, not the shared artifact.
+        expect(names.contains("pkl_library_setup")).toBe(false)
+        // The setup guard tracks one library's state and cannot be shared.
+        expect(names.contains("pickle_library_begin")).toBe(false)
+        // The artifact has no host entry point of its own.
+        expect(names.contains("pickle_init")).toBe(false)
+    }
+}
