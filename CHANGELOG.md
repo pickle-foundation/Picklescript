@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pklc build --shared-runtime` keeps going instead of spinning forever. The
+  option parser set the flag but did not advance past the argument, so the
+  build loop never reached the source. The shared-runtime test now parses a
+  full command line.
+
 - A Linux build reports compiler diagnostics with the normal error block and
   source caret instead of the old `DIAG <message> span=(start,end)` debug dump.
 
