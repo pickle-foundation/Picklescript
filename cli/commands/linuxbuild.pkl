@@ -1,9 +1,9 @@
 module cli.commands.linuxbuild
 
 import { DiagnosticSink, bareDiagnosticJson } from compiler.support.diag
-import { lowerProgramElf, lowerProgramElfArm64, lowerProgramElfRiscv64, lowerLibraryElf, lowerLibraryElfArm64, lowerLibraryElfRiscv64, LoweredBytes } from cli.commands.buildlib
+import { lowerProgramElf, lowerProgramElfArm64, lowerProgramElfRiscv64, lowerLibraryElf, lowerLibraryElfArm64, lowerLibraryElfRiscv64, lowerLibraryElfShared, splitSharedRuntimeElf, runtimeExportsOf, sharedRuntimeName, LoweredBytes } from cli.commands.buildlib
 import { linkElfExe, linkElfExeArm64, linkElfExeRiscv64, LinkOut } from compiler.link.elflink
-import { linkElfSo, linkElfSoArm64, linkElfSoRiscv64 } from compiler.link.elfso
+import { linkElfSo, linkElfSoArm64, linkElfSoRiscv64, linkElfSoShared, linkElfSoSharedArm64, linkElfSoSharedRiscv64, linkElfRuntimeSo, linkElfRuntimeSoArm64, linkElfRuntimeSoRiscv64 } from compiler.link.elfso
 import { strFrom } from compiler.link.linklib
 import { writeLibraryInterface } from cli.commands.iface
 import { abiFileExists, abiMkdir, abiDelete } from runtime.io.abi_fs
@@ -28,12 +28,19 @@ import { setExecutable } from cli.host.host
 /// arch suffix, so one program builds for any machine without a conditional at
 /// the call site.
 ///
-/// `kind` is `exe` or `so`. A shared object needs at least one `#[export]`
-/// and no `main`; the object is otherwise lowered exactly like an executable.
-fn buildLinuxArch(source: string, output: string, arch: string, rtDir: string, linkIt: bool, keepObject: bool, kind: string, json: bool = false) -> bool {
+/// `kind` is `exe` or `so`, and `sharedRuntime` makes a library import the
+/// runtime artifact beside it instead of carrying the runtime.
+fn buildLinuxArch(source: string, output: string, arch: string, rtDir: string, linkIt: bool, keepObject: bool, kind: string, json: bool = false, sharedRuntime: bool = false) -> bool {
     if (kind != "exe" && kind != "so") {
         sayLinux(json, "unsupported Linux artifact kind: " + kind)
         return false
+    }
+    if (sharedRuntime && kind != "so") {
+        sayLinux(json, "--shared-runtime needs a shared object")
+        return false
+    }
+    if (sharedRuntime) {
+        return buildLinuxShared(source, output, arch, linkIt, json)
     }
     if (let some(src) = read_file(source)) {
         let sinks = DiagnosticSink()
@@ -141,6 +148,88 @@ fn buildLinuxArch(source: string, output: string, arch: string, rtDir: string, l
 
 fn buildLinux(source: string, output: string, rtDir: string, linkIt: bool, keepObject: bool) -> bool {
     return buildLinuxArch(source, output, "", rtDir, linkIt, keepObject, "exe")
+}
+
+fn linuxTargetOf(arch: string) -> string {
+    if (arch == "arm64") {
+        return "linux-arm64"
+    }
+    if (arch == "riscv64") {
+        return "linux-riscv64"
+    }
+    "linux"
+}
+
+/// Build a library that imports `libpickle_runtime.so` from its own directory.
+/// Both images come from one lowering, so class ids and every other constant
+/// agree. The library records `$ORIGIN` as its run path, which is what lets
+/// `dlopen` find the runtime artifact beside it.
+fn buildLinuxShared(source: string, output: string, arch: string, linkIt: bool, json: bool) -> bool {
+    if (!linkIt) {
+        sayLinux(json, "--shared-runtime needs the linker")
+        return false
+    }
+    let target = linuxTargetOf(arch)
+    if (let some(src) = read_file(source)) {
+        let sinks = DiagnosticSink()
+        if (let some(emitted) = lowerLibraryElfShared(target, source, src, sinks)) {
+            if (len(emitted.exports) == 0) {
+                sayLinux(json, "a shared object needs at least one #[export] function")
+                return false
+            }
+            if (let some(split) = splitSharedRuntimeElf(target, emitted, sinks)) {
+                var dir = dirOf(output)
+                if (dir == "") {
+                    dir = "."
+                }
+                let runtimePath = dir + "/" + sharedRuntimeName(target)
+                let runtimeExports = runtimeExportsOf(emitted)
+                var runtime = LinkOut(List<int>(), "", List<string>())
+                var library = LinkOut(List<int>(), "", List<string>())
+                if (arch == "arm64") {
+                    runtime = linkElfRuntimeSoArm64(split.runtime, runtimeExports, sharedRuntimeName(target))
+                    library = linkElfSoSharedArm64(split.library, emitted.exports, baseName(output), "$ORIGIN")
+                } else if (arch == "riscv64") {
+                    runtime = linkElfRuntimeSoRiscv64(split.runtime, runtimeExports, sharedRuntimeName(target))
+                    library = linkElfSoSharedRiscv64(split.library, emitted.exports, baseName(output), "$ORIGIN")
+                } else {
+                    runtime = linkElfRuntimeSo(split.runtime, runtimeExports, sharedRuntimeName(target))
+                    library = linkElfSoShared(split.library, emitted.exports, baseName(output), "$ORIGIN")
+                }
+                if (runtime.error != "") {
+                    sayLinux(json, runtime.error)
+                    return false
+                }
+                if (library.error != "") {
+                    sayLinux(json, library.error)
+                    if (len(library.unresolved) > 0) {
+                        sayLinux(json, "the runtime artifact still needs: " + joinList(library.unresolved))
+                    }
+                    return false
+                }
+                if (!write_file(runtimePath, strFrom(runtime.bytes))) {
+                    sayLinux(json, "cannot write " + runtimePath)
+                    return false
+                }
+                if (!write_file(output, strFrom(library.bytes))) {
+                    sayLinux(json, "cannot write " + output)
+                    return false
+                }
+                if (!writeLibraryInterface(source, output, "so", target, emitted.exports, json)) {
+                    let _ = abiDelete(output)
+                    return false
+                }
+                return true
+            }
+        }
+        printLinuxDiags(sinks, json)
+        if (!json) {
+            println("pklc: " + source + " did not lower to ELF")
+        }
+        return false
+    }
+    sayLinux(json, "cannot read " + source)
+    false
 }
 
 fn joinList(items: List<string>) -> string {

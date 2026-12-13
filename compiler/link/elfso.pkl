@@ -70,7 +70,10 @@ fn nameLess(a: string, b: string) -> bool {
 /// Copy the user exports, reject the reserved name, sort by exported name and
 /// reject duplicates. Sorting up front lets the dynamic string table and the
 /// table sizes be computed before the symbol addresses are known.
-fn sortSoExports(exports: List<IrExport>) -> List<SoExport>? {
+///
+/// `withEntry` adds the synthetic `pickle_init`. A runtime artifact passes
+/// false: it has no host entry point, so it must not advertise one.
+fn sortSoExports(exports: List<IrExport>, withEntry: bool) -> List<SoExport>? {
     var chosen = List<SoExport>()
     for (e in exports) {
         if (e.name == "pickle_init" || e.symbol == "pickle_init") {
@@ -78,7 +81,9 @@ fn sortSoExports(exports: List<IrExport>) -> List<SoExport>? {
         }
         chosen.push(SoExport(e.name, e.symbol))
     }
-    chosen.push(SoExport("pickle_init", "pickle_init"))
+    if (withEntry) {
+        chosen.push(SoExport("pickle_init", "pickle_init"))
+    }
     var a = 1
     while (a < len(chosen)) {
         let key = chosen[a]
@@ -218,7 +223,10 @@ fn symIndex(syms: List<LinkSym>, name: string) -> int {
 
 /// Link `obj` as a shared object for `arch`. `soname` is metadata for the
 /// dynamic string table; it does not affect symbol lookup.
-fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname: string) -> LinkOut {
+///
+/// `withEntry` installs the `pickle_init` thunk. `runpath` becomes
+/// `DT_RUNPATH`; an empty string writes no entry.
+fn linkElfSoArchEx(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname: string, withEntry: bool, runpath: string) -> LinkOut {
     if (len(obj) < 64 || obj[0] != 0x7F || obj[1] != 0x45 || obj[2] != 0x4C || obj[3] != 0x46) {
         return LinkOut(List<int>(), "input is not an ELF object", List<string>())
     }
@@ -308,18 +316,21 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     }
 
     // Prefix: the host entry point, then the freestanding runtime stubs. They
-    // are pure register code and need no relocations.
+    // are pure register code and need no relocations. A runtime artifact has
+    // no entry point, so its text starts with the stubs.
     let textVaddr = SO_PAGE
     let thunkAddr = textVaddr
     var prefix = List<int>()
-    if (arch.arm64) {
-        appendBytes(prefix, initThunkArm64())
-    } else if (arch.riscv64) {
-        appendBytes(prefix, initThunkRiscv64())
-    } else {
-        appendBytes(prefix, initThunkX64())
+    if (withEntry) {
+        if (arch.arm64) {
+            appendBytes(prefix, initThunkArm64())
+        } else if (arch.riscv64) {
+            appendBytes(prefix, initThunkRiscv64())
+        } else {
+            appendBytes(prefix, initThunkX64())
+        }
+        padTo(prefix, 16)
     }
-    padTo(prefix, 16)
     var stubAddr = Map<string, int>()
     let stubs = arch.stubs
     var si = 0
@@ -346,7 +357,7 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     if (len(exports) == 0) {
         return LinkOut(List<int>(), "a shared object needs at least one #[export] function", List<string>())
     }
-    let chosenOpt = sortSoExports(exports)
+    let chosenOpt = sortSoExports(exports, withEntry)
     if (let none = chosenOpt) {
         return LinkOut(List<int>(), "export symbol is missing, undefined or duplicated", List<string>())
     }
@@ -377,6 +388,16 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
         sc = sc + 1
     }
     dynstr.push(0)
+    var runpathOff = -1
+    if (runpath != "") {
+        runpathOff = len(dynstr)
+        var rc = 0
+        while (rc < len(runpath)) {
+            dynstr.push(runpath[rc] as int)
+            rc = rc + 1
+        }
+        dynstr.push(0)
+    }
 
     // Import names, then the libraries that provide them. Both live in the
     // same string table; `DT_NEEDED` entries reference the library offsets.
@@ -527,57 +548,60 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     }
 
     // The init thunk calls three definitions that every library object has.
-    let initAt = symIndex(syms, "pickle_runtime_init")
-    let beginAt = symIndex(syms, "pickle_library_begin")
-    let setupAt = symIndex(syms, "pkl_library_setup")
-    if (initAt < 0 || beginAt < 0 || setupAt < 0 || !syms[initAt].defined || !syms[beginAt].defined || !syms[setupAt].defined) {
-        return LinkOut(List<int>(), "missing library startup symbol", List<string>())
-    }
-    if (arch.arm64) {
-        let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
-        let sites = [4, 8, 16]
-        var pi = 0
-        while (pi < 3) {
-            let at = sites[pi]
-            if (!inRange(len(prefix), at, 4)) {
-                return LinkOut(List<int>(), "library init branch runs past the thunk", List<string>())
-            }
-            let pc = thunkAddr + at
-            if (!branchInRange(pc, targets[pi])) {
-                return LinkOut(List<int>(), "library init branch is out of range", List<string>())
-            }
-            wrU32(prefix, at, 0x94000000 | (((targets[pi] - pc) >> 2) & 0x3FFFFFF))
-            pi = pi + 1
+    // A runtime artifact has no thunk, so it does not need them.
+    if (withEntry) {
+        let initAt = symIndex(syms, "pickle_runtime_init")
+        let beginAt = symIndex(syms, "pickle_library_begin")
+        let setupAt = symIndex(syms, "pkl_library_setup")
+        if (initAt < 0 || beginAt < 0 || setupAt < 0 || !syms[initAt].defined || !syms[beginAt].defined || !syms[setupAt].defined) {
+            return LinkOut(List<int>(), "missing library startup symbol", List<string>())
         }
-    } else if (arch.riscv64) {
-        let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
-        let sites = [8, 16, 28]
-        var pi = 0
-        while (pi < 3) {
-            let at = sites[pi]
-            if (!inRange(len(prefix), at, 8)) {
-                return LinkOut(List<int>(), "library init call runs past the thunk", List<string>())
+        if (arch.arm64) {
+            let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
+            let sites = [4, 8, 16]
+            var pi = 0
+            while (pi < 3) {
+                let at = sites[pi]
+                if (!inRange(len(prefix), at, 4)) {
+                    return LinkOut(List<int>(), "library init branch runs past the thunk", List<string>())
+                }
+                let pc = thunkAddr + at
+                if (!branchInRange(pc, targets[pi])) {
+                    return LinkOut(List<int>(), "library init branch is out of range", List<string>())
+                }
+                wrU32(prefix, at, 0x94000000 | (((targets[pi] - pc) >> 2) & 0x3FFFFFF))
+                pi = pi + 1
             }
-            if (!patchRiscvCall(prefix, at, targets[pi] - (thunkAddr + at))) {
-                return LinkOut(List<int>(), "library init call is out of range", List<string>())
+        } else if (arch.riscv64) {
+            let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
+            let sites = [8, 16, 28]
+            var pi = 0
+            while (pi < 3) {
+                let at = sites[pi]
+                if (!inRange(len(prefix), at, 8)) {
+                    return LinkOut(List<int>(), "library init call runs past the thunk", List<string>())
+                }
+                if (!patchRiscvCall(prefix, at, targets[pi] - (thunkAddr + at))) {
+                    return LinkOut(List<int>(), "library init call is out of range", List<string>())
+                }
+                pi = pi + 1
             }
-            pi = pi + 1
-        }
-    } else {
-        let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
-        let sites = [5, 10, 19]
-        var pi = 0
-        while (pi < 3) {
-            let at = sites[pi]
-            if (!inRange(len(prefix), at, 4)) {
-                return LinkOut(List<int>(), "library init call runs past the thunk", List<string>())
+        } else {
+            let targets = [syms[initAt].addr, syms[beginAt].addr, syms[setupAt].addr]
+            let sites = [5, 10, 19]
+            var pi = 0
+            while (pi < 3) {
+                let at = sites[pi]
+                if (!inRange(len(prefix), at, 4)) {
+                    return LinkOut(List<int>(), "library init call runs past the thunk", List<string>())
+                }
+                let delta = targets[pi] - (thunkAddr + at + 4)
+                if (!rel32Fits(delta)) {
+                    return LinkOut(List<int>(), "library init call is out of range", List<string>())
+                }
+                wrU32(prefix, at, delta)
+                pi = pi + 1
             }
-            let delta = targets[pi] - (thunkAddr + at + 4)
-            if (!rel32Fits(delta)) {
-                return LinkOut(List<int>(), "library init call is out of range", List<string>())
-            }
-            wrU32(prefix, at, delta)
-            pi = pi + 1
         }
     }
 
@@ -711,6 +735,9 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     pushDyn(dyn, 10, len(dynstr))              // DT_STRSZ
     pushDyn(dyn, 11, 24)                       // DT_SYMENT
     pushDyn(dyn, 14, sonameOff)                // DT_SONAME
+    if (runpathOff >= 0) {
+        pushDyn(dyn, 29, runpathOff)           // DT_RUNPATH
+    }
     if (importCount > 0) {
         pushDyn(dyn, 3, gotVaddr)              // DT_PLTGOT
         pushDyn(dyn, 20, 7)                    // DT_PLTREL = DT_RELA
@@ -893,14 +920,46 @@ fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname
     LinkOut(blob, "", List<string>())
 }
 
+fn linkElfSoArch(obj: List<int>, arch: LinkArch, exports: List<IrExport>, soname: string) -> LinkOut {
+    return linkElfSoArchEx(obj, arch, exports, soname, true, "")
+}
+
 fn linkElfSo(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
-    return linkElfSoArch(obj, x64Arch(), exports, soname)
+    return linkElfSoArchEx(obj, x64Arch(), exports, soname, true, "")
 }
 
 fn linkElfSoArm64(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
-    return linkElfSoArch(obj, arm64Arch(), exports, soname)
+    return linkElfSoArchEx(obj, arm64Arch(), exports, soname, true, "")
 }
 
 fn linkElfSoRiscv64(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
-    return linkElfSoArch(obj, riscv64Arch(), exports, soname)
+    return linkElfSoArchEx(obj, riscv64Arch(), exports, soname, true, "")
+}
+
+/// The library half of a shared-runtime pair: the normal entry thunk plus a
+/// `DT_RUNPATH` so the loader finds the runtime artifact beside it.
+fn linkElfSoShared(obj: List<int>, exports: List<IrExport>, soname: string, runpath: string) -> LinkOut {
+    return linkElfSoArchEx(obj, x64Arch(), exports, soname, true, runpath)
+}
+
+fn linkElfSoSharedArm64(obj: List<int>, exports: List<IrExport>, soname: string, runpath: string) -> LinkOut {
+    return linkElfSoArchEx(obj, arm64Arch(), exports, soname, true, runpath)
+}
+
+fn linkElfSoSharedRiscv64(obj: List<int>, exports: List<IrExport>, soname: string, runpath: string) -> LinkOut {
+    return linkElfSoArchEx(obj, riscv64Arch(), exports, soname, true, runpath)
+}
+
+/// The runtime half of a shared-runtime pair. It exports runtime bodies only,
+/// so it has no `pickle_init` and no init thunk.
+fn linkElfRuntimeSo(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
+    return linkElfSoArchEx(obj, x64Arch(), exports, soname, false, "")
+}
+
+fn linkElfRuntimeSoArm64(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
+    return linkElfSoArchEx(obj, arm64Arch(), exports, soname, false, "")
+}
+
+fn linkElfRuntimeSoRiscv64(obj: List<int>, exports: List<IrExport>, soname: string) -> LinkOut {
+    return linkElfSoArchEx(obj, riscv64Arch(), exports, soname, false, "")
 }
