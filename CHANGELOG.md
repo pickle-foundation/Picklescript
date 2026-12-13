@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   body first, then registers classes and static initializers. The Linux library
   records `$ORIGIN` as its run path, so `dlopen` finds the runtime artifact in
   the same directory. One runtime artifact serves one library in this release.
+- A shared-runtime library checks the runtime artifact's ABI level in
+  `pickle_init`. The runtime artifact answers `pkl_runtime_abi` with the level
+  it was built at, `runtime.abi_runtime.RUNTIME_ABI_VERSION`, and the library
+  compares that answer with its own copy before any module setup runs. A
+  library paired with a runtime artifact from a different release prints one
+  line to stderr and exits 1 instead of reaching an incompatible body through
+  the import table. New test `tests/runtime/abi_runtime_test.pkl` and a
+  structural check in `tests/compiler/shared_runtime_test.pkl`.
 - `pklc check --json` and `pklc build --json` print one JSON object per
   diagnostic, one per line, with a schema version, severity, code, resolved
   path, 1-based line and column, message, notes and suggestions. Warnings are
