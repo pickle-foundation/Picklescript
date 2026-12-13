@@ -69,6 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A float value copied through a temporary keeps its value on AArch64. The
+  selector lowered every copy through an integer register, so a float
+  destination the allocator had placed in a float register was written to its
+  frame home while later float uses read the register. A small float-returning
+  function came back as zero, and `(-2.0) ** 0.5` returned zero instead of NaN.
+
 - `pklc build --shared-runtime` keeps going instead of spinning forever. The
   option parser set the flag but did not advance past the argument, so the
   build loop never reached the source. The shared-runtime test now parses a
