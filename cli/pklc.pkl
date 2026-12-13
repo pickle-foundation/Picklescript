@@ -1222,24 +1222,34 @@ fn pklcEnsureWorkspace() {
         setWorkspaceRoot(root)
         return
     }
+    if (let some(root) = pklcCheckoutRoot()) {
+        setWorkspaceRoot(root)
+    }
+}
+
+/// The nearest checkout root above the executable: the directory with the
+/// workspace manifest and both source trees. A release bundle extracts to the
+/// cache instead and has no checkout, so callers that only need a source-tree
+/// value treat `none` as "not in a checkout".
+fn pklcCheckoutRoot() -> string? {
     let selfPath = exePath()
     if (selfPath == "") {
-        return
+        return none
     }
     var dir = pklcDirOf(selfPath)
     var depth = 0
     while (dir != "" && depth < 8) {
         if (pklcIsCheckoutRoot(dir)) {
-            setWorkspaceRoot(dir)
-            return
+            return dir
         }
         let parent = pklcDirOf(dir)
         if (parent == dir) {
-            return
+            return none
         }
         dir = parent
         depth = depth + 1
     }
+    none
 }
 
 fn pklcPrintDiags(sinks: DiagnosticSink, json: bool) {
@@ -1273,10 +1283,12 @@ fn pklcCompile(source: string, output: string, kind: string, json: bool) -> bool
             objects.push(program.obj)
             if (let some(err) = linkArtifact(objects, output, program.overrides, kind, program.exports)) {
                 pklcPrintMessage(json, err)
+                pklcRecordFailure(err)
                 return false
             }
             pklcPrintDiags(sinks, json)
             if (sinks.anyError()) {
+                pklcRecordFailure(sinks.renderAll())
                 let _ = abiDelete(output)
                 return false
             }
@@ -1289,9 +1301,11 @@ fn pklcCompile(source: string, output: string, kind: string, json: bool) -> bool
             return true
         }
         pklcPrintDiags(sinks, json)
+        pklcRecordFailure(sinks.renderAll())
         return false
     }
     pklcPrintMessage(json, "cannot read source " + source)
+    pklcRecordFailure("cannot read source " + source)
     false
 }
 
@@ -1313,30 +1327,37 @@ fn pklcCompileShared(source: string, output: string, json: bool) -> bool {
                 let runtimePath = dir + PATH_SEP + sharedRuntimeName("win")
                 if (let some(err) = linkRuntimeArtifact(split.runtime, runtimePath, runtimeExportsOf(emitted))) {
                     pklcPrintMessage(json, err)
+                    pklcRecordFailure(err)
                     return false
                 }
                 if (let some(err) = linkArtifact([split.library], output, emitted.overrides, "dll", emitted.exports)) {
                     pklcPrintMessage(json, err)
+                    pklcRecordFailure(err)
                     return false
                 }
                 pklcPrintDiags(sinks, json)
                 if (sinks.anyError()) {
+                    pklcRecordFailure(sinks.renderAll())
                     let _ = abiDelete(output)
                     return false
                 }
                 if (!writeLibraryInterface(source, output, "dll", "win", emitted.exports, json)) {
+                    pklcRecordFailure("cannot write the library interface for " + source)
                     let _ = abiDelete(output)
                     return false
                 }
                 return true
             }
             pklcPrintDiags(sinks, json)
+            pklcRecordFailure(sinks.renderAll())
             return false
         }
         pklcPrintDiags(sinks, json)
+        pklcRecordFailure(sinks.renderAll())
         return false
     }
     pklcPrintMessage(json, "cannot read source " + source)
+    pklcRecordFailure("cannot read source " + source)
     false
 }
 
@@ -1402,6 +1423,7 @@ fn pklcRunBuild(argv: List<string>) {
                 arch = "riscv64"
             }
             if (!buildLinuxArch(opts.source, opts.output, arch, opts.rtDir, opts.link, opts.keepObject, opts.kind, opts.json)) {
+                pklcRecordFailure("build failed: " + opts.source)
                 exit(1)
             }
             if (!opts.json) {
@@ -1593,6 +1615,7 @@ fn pklcRunCheck(argv: List<string>) {
         let ok = checkModuleText(src, text, defaultBuildTarget(), sinks)
         pklcPrintDiags(sinks, json)
         if (!ok) {
+            pklcRecordFailure(sinks.renderAll())
             exit(1)
         }
         if (!json) {
@@ -1647,6 +1670,16 @@ fn pklcRunNew(argv: List<string>) {
 /// The nearest ancestor with a `picklescript.toml`, else the caller directory.
 /// `pklc test` keeps its harness cache under `<root>/.pickle/test`.
 fn pklcProjectRoot() -> string {
+    if (let some(root) = pklcFindProjectRoot()) {
+        return root
+    }
+    pklcCallerDir()
+}
+
+/// The nearest ancestor with a `picklescript.toml`, or `none` when the caller is
+/// outside a project. Failure recording uses this, so a failed check in a
+/// scratch directory does not leave a `.pickle` tree behind.
+fn pklcFindProjectRoot() -> string? {
     var dir = pklcCallerDir()
     while (dir != "") {
         if (abiFileExists(pklcJoin(dir, "picklescript.toml"))) {
@@ -1658,7 +1691,144 @@ fn pklcProjectRoot() -> string {
         }
         dir = parent
     }
-    pklcCallerDir()
+    none
+}
+
+/// The first line of a multi-line message, for a one-line summary.
+fn pklcFirstLine(text: string) -> string {
+    let lines = splitLines(text)
+    if (len(lines) > 0) {
+        return lines[0]
+    }
+    text
+}
+
+/// Remember why the last build or check failed, so `pklc doctor` can show it
+/// without a re-run. Best effort: a read-only project directory must not turn
+/// the original error into a different one, and a failure outside any project
+/// is not recorded at all.
+fn pklcRecordFailure(message: string) {
+    let line = pklcFirstLine(message)
+    if (line == "") {
+        return
+    }
+    if (let some(root) = pklcFindProjectRoot()) {
+        let dir = pklcJoin(root, ".pickle")
+        if (!abiFileExists(dir)) {
+            let _ = mkdir(dir)
+        }
+        let _ = write_file(pklcJoin(dir, "last-error.txt"), line)
+    }
+}
+
+/// One command a user can paste into an issue: version, targets, bundle,
+/// cache and project locations, and the last recorded failure.
+fn pklcRunDoctor() {
+    println("PickleScript " + VERSION + " (" + hostTag() + ")")
+    println("default target  " + defaultBuildTarget())
+    println("targets         win, linux, linux-arm64, linux-riscv64")
+    let embedded = pklcExtractSources()
+    if (let some(root) = embedded) {
+        println("bundle          " + SRC_BUNDLE_SHA)
+        println("sources         " + root + " (extracted)")
+    } else {
+        println("bundle          none (source build)")
+        if (let some(root) = pklcCheckoutRoot()) {
+            println("sources         " + root + " (checkout)")
+        } else {
+            println("sources         not available")
+        }
+    }
+    if (let some(cache) = pklcCacheDir()) {
+        println("cache           " + cache)
+    } else {
+        println("cache           unavailable")
+    }
+    let project = pklcProjectRoot()
+    println("project         " + project)
+    println("test cache      " + pklcJoin(pklcJoin(project, ".pickle"), "test"))
+    if (let some(root) = pklcCheckoutRoot()) {
+        let pinPath = pklcJoin(root, pklcJoin("tools", pklcJoin("selfhost", "seed.sha256")))
+        if (let some(pin) = read_file(pinPath)) {
+            println("seed            " + pklcFirstLine(pin))
+        }
+    }
+    if (let some(text) = read_file(pklcJoin(pklcJoin(project, ".pickle"), "last-error.txt"))) {
+        println("last error      " + pklcFirstLine(text))
+    } else {
+        println("last error      none recorded")
+    }
+}
+
+class CleanReport {
+    var removed: int
+
+    constructor() {
+        this.removed = 0
+    }
+}
+
+fn pklcCleanOne(path: string, dryRun: bool, cleanup: CleanReport) {
+    if (!abiFileExists(path)) {
+        return
+    }
+    if (dryRun) {
+        println("would remove " + path)
+        cleanup.removed = cleanup.removed + 1
+        return
+    }
+    if (removeTree(path)) {
+        println("removed " + path)
+        cleanup.removed = cleanup.removed + 1
+    } else {
+        println("pklc: cannot remove " + path)
+    }
+}
+
+/// A plain `pklc build` writes `<stem>.exe` beside the source. Caches are
+/// removed by the caller; this walk only takes the executable back.
+fn pklcCleanOutputs(dir: string, dryRun: bool, cleanup: CleanReport) {
+    if (let some(entries) = list_dir(dir)) {
+        for (e in entries) {
+            let name = pklcPathBase(e)
+            if (pklcIsDir(e)) {
+                if (!pklcSkipTestDir(name) && name != "dist" && !abiIsDirLink(e)) {
+                    pklcCleanOutputs(e, dryRun, cleanup)
+                }
+            } else if (pklcHasSuffix(name, ".pkl")) {
+                pklcCleanOne(pklcStripPkl(e) + ".exe", dryRun, cleanup)
+            }
+        }
+    }
+}
+
+fn pklcRunClean(argv: List<string>) {
+    var dryRun = false
+    var i = 1
+    while (i < len(argv)) {
+        let a = argv[i]
+        if (a == "--dry-run") {
+            dryRun = true
+        } else {
+            println("pklc: usage: pklc clean [--dry-run]")
+            exit(1)
+        }
+        i = i + 1
+    }
+    let root = pklcProjectRoot()
+    let cleanup = CleanReport()
+    let pickleDir = pklcJoin(root, ".pickle")
+    pklcCleanOne(pklcJoin(pickleDir, "test"), dryRun, cleanup)
+    pklcCleanOne(pklcJoin(pklcJoin(root, "target"), pklcJoin("pickle-cache", "pkl")), dryRun, cleanup)
+    pklcCleanOne(pklcJoin(pickleDir, "last-error.txt"), dryRun, cleanup)
+    pklcCleanOutputs(root, dryRun, cleanup)
+    if (cleanup.removed == 0) {
+        println("nothing to clean")
+    } else if (dryRun) {
+        println("would remove " + str(cleanup.removed) + " path(s)")
+    } else {
+        println("removed " + str(cleanup.removed) + " path(s)")
+    }
 }
 
 fn pklcHasSuffix(s: string, suf: string) -> bool {
@@ -1844,6 +2014,8 @@ fn pklcHelp() {
     println("  pklc search [query]                search the registry")
     println("  pklc publish [--repo <url>]        submit the repo to the registry")
     println("  pklc jar                           pickle diagnostics")
+    println("  pklc doctor                        print version, bundle, cache and last error")
+    println("  pklc clean [--dry-run]             remove build and test caches")
     println("  pklc --version                     print the version")
     println("  pklc help                          show this help")
     println("")
@@ -1908,7 +2080,15 @@ fn main() {
     if (cmd == "add" || cmd == "install" || cmd == "i" || cmd == "update" || cmd == "upgrade" || cmd == "remove" || cmd == "rm" || cmd == "uninstall" || cmd == "list" || cmd == "ls" || cmd == "info" || cmd == "show" || cmd == "search" || cmd == "find" || cmd == "publish") {
         exit(runPackageCommand(argv))
     }
+    if (cmd == "clean") {
+        pklcRunClean(argv)
+        return
+    }
     pklcEnsureWorkspace()
+    if (cmd == "doctor") {
+        pklcRunDoctor()
+        return
+    }
     if (cmd == "run") {
         if (len(argv) < 2) {
             println("pklc: usage: pklc run <file.pkl> [args...]")
