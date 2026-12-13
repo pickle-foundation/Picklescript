@@ -46,6 +46,12 @@ To cut a release:
    tracked tree, an unpinned seed, or a missing key is refused. Verify a
    downloaded tree with `tools\release\release_manifest.ps1 -Dir <dist> -Verify
    -PublicKey <ed25519-key.pub> -Strict`.
-5. Commit as `chore(release): v<version>`, create the annotated tag
-   `v<version>`, and push the commit and tag. Publish `SHA256SUMS.txt` and
-   `SHA256SUMS.txt.sig` next to the archives.
+5. Set `SOURCE_DATE_EPOCH` to the commit time and pack the tree with
+   `tools\release\release_package.ps1 -Dir <dist> -Out <dist>.zip`. The script
+   sorts the entries, stamps one fixed time on every file, and marks the
+   executable members 0755, so two clean builds of the tree produce the same
+   zip hash. Run the manifest first, so `PROVENANCE.txt` and the checksums are
+   inside the archive.
+6. Commit as `chore(release): v<version>`, create the annotated tag
+   `v<version>`, and push the commit and tag. Publish the archives,
+   `SHA256SUMS.txt` and `SHA256SUMS.txt.sig` next to the tag.

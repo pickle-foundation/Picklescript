@@ -175,7 +175,15 @@ if ($Strict) {
 }
 
 $version = Get-Version
+# A reproducible archive needs a stable PROVENANCE.txt. When SOURCE_DATE_EPOCH
+# is set, both the provenance line and the zip timestamps come from that one
+# instant; a plain local run keeps the wall clock for readability.
 $now = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+if ($env:SOURCE_DATE_EPOCH) {
+    $epoch = 0L
+    if (-not [int64]::TryParse($env:SOURCE_DATE_EPOCH, [ref]$epoch)) { Fail "SOURCE_DATE_EPOCH is not an integer: $env:SOURCE_DATE_EPOCH" }
+    $now = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
+}
 $provider = "rust"
 if ($seedPinned) { $provider = "selfhost" }
 
