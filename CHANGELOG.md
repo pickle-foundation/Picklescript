@@ -119,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Cross-building `pklc` for Linux now succeeds. The POSIX host module read
+  the working directory without importing `currentDir`, so a Linux, AArch64
+  or riscv64 build of the driver failed with `use of undeclared name
+  currentDir`. The import is explicit and the cross-built driver compiles.
 - An `#[extern]` declaration that names a narrow return width (`u8`, `u16`,
   `u32`, `i8`, `i16`, `i32`, `bool`) now builds. The narrowing step wrote the
   mask result back into the temp that already held the call result, so MIR
