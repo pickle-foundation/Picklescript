@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pklc new <name>` writes a `picklescript.toml` beside `main.pkl` with the
+  project name and version, so the package commands that look for the nearest
+  manifest work on a fresh project instead of telling the user to run
+  `pklc new`.
+
 - `HttpServer.idleTimeoutMs` and `setIdleTimeout` bound the wait for the next
   request on a kept-alive connection. `serveOnceDetached` falls back to a
   finite 30 second bound, so a quiet peer cannot pin its task.
