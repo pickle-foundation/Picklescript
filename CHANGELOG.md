@@ -5,20 +5,22 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-13
 
 ### Added
 
-- `pklc build --dll --shared-runtime` writes `pickle_runtime.dll` beside a
-  Windows library and links the library against it, so the library carries only
-  its own code. Both images are lowered from one emitted module, which keeps
-  class ids, string ids and other compile-time constants identical. Runtime
-  bodies in the library become jump stubs through the import table, and the
-  runtime artifact exports every body the library imports. The runtime artifact
-  has no `pickle_init`; the library's `pickle_init` runs the runtime body first,
-  then registers classes and static initializers. One runtime artifact serves
-  one library in this release; Linux `--so` builds still embed the runtime and
-  reject `--shared-runtime`.
+- `pklc build --dll --shared-runtime` on Windows and
+  `pklc build --so --shared-runtime` on Linux x86-64, AArch64 and riscv64 write
+  the runtime artifact beside a library and link the library against it, so the
+  library carries only its own code. The artifacts are `pickle_runtime.dll` and
+  `libpickle_runtime.so`. Both images are lowered from one emitted module, which
+  keeps class ids, string ids and other compile-time constants identical.
+  Runtime bodies in the library become jump stubs through the import table, and
+  the runtime artifact exports every body the library imports. The runtime
+  artifact has no `pickle_init`; the library's `pickle_init` runs the runtime
+  body first, then registers classes and static initializers. The Linux library
+  records `$ORIGIN` as its run path, so `dlopen` finds the runtime artifact in
+  the same directory. One runtime artifact serves one library in this release.
 - `pklc check --json` and `pklc build --json` print one JSON object per
   diagnostic, one per line, with a schema version, severity, code, resolved
   path, 1-based line and column, message, notes and suggestions. Warnings are

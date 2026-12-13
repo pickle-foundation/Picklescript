@@ -5,9 +5,11 @@ import { IrExport, IrModule, IrTy } from compiler.midend.ir
 import { frontend, setBuildPlatform, setBuildArch } from compiler.front
 import { emitIrEx, EmitOut, irFuncSymbol } from compiler.lower.emit
 import { x64LowerModuleRelease, x64LowerModuleEx, x64LowerModuleExRelease } from compiler.isa.x64.sel
-import { arm64LowerModuleRelease, arm64LowerModuleExRelease } from compiler.isa.a64.sel
-import { rv64LowerModuleRelease, rv64LowerModuleExRelease } from compiler.isa.rv64.sel
+import { arm64LowerModuleRelease, arm64LowerModuleEx, arm64LowerModuleExRelease } from compiler.isa.a64.sel
+import { rv64LowerModuleRelease, rv64LowerModuleEx, rv64LowerModuleExRelease } from compiler.isa.rv64.sel
 import { win64Abi, sysvAbi } from compiler.isa.x64.desc
+import { REL_CALL26 } from compiler.isa.a64.enc
+import { REL_RV_CALL } from compiler.isa.rv64.enc
 import { coffObjFor, coffObjFromOut } from compiler.link.coff
 import { elfObjFor, elfObjForArm64, elfObjForRiscv64 } from compiler.link.elf
 import { CoffObj } from compiler.link.objread
@@ -206,6 +208,118 @@ fn linkRuntimeArtifact(runtimeObj: CoffObj, outputPath: string, exported: List<I
     let objects = newObjs()
     objects.push(runtimeObj)
     linkArtifact(objects, outputPath, List<string>(), "runtime", exported)
+}
+
+// ---------------------------------------------------------------------------
+// Shared runtime, ELF
+// ---------------------------------------------------------------------------
+
+/// The ELF form of `runtimeStub`: one direct branch to the import's PLT
+/// entry. Each machine carries its own branch encoding; the ELF writer turns
+/// it into the architecture's call relocation and the pair records the import
+/// name and library exactly like a PE one.
+fn runtimeStubElf(sym: string, lib: string, arch: string) -> ObjFunc {
+    var bytes = List<int>()
+    var relocs = List<Reloc>()
+    if (arch == "arm64") {
+        bytes.push(0x00)
+        bytes.push(0x00)
+        bytes.push(0x00)
+        bytes.push(0x14) // b <target>
+        relocs.push(Reloc(0, "__imp_" + sym + "#" + lib, REL_CALL26))
+    } else if (arch == "riscv64") {
+        bytes.push(0x97) // auipc ra, 0
+        bytes.push(0x00)
+        bytes.push(0x00)
+        bytes.push(0x00)
+        bytes.push(0x67) // jalr x0, 0(ra)
+        bytes.push(0x80)
+        bytes.push(0x00)
+        bytes.push(0x00)
+        relocs.push(Reloc(0, "__imp_" + sym + "#" + lib, REL_RV_CALL))
+    } else {
+        bytes.push(0xE9) // jmp <target>
+        bytes.push(0)
+        bytes.push(0)
+        bytes.push(0)
+        bytes.push(0)
+        relocs.push(Reloc(1, "__imp_" + sym + "#" + lib, 4))
+    }
+    ObjFunc(sym, bytes, relocs, 0, 0)
+}
+
+/// Both halves of an ELF shared-runtime build, already serialized as objects.
+class ElfSharedSplit {
+    var library: List<int>
+    var runtime: List<int>
+
+    constructor(library: List<int>, runtime: List<int>) {
+        this.library = library
+        this.runtime = runtime
+    }
+}
+
+fn elfObjForTarget(target: string, m: IrModule, out: ObjOut) -> List<int> {
+    if (target == "linux-arm64") {
+        return elfObjForArm64(m, out)
+    }
+    if (target == "linux-riscv64") {
+        return elfObjForRiscv64(m, out)
+    }
+    elfObjFor(m, out)
+}
+
+/// Lower an emitted module twice for an ELF target: the runtime artifact with
+/// the real bodies and the library with those bodies replaced by PLT jumps.
+/// Both come from one lowering, so class ids and every other constant agree.
+fn splitSharedRuntimeElf(target: string, emitted: EmitOut, sinks: DiagnosticSink) -> ElfSharedSplit? {
+    var xout: ObjOut? = none
+    if (target == "linux-arm64") {
+        xout = arm64LowerModuleEx(emitted.ir, sinks, emitted.exports)
+    } else if (target == "linux-riscv64") {
+        xout = rv64LowerModuleEx(emitted.ir, sinks, emitted.exports)
+    } else {
+        xout = x64LowerModuleEx(emitted.ir, sinks, sysvAbi(), emitted.exports)
+    }
+    if (let some(out) = xout) {
+        let lib = sharedRuntimeName(target)
+        var stubArch = ""
+        if (target == "linux-arm64") {
+            stubArch = "arm64"
+        } else if (target == "linux-riscv64") {
+            stubArch = "riscv64"
+        }
+        let runtimeSymbols = Set<string>("")
+        for (s in emitted.runtimeSymbols) {
+            runtimeSymbols.add(s)
+        }
+        let runtimeBytes = elfObjForTarget(target, emitted.ir, out)
+        var libraryFuncs = List<ObjFunc>()
+        for (f in out.funcs) {
+            if (runtimeSymbols.contains(f.symbol) && f.symbol != "pickle_library_begin") {
+                libraryFuncs.push(runtimeStubElf(f.symbol, lib, stubArch))
+            } else {
+                libraryFuncs.push(f)
+            }
+        }
+        return ElfSharedSplit(elfObjForTarget(target, emitted.ir, ObjOut(libraryFuncs)), runtimeBytes)
+    }
+    none
+}
+
+/// Frontend and emit for an ELF library that imports the shared runtime
+/// instead of carrying it. `target` selects the backend and the artifact name;
+/// `sourcePath` is the root file the loader resolves imports against.
+fn lowerLibraryElfShared(target: string, sourcePath: string, src: string, sinks: DiagnosticSink) -> EmitOut? {
+    setBuildPlatform("posix")
+    if (target == "linux-arm64") {
+        setBuildArch("arm64")
+    } else if (target == "linux-riscv64") {
+        setBuildArch("riscv64")
+    } else {
+        setBuildArch("")
+    }
+    frontendEmit(sourcePath, src, sinks, 0, "pkl_library_setup", List<string>(), sharedRuntimeName(target))
 }
 
 /// A module's raw COFF bytes plus its class-table size.
