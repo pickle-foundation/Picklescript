@@ -137,6 +137,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allocation inside the `finally` no longer returns null. A `return`,
   `break` or `continue` inside the `finally` still lets the in-flight throw
   win, as before.
+- Argument-count errors name the callee: `call to \`parseSource\` expects 3
+  argument(s), found 2`, with the declared parameter names in the note when
+  the checker has them. Previously the error reported only the counts.
+- A test harness failure prints the same `file:line:col` block and caret as
+  `pklc check` instead of `P:diag <message> span=(start,end)`. The synthesized
+  harness is registered as `<test> (harness)`, so a diagnostic in the wrapper
+  does not point at the test file with harness line numbers.
 - Cross-building `pklc` for Linux now succeeds. The POSIX host module read
   the working directory without importing `currentDir`, so a Linux, AArch64
   or riscv64 build of the driver failed with `use of undeclared name
@@ -313,6 +320,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backends always use register homes now. The test-only lowering forms still
   pin either placement, and `pklc lir --dump` always shows the allocated
   plan.
+- The unused `parseSource`, `resolveSource` and `checkSource` helpers in
+  `cli/pklc.pkl` are removed. They duplicated frontend work, were called by
+  nothing, and built sinks without source text.
 
 ## [0.3.0] - 2026-12-12
 
