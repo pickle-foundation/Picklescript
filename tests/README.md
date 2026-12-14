@@ -38,11 +38,12 @@ Tests use `expect(value).toBe(expected)`, `expect(value).toExist()` and
 
 ## Platform fixtures
 
-The portable globs pick up only `*_test.pkl`. A runtime fixture that can only
-run on Windows ends in `_win.pkl` (for example `abi_fs_win.pkl` and
-`abi_parallel_win.pkl`) and is added explicitly by the Windows test lane. Keep
-host-neutral tests in the plain names so the Linux lanes run the same files
-unchanged.
+The portable globs pick up `*_test.pkl`. A runtime fixture that can only run
+on Windows ends in `_win.pkl` (for example `abi_fs_win.pkl` and
+`abi_parallel_win.pkl`). A Windows-targeting `pklc test` collects those
+fixtures with the portable files, and a POSIX binary reports them as skipped.
+Keep host-neutral tests in the plain names so the Linux lanes run the same
+files unchanged.
 
 ## Test lanes
 
