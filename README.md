@@ -62,7 +62,7 @@ pklc build hello.pkl --target win --release
 | `linux-arm64` | ELF | AArch64 |
 | `linux-riscv64` | ELF | RISC-V 64 (RV64GC) |
 
-Linux ARM64 and RISC-V 64 have been tested under QEMU. Physical hardware verification for both is still pending.
+Linux ARM64 runs natively on GitHub Actions ARM64 runners (compiler and runtime lane); local checks use QEMU. RISC-V 64 is tested under QEMU. Neither has a native timing baseline.
 
 See [CHANGELOG.md](CHANGELOG.md) for current platform and test status.
 
