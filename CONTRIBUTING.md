@@ -46,11 +46,15 @@ To cut a release:
 1. Move the `Unreleased` entries into a new version section with the release
    date.
 2. Set `VERSION` in `compiler/version.pkl` to the release version.
-3. Run the qualification battery (`tools\battery\battery_lite.ps1`, and the full
-   battery for a release). The full battery fails closed on an unpinned
-   self-host seed. The release manager also records the merged-tree gate in an
-   `EVIDENCE.txt` file beside the archives; that command is a maintainer tool
-   and is not part of the public checkout.
+3. Run `tools\release\release_evidence.ps1`. It checks the self-host seed pin,
+   builds the compiler from the seed, compares two compiler generations, runs
+   the compiler and runtime lanes, the pickle lane, cross-builds the three
+   Linux targets, runs each host compiler on its target when one is reachable,
+   and checks benchmark parity. It writes `EVIDENCE.txt` beside the artifacts
+   and fails closed. `-SkipBuild` gates an existing compiler instead of
+   building one, and `-RemoteHost` with `-RemoteKey` runs the non-native host
+   compilers over SSH. Without a remote host the file records qemu parity as
+   not run rather than claiming it.
 4. Build the distribution and run
    `tools\release\release_manifest.ps1 -Dir <dist> -Strict -SignKey <ed25519-key.pem>`.
    This writes `PROVENANCE.txt` (full commit SHA, platform, seed pin),
