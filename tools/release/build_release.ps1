@@ -10,9 +10,10 @@
 #   pklc-<version>-linux-riscv64.zip
 #
 # Each tree holds one self-contained compiler, README.md, CHANGELOG.md,
-# LICENSE, RELEASE.txt, PROVENANCE.txt, SHA256SUMS.txt and (with -SignKey)
-# SHA256SUMS.txt.sig. The AArch64 and riscv64 archives carry a qemu-only
-# evidence label in RELEASE.txt; they never claim native speed.
+# LICENSE, RELEASE.txt, PROVENANCE.txt, the Ed25519 public key,
+# SHA256SUMS.txt and (with -SignKey) SHA256SUMS.txt.sig. The AArch64 and
+# riscv64 archives carry a qemu-only evidence label in RELEASE.txt; they never
+# claim native speed.
 #
 # Usage:
 #   tools\release\build_release.ps1 -Compiler dist\pklc.exe -SignKey C:\Users\me\.pickle-release\release-ed25519.pem
@@ -119,6 +120,7 @@ foreach ($t in $targets) {
     Copy-Item -LiteralPath "README.md" -Destination $tree
     Copy-Item -LiteralPath "CHANGELOG.md" -Destination $tree
     Copy-Item -LiteralPath "LICENSE" -Destination $tree
+    Copy-Item -LiteralPath "tools\release\release-ed25519.pub.pem" -Destination $tree
 
     $releaseText = @(
         "PickleScript $Version for $($t.Label)",

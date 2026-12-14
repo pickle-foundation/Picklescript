@@ -121,6 +121,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   members are marked 0755. The manifest takes its `generated-utc` line from
   the same epoch, so two clean builds of a release tree produce the same zip
   hash.
+- Every release tree carries the Ed25519 public key beside `SHA256SUMS.txt`,
+  and `SHA256SUMS.txt.sig` when the release key is given. The signature covers
+  the checksum manifest, and the manifest covers `PROVENANCE.txt` and every
+  shipped file, so a host verifies the archive with `openssl pkeyutl -verify`
+  and `sha256sum -c` without downloading anything else.
 
 ### Fixed
 

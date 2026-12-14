@@ -185,7 +185,7 @@ if ($env:SOURCE_DATE_EPOCH) {
     if (-not [int64]::TryParse($env:SOURCE_DATE_EPOCH, [ref]$epoch)) { Fail "SOURCE_DATE_EPOCH is not an integer: $env:SOURCE_DATE_EPOCH" }
     $now = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
 }
-$provider = "rust"
+$provider = "unknown"
 if ($seedPinned) { $provider = "selfhost" }
 
 # The source bundle hash pins the runtime and stdlib sources the compiler was
