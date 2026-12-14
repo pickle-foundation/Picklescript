@@ -80,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   project name and version, so the package commands that look for the nearest
   manifest work on a fresh project instead of telling the user to run
   `pklc new`.
+- `pklc test` collects `*_win.pkl` fixtures together with the portable
+  `*_test.pkl` files when the compiler targets Windows. A POSIX compiler
+  reports the Windows-only fixtures as skipped, and naming one of them
+  explicitly on POSIX reports it as skipped too. Previously a directory run
+  silently ignored the suffix and the battery had to add those files by hand.
 
 - `HttpServer.idleTimeoutMs` and `setIdleTimeout` bound the wait for the next
   request on a kept-alive connection. `serveOnceDetached` falls back to a
@@ -274,21 +279,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- The frozen Rust compiler oracles are gone. The battery, parity and sovereign
-  gates compare against the frozen behaviour goldens in
-  `tools/goldens/golden.zip` and the seed-built `cli/pklc.pkl`, so no gate or
-  capture step needs a Rust toolchain, `target\debug\pickle-cli.exe` or the
-  legacy oracle bundle. The legacy `cli/main.pkl` parity target, its helper
-  drivers, the attic probes and the parity scripts that only wrapped the
-  oracle are removed with it. The `tests/stderrstream` fixture went with the
-  script that drove it, and the selfhost bootstrap now starts from the
-  committed pickle seed only.
+- The frozen Rust compiler oracles are gone. The battery compares against the
+  frozen behaviour goldens in `tools/goldens/golden.zip`, and the capture step
+  rebuilds them from the seed-built `cli/pklc.pkl`, so no gate or capture step
+  needs a Rust toolchain, `target\debug\pickle-cli.exe` or the legacy oracle
+  bundle. The legacy `cli/main.pkl` parity target, its helper drivers, the
+  attic probes and the parity scripts that only wrapped the oracle are removed
+  with it. The `tests/stderrstream` fixture went with the script that drove
+  it, and the selfhost bootstrap now starts from the committed pickle seed
+  only.
 - The migration-only tooling is gone with the migration. The sovereign
   selflink and build+run proofs, the extern-surface audit, the raw capture
   helper, the selfhost fixed-point gate, the uncaught crash-stanza gate and
   the one-off probe runners were development scaffolding for a Rust runtime
   that no longer exists, and nothing in the build, battery or release flow
   needs them. The full battery is shorter for it.
+- `PKL_X64_REGALLOC=0` and `PKL_A64_REGALLOC=0` are gone. The memory-only
+  placement was a rollback for the register allocator while it settled; both
+  backends always use register homes now. The test-only lowering forms still
+  pin either placement, and `pklc lir --dump` always shows the allocated
+  plan.
 
 ## [0.3.0] - 2026-12-12
 
