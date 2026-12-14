@@ -3151,6 +3151,71 @@ fn registryFor(project: Project) -> Registry? {
     }
 }
 
+/// The project a command runs in, plus the registry registryFor would pick.
+/// A command that needs both flattens its setup to one early exit instead of
+/// repeating the same two-level match in every arm.
+class ProjectContext {
+    project: Project
+    registry: Registry
+}
+
+fn projectContextOrError() -> ProjectContext? {
+    match (projectOrError()) {
+        case some(project) -> {
+            match (registryFor(project)) {
+                case some(registry) -> ProjectContext(project, registry)
+                case none -> none
+            }
+        }
+        case none -> none
+    }
+}
+
+/// True when the lock no longer matches the manifest's direct constraints.
+/// Each problem prints once, so `pklc install` explains every stale entry.
+fn lockStale(project: Project, entries: List<LockEntry>) -> bool {
+    var stale = false
+    for (name in sortedKeys(project.manifest.deps)) {
+        let constraint = match (project.manifest.deps.get(name)) {
+            case some(c) -> c
+            case none -> { continue }
+        }
+        let entry = match (findLockEntry(entries, name)) {
+            case some(e) -> e
+            case none -> {
+                println("error: " + name + " is missing from picklescript.lock; run `pklc update`")
+                stale = true
+                continue
+            }
+        }
+        // The local comparator only; range selection stays with the registry.
+        if (!versionSatisfies(entry.version, constraint)) {
+            println("error: " + name + " " + entry.version + " does not satisfy " + constraint + " in picklescript.toml; run `pklc update`")
+            stale = true
+        }
+    }
+    stale
+}
+
+/// Delete the install directories of packages the new lock no longer records.
+/// Only versions written by this project are touched.
+fn pruneRemovedInstalls(project: Project, old: List<LockEntry>, entries: List<LockEntry>) {
+    for (e in old) {
+        let keep = match (findLockEntry(entries, e.name)) {
+            case some(_) -> true
+            case none -> false
+        }
+        if (!keep) {
+            match (installDirRel(project, e.name, e.version)) {
+                case some(rel) -> {
+                    let _ = removeTree(joinPath(project.root, rel))
+                }
+                case none -> {}
+            }
+        }
+    }
+}
+
 fn parsePackageSpec(spec: string) -> (string, string)? {
     let t = trimText(spec)
     if (t == "") {
@@ -3308,72 +3373,65 @@ fn runAdd(argv: List<string>) -> int {
         }
         i = i + 1
     }
-    match (parsePackageSpec(spec)) {
-        case some(pair) -> {
-            let name = pair[0]
-            let constraint = pair[1]
-            if (!validPackageName(name)) {
-                println("error: invalid package name `" + name + "`")
-                return 1
-            }
-            if (!validConstraintText(constraint)) {
-                println("error: invalid version constraint `" + constraint + "`")
-                return 1
-            }
-            match (projectOrError()) {
-                case some(project) -> {
-                    match (registryFor(project)) {
-                        case some(reg) -> {
-                            // A new dependency is resolved together with the
-                            // existing graph, so a conflict is reported before
-                            // the manifest is touched.
-                            let old = project.manifest.deps.get(name)
-                            project.manifest.deps[name] = constraint
-                            match (resolveProject(reg, project, includePre)) {
-                                case some(entries) -> {
-                                    if (!installEntries(reg, project, entries, force)) {
-                                        printRegistryError(reg)
-                                        return 1
-                                    }
-                                    let stored = pinAddedConstraint(entries, name, constraint)
-                                    if (!writeLock(project, entries)) {
-                                        println("error: cannot write " + project.lock_path)
-                                        return 1
-                                    }
-                                    if (!writeWorkspace(project, entries)) {
-                                        println("error: cannot write " + project.workspace_path)
-                                        return 1
-                                    }
-                                    let newText = manifestSetDependency(project.manifest.text, name, stored)
-                                    if (!writeManifest(project, newText)) {
-                                        println("error: cannot write " + project.manifest_path)
-                                        return 1
-                                    }
-                                    println("added " + name + " " + stored)
-                                    printResolved(entries)
-                                    return 0
-                                }
-                                case none -> {
-                                    match (old) {
-                                        case some(c) -> project.manifest.deps[name] = c
-                                        case none -> project.manifest.deps.remove(name)
-                                    }
-                                    printRegistryError(reg)
-                                    return 1
-                                }
-                            }
-                        }
-                        case none -> 1
-                    }
-                }
-                case none -> 1
-            }
-        }
+    let pair = match (parsePackageSpec(spec)) {
+        case some(pair) -> pair
         case none -> {
             println("error: expected <vendor/package>[@constraint]")
-            1
+            return 1
         }
     }
+    let name = pair[0]
+    let constraint = pair[1]
+    if (!validPackageName(name)) {
+        println("error: invalid package name `" + name + "`")
+        return 1
+    }
+    if (!validConstraintText(constraint)) {
+        println("error: invalid version constraint `" + constraint + "`")
+        return 1
+    }
+    let context = match (projectContextOrError()) {
+        case some(context) -> context
+        case none -> { return 1 }
+    }
+    let project = context.project
+    let reg = context.registry
+    // A new dependency is resolved together with the existing graph, so a
+    // conflict is reported before the manifest is touched.
+    let old = project.manifest.deps.get(name)
+    project.manifest.deps[name] = constraint
+    let entries = match (resolveProject(reg, project, includePre)) {
+        case some(entries) -> entries
+        case none -> {
+            match (old) {
+                case some(c) -> project.manifest.deps[name] = c
+                case none -> project.manifest.deps.remove(name)
+            }
+            printRegistryError(reg)
+            return 1
+        }
+    }
+    if (!installEntries(reg, project, entries, force)) {
+        printRegistryError(reg)
+        return 1
+    }
+    let stored = pinAddedConstraint(entries, name, constraint)
+    if (!writeLock(project, entries)) {
+        println("error: cannot write " + project.lock_path)
+        return 1
+    }
+    if (!writeWorkspace(project, entries)) {
+        println("error: cannot write " + project.workspace_path)
+        return 1
+    }
+    let newText = manifestSetDependency(project.manifest.text, name, stored)
+    if (!writeManifest(project, newText)) {
+        println("error: cannot write " + project.manifest_path)
+        return 1
+    }
+    println("added " + name + " " + stored)
+    printResolved(entries)
+    0
 }
 
 fn runInstall(argv: List<string>) -> int {
@@ -3388,84 +3446,56 @@ fn runInstall(argv: List<string>) -> int {
         }
         i = i + 1
     }
-    match (projectOrError()) {
-        case some(project) -> {
-            match (registryFor(project)) {
-                case some(reg) -> {
-                    let locked = readLock(project)
-                    if (lockInvalid) {
-                        println("error: " + project.lock_path + " is invalid; run `pklc update` to regenerate it")
-                        return 1
-                    }
-                    match (locked) {
-                        case some(entries) -> {
-                            // A direct constraint must still be satisfied by the
-                            // pinned version. This uses the local comparator
-                            // only; range selection stays with the registry.
-                            var stale = false
-                            for (name in sortedKeys(project.manifest.deps)) {
-                                match (project.manifest.deps.get(name)) {
-                                    case some(c) -> {
-                                        match (findLockEntry(entries, name)) {
-                                            case some(e) -> {
-                                                if (!versionSatisfies(e.version, c)) {
-                                                    println("error: " + name + " " + e.version + " does not satisfy " + c + " in picklescript.toml; run `pklc update`")
-                                                    stale = true
-                                                }
-                                            }
-                                            case none -> {
-                                                println("error: " + name + " is missing from picklescript.lock; run `pklc update`")
-                                                stale = true
-                                            }
-                                        }
-                                    }
-                                    case none -> {}
-                                }
-                            }
-                            if (stale) {
-                                return 1
-                            }
-                            if (!installEntries(reg, project, entries, force)) {
-                                printRegistryError(reg)
-                                return 1
-                            }
-                            if (!writeWorkspace(project, entries)) {
-                                println("error: cannot write " + project.workspace_path)
-                                return 1
-                            }
-                            println("installed " + str(len(entries)) + " package(s)")
-                            return 0
-                        }
-                        case none -> {
-                            match (resolveProject(reg, project, false)) {
-                                case some(entries) -> {
-                                    if (!installEntries(reg, project, entries, force)) {
-                                        printRegistryError(reg)
-                                        return 1
-                                    }
-                                    if (!writeLock(project, entries)) {
-                                        println("error: cannot write " + project.lock_path)
-                                        return 1
-                                    }
-                                    if (!writeWorkspace(project, entries)) {
-                                        println("error: cannot write " + project.workspace_path)
-                                        return 1
-                                    }
-                                    println("installed " + str(len(entries)) + " package(s)")
-                                    return 0
-                                }
-                                case none -> {
-                                    printRegistryError(reg)
-                                    1
-                                }
-                            }
-                        }
-                    }
-                }
-                case none -> 1
+    let context = match (projectContextOrError()) {
+        case some(context) -> context
+        case none -> { return 1 }
+    }
+    let project = context.project
+    let reg = context.registry
+    let locked = readLock(project)
+    if (lockInvalid) {
+        println("error: " + project.lock_path + " is invalid; run `pklc update` to regenerate it")
+        return 1
+    }
+    match (locked) {
+        case some(entries) -> {
+            if (lockStale(project, entries)) {
+                return 1
             }
+            if (!installEntries(reg, project, entries, force)) {
+                printRegistryError(reg)
+                return 1
+            }
+            if (!writeWorkspace(project, entries)) {
+                println("error: cannot write " + project.workspace_path)
+                return 1
+            }
+            println("installed " + str(len(entries)) + " package(s)")
+            0
         }
-        case none -> 1
+        case none -> {
+            let entries = match (resolveProject(reg, project, false)) {
+                case some(entries) -> entries
+                case none -> {
+                    printRegistryError(reg)
+                    return 1
+                }
+            }
+            if (!installEntries(reg, project, entries, force)) {
+                printRegistryError(reg)
+                return 1
+            }
+            if (!writeLock(project, entries)) {
+                println("error: cannot write " + project.lock_path)
+                return 1
+            }
+            if (!writeWorkspace(project, entries)) {
+                println("error: cannot write " + project.workspace_path)
+                return 1
+            }
+            println("installed " + str(len(entries)) + " package(s)")
+            0
+        }
     }
 }
 
@@ -3484,39 +3514,34 @@ fn runUpdate(argv: List<string>) -> int {
         }
         i = i + 1
     }
-    match (projectOrError()) {
-        case some(project) -> {
-            match (registryFor(project)) {
-                case some(reg) -> {
-                    match (resolveProject(reg, project, includePre)) {
-                        case some(entries) -> {
-                            if (!installEntries(reg, project, entries, force)) {
-                                printRegistryError(reg)
-                                return 1
-                            }
-                            if (!writeLock(project, entries)) {
-                                println("error: cannot write " + project.lock_path)
-                                return 1
-                            }
-                            if (!writeWorkspace(project, entries)) {
-                                println("error: cannot write " + project.workspace_path)
-                                return 1
-                            }
-                            println("updated " + str(len(entries)) + " package(s)")
-                            printResolved(entries)
-                            return 0
-                        }
-                        case none -> {
-                            printRegistryError(reg)
-                            1
-                        }
-                    }
-                }
-                case none -> 1
-            }
-        }
-        case none -> 1
+    let context = match (projectContextOrError()) {
+        case some(context) -> context
+        case none -> { return 1 }
     }
+    let project = context.project
+    let reg = context.registry
+    let entries = match (resolveProject(reg, project, includePre)) {
+        case some(entries) -> entries
+        case none -> {
+            printRegistryError(reg)
+            return 1
+        }
+    }
+    if (!installEntries(reg, project, entries, force)) {
+        printRegistryError(reg)
+        return 1
+    }
+    if (!writeLock(project, entries)) {
+        println("error: cannot write " + project.lock_path)
+        return 1
+    }
+    if (!writeWorkspace(project, entries)) {
+        println("error: cannot write " + project.workspace_path)
+        return 1
+    }
+    println("updated " + str(len(entries)) + " package(s)")
+    printResolved(entries)
+    0
 }
 
 fn runRemove(argv: List<string>) -> int {
@@ -3525,110 +3550,91 @@ fn runRemove(argv: List<string>) -> int {
         return 1
     }
     let name = trimText(argv[1])
-    match (projectOrError()) {
-        case some(project) -> {
-            if (!project.manifest.deps.has(name)) {
-                println("error: " + name + " is not a dependency")
-                return 1
-            }
-            let oldLock = readLock(project)
-            if (lockInvalid) {
-                println("error: " + project.lock_path + " is invalid; run `pklc update` to regenerate it")
-                return 1
-            }
-            project.manifest.deps.remove(name)
-            let newText = manifestRemoveDependency(project.manifest.text, name)
-            if (!writeManifest(project, newText)) {
-                println("error: cannot write " + project.manifest_path)
-                return 1
-            }
-            match (registryFor(project)) {
-                case some(reg) -> {
-                    match (resolveProject(reg, project, false)) {
-                        case some(entries) -> {
-                            if (!installEntries(reg, project, entries, false)) {
-                                printRegistryError(reg)
-                                return 1
-                            }
-                            if (!writeLock(project, entries)) {
-                                println("error: cannot write " + project.lock_path)
-                                return 1
-                            }
-                            if (!writeWorkspace(project, entries)) {
-                                println("error: cannot write " + project.workspace_path)
-                                return 1
-                            }
-                            // Prune install directories that are no longer in
-                            // the lock. Only versions recorded by this project
-                            // are touched.
-                            match (oldLock) {
-                                case some(old) -> {
-                                    for (e in old) {
-                                        match (findLockEntry(entries, e.name)) {
-                                            case some(_) -> {}
-                                            case none -> {
-                                                match (installDirRel(project, e.name, e.version)) {
-                                                    case some(rel) -> {
-                                                        let _ = removeTree(joinPath(project.root, rel))
-                                                    }
-                                                    case none -> {}
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                case none -> {}
-                            }
-                            println("removed " + name)
-                            return 0
-                        }
-                        case none -> {
-                            printRegistryError(reg)
-                            1
-                        }
-                    }
-                }
-                case none -> 1
-            }
-        }
-        case none -> 1
+    let project = match (projectOrError()) {
+        case some(project) -> project
+        case none -> { return 1 }
     }
+    if (!project.manifest.deps.has(name)) {
+        println("error: " + name + " is not a dependency")
+        return 1
+    }
+    let oldLock = readLock(project)
+    if (lockInvalid) {
+        println("error: " + project.lock_path + " is invalid; run `pklc update` to regenerate it")
+        return 1
+    }
+    project.manifest.deps.remove(name)
+    let newText = manifestRemoveDependency(project.manifest.text, name)
+    if (!writeManifest(project, newText)) {
+        println("error: cannot write " + project.manifest_path)
+        return 1
+    }
+    let reg = match (registryFor(project)) {
+        case some(reg) -> reg
+        case none -> { return 1 }
+    }
+    let entries = match (resolveProject(reg, project, false)) {
+        case some(entries) -> entries
+        case none -> {
+            printRegistryError(reg)
+            return 1
+        }
+    }
+    if (!installEntries(reg, project, entries, false)) {
+        printRegistryError(reg)
+        return 1
+    }
+    if (!writeLock(project, entries)) {
+        println("error: cannot write " + project.lock_path)
+        return 1
+    }
+    if (!writeWorkspace(project, entries)) {
+        println("error: cannot write " + project.workspace_path)
+        return 1
+    }
+    match (oldLock) {
+        case some(old) -> {
+            pruneRemovedInstalls(project, old, entries)
+        }
+        case none -> {}
+    }
+    println("removed " + name)
+    0
 }
 
 fn runList(argv: List<string>) -> int {
-    match (projectOrError()) {
-        case some(project) -> {
-            let locked = readLock(project)
-            if (lockInvalid) {
-                println("error: " + project.lock_path + " is invalid; run `pklc update` to regenerate it")
-                return 1
+    let project = match (projectOrError()) {
+        case some(project) -> project
+        case none -> { return 1 }
+    }
+    let locked = readLock(project)
+    if (lockInvalid) {
+        println("error: " + project.lock_path + " is invalid; run `pklc update` to regenerate it")
+        return 1
+    }
+    match (locked) {
+        case some(entries) -> {
+            if (len(entries) == 0) {
+                println("no packages installed")
+                return 0
             }
-            match (locked) {
-                case some(entries) -> {
-                    if (len(entries) == 0) {
-                        println("no packages installed")
-                        return 0
-                    }
-                    for (e in sortedEntries(entries)) {
-                        var line = e.name + " " + e.version
-                        if (e.integrity != "") {
-                            line = line + " (" + e.integrity + ")"
-                        }
-                        println(line)
-                    }
-                    0
+            for (e in sortedEntries(entries)) {
+                var line = e.name + " " + e.version
+                if (e.integrity != "") {
+                    line = line + " (" + e.integrity + ")"
                 }
-                case none -> {
-                    if (len(project.manifest.deps.keys()) == 0) {
-                        println("no packages installed")
-                    } else {
-                        println("no picklescript.lock; run `pklc install`")
-                    }
-                    0
-                }
+                println(line)
             }
+            0
         }
-        case none -> 1
+        case none -> {
+            if (len(project.manifest.deps.keys()) == 0) {
+                println("no packages installed")
+            } else {
+                println("no picklescript.lock; run `pklc install`")
+            }
+            0
+        }
     }
 }
 
@@ -3642,31 +3648,28 @@ fn runInfo(argv: List<string>) -> int {
     if (let some(i) = slash) {
         let vendor = spec.substring(0, i)
         let pkg = spec.substring(i + 1, len(spec))
-        match (projectOrError()) {
-            case some(project) -> {
-                match (registryFor(project)) {
-                    case some(reg) -> {
-                        match (reg.show(vendor, pkg)) {
-                            case some(root) -> {
-                                printJsonString(root, "name", "package")
-                                printJsonString(root, "description", "description")
-                                printJsonString(root, "latest_version", "latest")
-                                printJsonString(root, "license", "license")
-                                printJsonString(root, "repository", "repository")
-                                printJsonString(root, "install", "install")
-                                0
-                            }
-                            case none -> {
-                                printRegistryError(reg)
-                                1
-                            }
-                        }
-                    }
-                    case none -> 1
-                }
-            }
-            case none -> 1
+        let project = match (projectOrError()) {
+            case some(project) -> project
+            case none -> { return 1 }
         }
+        let reg = match (registryFor(project)) {
+            case some(reg) -> reg
+            case none -> { return 1 }
+        }
+        let root = match (reg.show(vendor, pkg)) {
+            case some(root) -> root
+            case none -> {
+                printRegistryError(reg)
+                return 1
+            }
+        }
+        printJsonString(root, "name", "package")
+        printJsonString(root, "description", "description")
+        printJsonString(root, "latest_version", "latest")
+        printJsonString(root, "license", "license")
+        printJsonString(root, "repository", "repository")
+        printJsonString(root, "install", "install")
+        0
     } else {
         println("error: expected <vendor/package>")
         1
@@ -3695,51 +3698,42 @@ fn runSearch(argv: List<string>) -> int {
         return 1
     }
     let query = trimText(argv[1])
-    match (projectOrError()) {
-        case some(project) -> {
-            match (registryFor(project)) {
-                case some(reg) -> {
-                    match (reg.search(query, 20)) {
-                        case some(root) -> {
-                            match (field(root, "results")) {
-                                case some(v) -> {
-                                    match (v) {
-                                        case Json.JArr(items) -> {
-                                            if (len(items) == 0) {
-                                                println("no packages found")
-                                            }
-                                            for (item in items) {
-                                                let name = jsonString(item, "name")
-                                                let version = jsonString(item, "latest_version")
-                                                let desc = jsonString(item, "description")
-                                                var line = name
-                                                if (version != "") {
-                                                    line = line + " " + version
-                                                }
-                                                if (desc != "") {
-                                                    line = line + " - " + desc
-                                                }
-                                                println(line)
-                                            }
-                                        }
-                                        case _ -> {}
-                                    }
-                                }
-                                case none -> {}
-                            }
-                            0
-                        }
-                        case none -> {
-                            printRegistryError(reg)
-                            1
-                        }
-                    }
-                }
-                case none -> 1
-            }
-        }
-        case none -> 1
+    let reg = match (projectContextOrError()) {
+        case some(context) -> context.registry
+        case none -> { return 1 }
     }
+    let root = match (reg.search(query, 20)) {
+        case some(root) -> root
+        case none -> {
+            printRegistryError(reg)
+            return 1
+        }
+    }
+    let results = match (field(root, "results")) {
+        case some(results) -> results
+        case none -> { return 0 }
+    }
+    let items = match (results) {
+        case Json.JArr(items) -> items
+        case _ -> { return 0 }
+    }
+    if (len(items) == 0) {
+        println("no packages found")
+    }
+    for (item in items) {
+        let name = jsonString(item, "name")
+        let version = jsonString(item, "latest_version")
+        let desc = jsonString(item, "description")
+        var line = name
+        if (version != "") {
+            line = line + " " + version
+        }
+        if (desc != "") {
+            line = line + " - " + desc
+        }
+        println(line)
+    }
+    0
 }
 
 fn jsonString(v: Json, key: string) -> string {
@@ -3766,55 +3760,52 @@ fn runPublish(argv: List<string>) -> int {
             return 1
         }
     }
-    match (projectOrError()) {
-        case some(project) -> {
-            if (repo == "") {
-                repo = project.manifest.repository
-            }
-            if (repo == "") {
-                repo = gitOrigin(project.root)
-            }
-            if (repo == "") {
-                println("error: no repository URL; set [package].repository or pass --repo")
-                return 1
-            }
-            let token = publishToken(project)
-            if (token == "") {
-                println("Publishing is repository-based and reviewed by the registry.")
-                println("Open https://picklescript.xyz/packages/submit and submit:")
-                println("  " + repo)
-                println("")
-                println("For a non-interactive submission, write an API token with the")
-                println("`publish` ability to .pickle/token or set PICKLE_TOKEN.")
-                return 1
-            }
-            match (registryFor(project)) {
-                case some(reg) -> {
-                    match (reg.publish(repo, token)) {
-                        case some(root) -> {
-                            let status = jsonString(root, "status")
-                            let pkg = jsonString(root, "package")
-                            let url = jsonString(root, "url")
-                            println("submitted: " + status)
-                            if (pkg != "") {
-                                println("package: " + pkg)
-                            }
-                            if (url != "") {
-                                println("url: " + url)
-                            }
-                            0
-                        }
-                        case none -> {
-                            printRegistryError(reg)
-                            1
-                        }
-                    }
-                }
-                case none -> 1
-            }
-        }
-        case none -> 1
+    let project = match (projectOrError()) {
+        case some(project) -> project
+        case none -> { return 1 }
     }
+    if (repo == "") {
+        repo = project.manifest.repository
+    }
+    if (repo == "") {
+        repo = gitOrigin(project.root)
+    }
+    if (repo == "") {
+        println("error: no repository URL; set [package].repository or pass --repo")
+        return 1
+    }
+    let token = publishToken(project)
+    if (token == "") {
+        println("Publishing is repository-based and reviewed by the registry.")
+        println("Open https://picklescript.xyz/packages/submit and submit:")
+        println("  " + repo)
+        println("")
+        println("For a non-interactive submission, write an API token with the")
+        println("`publish` ability to .pickle/token or set PICKLE_TOKEN.")
+        return 1
+    }
+    let reg = match (registryFor(project)) {
+        case some(reg) -> reg
+        case none -> { return 1 }
+    }
+    let root = match (reg.publish(repo, token)) {
+        case some(root) -> root
+        case none -> {
+            printRegistryError(reg)
+            return 1
+        }
+    }
+    let status = jsonString(root, "status")
+    let pkg = jsonString(root, "package")
+    let url = jsonString(root, "url")
+    println("submitted: " + status)
+    if (pkg != "") {
+        println("package: " + pkg)
+    }
+    if (url != "") {
+        println("url: " + url)
+    }
+    0
 }
 
 fn runPackageCommand(argv: List<string>) -> int {

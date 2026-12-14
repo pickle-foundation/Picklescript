@@ -4,7 +4,8 @@
 # checksum and the checksum file is signed and tied to the full commit it was
 # built from. This script writes (or verifies) three files in the directory:
 #
-#   PROVENANCE.txt       version, full commit SHA, dirty flag, platform, seed pin
+#   PROVENANCE.txt       version, full commit SHA, dirty flag, platform, host,
+#                        seed pin, bundle hash, tool versions
 #   SHA256SUMS.txt       sha256sum-compatible hashes for every regular file
 #   SHA256SUMS.txt.sig   detached Ed25519 signature (OpenSSL) over the manifest
 #
@@ -184,8 +185,30 @@ if ($env:SOURCE_DATE_EPOCH) {
     if (-not [int64]::TryParse($env:SOURCE_DATE_EPOCH, [ref]$epoch)) { Fail "SOURCE_DATE_EPOCH is not an integer: $env:SOURCE_DATE_EPOCH" }
     $now = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ")
 }
-$provider = "rust"
+$provider = "unknown"
 if ($seedPinned) { $provider = "selfhost" }
+
+# The source bundle hash pins the runtime and stdlib sources the compiler was
+# built with. Host and tool versions say what produced the tree. They are
+# recorded, not enforced, so an older archive still verifies.
+$bundleHash = ""
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "pklc_bundle.ps1")) {
+    $bundleHash = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "pklc_bundle.ps1") 2>$null | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0) { $bundleHash = "" }
+    $bundleHash = "$bundleHash".Trim()
+}
+$hostArch = $env:PROCESSOR_ARCHITECTURE
+if (-not $hostArch) { $hostArch = "unknown" }
+$hostOs = "posix"
+if ($env:OS -eq "Windows_NT") { $hostOs = "windows" }
+$hostLine = "$hostOs-$($hostArch.ToLowerInvariant()) $([System.Environment]::OSVersion.Version)"
+$toolParts = @("powershell $($PSVersionTable.PSVersion)")
+$gitVersion = ((& git --version 2>$null) -replace '^git version ', '')
+if ($gitVersion) { $toolParts += "git $gitVersion" }
+if (Get-Command openssl -ErrorAction SilentlyContinue) {
+    $opensslLine = ((& openssl version 2>$null) -split '\s+')
+    if ($opensslLine.Count -gt 1) { $toolParts += "openssl $($opensslLine[1])" }
+}
 
 $prov = @(
     "PickleScript release provenance",
@@ -193,11 +216,14 @@ $prov = @(
     "commit: $commit",
     "dirty: $($dirty.ToString().ToLowerInvariant())",
     "platform: $(Get-Platform)",
+    "host: $hostLine",
     "generated-utc: $now",
     "provider: $provider",
     "seed: $seedRel",
     "seed-sha256: $seedHash",
     "seed-pinned: $($seedPinned.ToString().ToLowerInvariant())",
+    "bundle-sha256: $bundleHash",
+    "tools: $($toolParts -join ', ')",
     "manifest: $manifestName",
     "signature: $signatureName (ed25519, openssl)"
 )

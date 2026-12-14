@@ -1,28 +1,21 @@
-# Shared helpers for tools/battery/battery_full.ps1 and tools/battery/battery_prep.ps1.
+# Shared helpers for tools/battery/battery_full.ps1, battery_lite.ps1 and
+# battery_shard.ps1.
 #
 # Fast byte-equality via SHA256, content-hash stamps for incremental driver
-# rebuilds and oracle regeneration, and the reseeding logic both scripts use.
-
-# The Rust cli is the bootstrap/genesis tool and the behaviour oracle. It is not
-# required once a pickle seed exists and the oracles are frozen, so a missing cli
-# is not an error here; callers that truly need it check Test-Path themselves.
-$batteryCommonCli = "target\debug\pickle-cli.exe"
-if (Test-Path -LiteralPath $batteryCommonCli) { $batteryCommonCli = (Resolve-Path $batteryCommonCli).Path }
+# rebuilds, and the shared path/key helpers the battery and parity scripts use.
 
 # Pickle self-host seed: a pickled `build` driver (cli\build.pkl compiled by
 # the pickle toolchain, so it runs on the PICKLE runtime). Every program object
 # already carries its whole import closure, including the runtime prelude, so
-# there is no runtime archive to build or link. When the seed exists, every AOT
-# driver below is built by the seed instead of the Rust cli, so Rust leaves the
-# driver loop. Create the seed once with `tools\selfhost\selfhost.ps1` (genesis); delete
-# it to fall back to the Rust cli. Absence of the seed keeps the old behaviour.
+# there is no runtime archive to build or link. Every AOT driver below is built
+# by the seed. Refresh it with `tools\selfhost\selfhost.ps1 -SeedOnly`.
 $selfhostSeed = "tools\selfhost\seed.exe"
 # The seed is a checked-in executable that the battery runs. A swapped seed would
 # silently become the compiler for every driver, so its SHA-256 is pinned in a
 # tracked file beside it and checked before the first use. `PKL_STRICT_TRUST=1`
 # (set by battery_full.ps1) turns a missing seed or pin into a failure; without
-# it a missing seed still selects the Rust provider, but a seed that is present
-# must match its pin.
+# it a missing seed just means no driver can be built, while a seed that is
+# present must match its pin.
 $selfhostSeedPin = [System.IO.Path]::ChangeExtension($selfhostSeed, ".sha256")
 $script:TrustStrict = ($env:PKL_STRICT_TRUST -eq "1")
 # The drivers keep the historical second argv slot for the gate scripts, but
@@ -156,10 +149,9 @@ function Get-PickleVersion {
 }
 
 # Incremental SHA256 over a set of files, sorted by relative path so the result
-# is stable across runs on the same tree content. The Rust cli is deliberately NOT
-# folded in: these hashes gate driver/artifact rebuilds and must be identical whether
-# or not a Rust toolchain is present (a Rust-free checkout with a pickle seed reuses
-# the same stamps). Provider identity is folded in explicitly where it matters.
+# is stable across runs on the same tree content. Tool binaries are deliberately
+# NOT folded in: these hashes gate driver/artifact rebuilds and must depend only
+# on sources. Callers add the seed explicitly where it matters.
 function Get-TreeHash([string[]]$dirs) {
     # Hash only git-tracked *.pkl under $dirs. Untracked scratch (editor dumps, debug
     # probes) left in a source tree must not perturb the stamp, and the tracked set is
@@ -187,35 +179,19 @@ function Get-TreeHash([string[]]$dirs) {
     [BitConverter]::ToString($hasher.Hash).Replace("-", "").ToLowerInvariant()
 }
 
-# Content hash that gates oracle regeneration in tools/battery/battery_prep.ps1: every
-# input the oracles are derived from (the self trees, the battery, the stdlib the
-# ported drivers import, and the Rust compiler binary that produces the oracles).
-$batteryPrepDirs = @("compiler", "cli", "runtime", "stdlib", "tests\pickle")
-
 # Source trees embedded in the AOT drivers (compiler + cli + runtime + stdlib
 # imports). The runtime prelude is compiled into every driver, so a runtime edit
 # must invalidate the driver stamp; omitting it reused a driver from before the
 # collector fix and timed the behavior lane out on the old collector.
 $batteryDriverDirs = @("compiler", "cli", "runtime", "stdlib")
 
-function Get-PrepHash { Get-TreeHash $batteryPrepDirs }
-
 function Get-DriverHash { Get-TreeHash $batteryDriverDirs }
-
-# Inputs the frozen IR/IRX/lex oracles are derived from: the 13 self targets
-# (compiler + cli) and the battery sources the lex oracles cover.
-# runtime is included: cli/main (a self target) imports runtime.* sources,
-# so those modules are compiled into its IR - a runtime edit shifts its fn indices
-# and must regenerate the oracle. stdlib stays excluded: no oracle depends on it.
-$batteryOracleDirs = @("compiler", "cli", "runtime", "tests\pickle")
-
-function Get-OracleHash { Get-TreeHash $batteryOracleDirs }
 
 # Frozen BEHAVIOUR goldens (run/test/irx/cli) committed as tools\goldens\golden.zip and
 # captured by tools\parity\capture_goldens.ps1. They are keyed by the sources they are taken
-# from (the battery mains and the stdlib test suite), NOT by the Rust cli: once frozen
-# they let the battery compare port behaviour without a Rust toolchain.
-$batteryGoldenDirs = @("tests\pickle", "stdlib", "tests\stdlib", "tests\uncaught")
+# from (the battery mains and the stdlib test suite). Once frozen they let the battery
+# compare port behaviour without any external toolchain.
+$batteryGoldenDirs = @("tests\pickle", "stdlib", "tests\stdlib")
 $goldenDir = "tools\diff\golden"
 $goldenZip = "tools\goldens\golden.zip"
 
@@ -231,7 +207,7 @@ function Get-GoldenKey([string]$path) {
     ($p -replace '[/:]', '_')
 }
 
-# Stdlib tests the Rust oracle cannot compile: the port's stdlib has diverged
+# Stdlib tests with no frozen golden: added after the golden bundle was captured
 # (optional-member access, port-only crypto/tls/http helpers). GATE11 runs these
 # as behavior checks (exit 0 + 0 failed) instead of byte parity, and
 # capture_goldens.ps1 leaves them out.
@@ -245,11 +221,11 @@ $portOnlyStdlibKeys = @(
     "tests_stdlib_net_websocket_test"
 )
 
-# Battery tests the Rust 0.1.0 oracle cannot compile: they exercise language
-# features the port has added since the oracle was frozen (default arguments,
-# list/string/option methods, spread and tuple writes). GATE9 runs these as
-# behavior checks (exit 0 and zero failures) instead of byte parity, and
-# capture_goldens.ps1 leaves them out.
+# Battery tests with no frozen golden: they exercise language features added
+# after the golden bundle was captured (default arguments, list/string/option
+# methods, spread and tuple writes). GATE9 runs these as behavior checks (exit 0
+# and zero failures) instead of byte parity, and capture_goldens.ps1 leaves them
+# out.
 $portOnlyPickleKeys = @(
     "tests_pickle_default_args_test",
     "tests_pickle_empty_literal_test",
@@ -294,19 +270,13 @@ $portOnlyPickleKeys = @(
 
 # Build an AOT driver unless a stamp next to it proves the embedded sources are
 # unchanged since it was last built. Returns $true when the exe exists afterwards.
-# The stamp folds in the build provider (self-host seed vs Rust cli), so switching
-# between them invalidates stale drivers instead of reusing the wrong runtime.
+# The stamp folds in the seed's own bytes, so a new seed invalidates every driver.
 function Invoke-BuildDriver([string]$src, [string]$out) {
+    if (-not (Test-SelfHostSeed)) { return $false }
     $stamp = "$out.hash"
-    if (Test-SelfHostSeed) {
-        # The seed's own bytes are an input too: a compiler change rebuilds the
-        # seed, and omitting it here would pin drivers built by the previous one.
-        $want = (Get-DriverHash) + "|selfhost:" + (Get-FileHash -LiteralPath $selfhostSeed -Algorithm SHA256).Hash
-    } else {
-        $provider = ""
-        if (Test-Path -LiteralPath $batteryCommonCli) { $provider = "|rust:" + (Get-FileHash -LiteralPath $batteryCommonCli -Algorithm SHA256).Hash }
-        $want = (Get-DriverHash) + $provider
-    }
+    # The seed's own bytes are an input too: a compiler change rebuilds the
+    # seed, and omitting it here would pin drivers built by the previous one.
+    $want = (Get-DriverHash) + "|selfhost:" + (Get-FileHash -LiteralPath $selfhostSeed -Algorithm SHA256).Hash
     if ((Test-Path -LiteralPath $out) -and (Test-Path -LiteralPath $stamp) -and ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $want)) {
         return $true
     }
@@ -315,11 +285,7 @@ function Invoke-BuildDriver([string]$src, [string]$out) {
     # would then silently pin the WRONG driver for every later gate. With the exe
     # gone a failed build returns $false and is retried instead of masked.
     if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
-    if (Test-SelfHostSeed) {
-        $null = Invoke-NativeQuiet $selfhostSeed @($src, $ignoredRuntimeArg, $out)
-    } else {
-        $null = Invoke-NativeQuiet $batteryCommonCli @("build", $src, "-o", $out)
-    }
+    $null = Invoke-NativeQuiet $selfhostSeed @($src, $ignoredRuntimeArg, $out)
     if (Test-Path -LiteralPath $out) {
         Set-Content -LiteralPath $stamp -Value $want -NoNewline
         return $true
@@ -329,9 +295,9 @@ function Invoke-BuildDriver([string]$src, [string]$out) {
 
 # Stamp for a ported-build artifact (an exe produced by pklc_build / pklc_run):
 # the ported compiler tree hash plus hashes of the belt-and-suspenders inputs the
-# artifact is derived from (the .pkl source and the runtime link archive). When the
-# stamp matches, the exe on disk is byte-stable from last run, so the expensive
-# compile+link can be skipped and only the run-vs-oracle comparison repeated.
+# artifact is derived from (the .pkl source and the runtime directory inputs).
+# When the stamp matches, the exe on disk is byte-stable from last run, so the
+# expensive compile+link can be skipped and only the run comparison repeated.
 function Get-ArtifactStamp([string]$source, [string]$lib) {
     $h = @()
     $h += Get-DriverHash

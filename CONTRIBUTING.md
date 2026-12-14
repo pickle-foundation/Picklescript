@@ -18,6 +18,16 @@ The workflow is advisory and is not a required check. Local validation on the
 merge tree remains the gate. The AArch64 job runs on real hardware; qemu still
 proves output parity only, never speed.
 
+## CLI command shape
+
+Command functions live in `cli/` and return an `int` exit code. Keep the setup
+of a command flat: bind each optional step once with
+`let value = match (step) { case some(v) -> v case none -> { return 1 } }` and
+use the bound value afterwards. A setup pyramid of two or more nested `match`
+levels in a `run*` function is a review failure. The package commands share
+`ProjectContext` and `projectContextOrError()` in `cli/pkg/package.pkl` for the
+project plus registry lookup; reuse them instead of repeating the ladder.
+
 ## Versioning and releases
 
 PickleScript follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
@@ -36,9 +46,15 @@ To cut a release:
 1. Move the `Unreleased` entries into a new version section with the release
    date.
 2. Set `VERSION` in `compiler/version.pkl` to the release version.
-3. Run the qualification battery (`tools\battery\battery_lite.ps1`, and the full
-   battery for a release). The full battery fails closed on an unpinned
-   self-host seed.
+3. Run `tools\release\release_evidence.ps1`. It checks the self-host seed pin,
+   builds the compiler from the seed, compares two compiler generations, runs
+   the compiler and runtime lanes, the pickle lane, cross-builds the three
+   Linux targets, runs each host compiler on its target when one is reachable,
+   and checks benchmark parity. It writes `EVIDENCE.txt` beside the artifacts
+   and fails closed. `-SkipBuild` gates an existing compiler instead of
+   building one, and `-RemoteHost` with `-RemoteKey` runs the non-native host
+   compilers over SSH. Without a remote host the file records qemu parity as
+   not run rather than claiming it.
 4. Build the distribution and run
    `tools\release\release_manifest.ps1 -Dir <dist> -Strict -SignKey <ed25519-key.pem>`.
    This writes `PROVENANCE.txt` (full commit SHA, platform, seed pin),
