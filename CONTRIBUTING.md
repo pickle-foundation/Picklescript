@@ -18,6 +18,16 @@ The workflow is advisory and is not a required check. Local validation on the
 merge tree remains the gate. The AArch64 job runs on real hardware; qemu still
 proves output parity only, never speed.
 
+## CLI command shape
+
+Command functions live in `cli/` and return an `int` exit code. Keep the setup
+of a command flat: bind each optional step once with
+`let value = match (step) { case some(v) -> v case none -> { return 1 } }` and
+use the bound value afterwards. A setup pyramid of two or more nested `match`
+levels in a `run*` function is a review failure. The package commands share
+`ProjectContext` and `projectContextOrError()` in `cli/pkg/package.pkl` for the
+project plus registry lookup; reuse them instead of repeating the ladder.
+
 ## Versioning and releases
 
 PickleScript follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
