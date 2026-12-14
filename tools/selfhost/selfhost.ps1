@@ -125,14 +125,13 @@ if ($PinSeed) {
 
 if ($SeedOnly) { Write-Output "SELFHOST: DONE (seed only)"; exit 0 }
 
-# ---- Driver map: every ported driver the battery/sovereign gates build ----------
+# ---- Driver map: every ported driver the battery builds ---------------------
 $drivers = @(
     @{ src = "cli\build.pkl";         out = "pklc_build.exe"    },
     @{ src = "cli\run.pkl";           out = "pklc_run.exe"      },
     @{ src = "cli\pklc.pkl";          out = "pklc_cli.exe"      },
     @{ src = "cli\test.pkl";          out = "pklc_test.exe"     },
-    @{ src = "cli\run_irx.pkl";       out = "pklc_irx.exe"      },
-    @{ src = "cli\selflink.pkl";      out = "pklc_selflink.exe" }
+    @{ src = "cli\run_irx.pkl";       out = "pklc_irx.exe"      }
 )
 if ($Only) {
     $Only = @($Only -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })

@@ -289,11 +289,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, and the selfhost bootstrap now starts from the committed pickle seed
   only.
 - The migration-only tooling is gone with the migration. The sovereign
-  selflink and build+run proofs, the extern-surface audit, the raw capture
-  helper, the selfhost fixed-point gate, the uncaught crash-stanza gate and
-  the one-off probe runners were development scaffolding for a Rust runtime
-  that no longer exists, and nothing in the build, battery or release flow
-  needs them. The full battery is shorter for it.
+  selflink and build+run proofs, the `cli/selflink.pkl` runtime probe, the
+  extern-surface audit, the raw capture helper, the selfhost fixed-point gate,
+  the uncaught crash-stanza gate and the one-off probe runners were
+  development scaffolding for a Rust runtime that no longer exists, and
+  nothing in the build, battery or release flow needs them. The full battery
+  is shorter for it.
 - `PKL_X64_REGALLOC=0` and `PKL_A64_REGALLOC=0` are gone. The memory-only
   placement was a rollback for the register allocator while it settled; both
   backends always use register homes now. The test-only lowering forms still
