@@ -2160,12 +2160,64 @@ fn solveMayThrow(em: Emitter) {
     em.mayThrow = result
 }
 
+/// Take any in-flight throw out of the runtime channel for the duration of a
+/// `finally` body. The payload lands in a managed slot, so it stays a GC
+/// root, and a flag records whether anything was suspended. A callee inside
+/// the body then sees no throw of its own and cannot bail out of an
+/// allocation with a null.
+fn suspendThrowForFinally(em: Emitter) {
+    let saved = newSlot(em, IrTy.Ptr)
+    if (let some(z) = nullTemp(em)) {
+        instr(em, IrInstr.StoreSlot(saved, z))
+    }
+    let flag = newSlot(em, IrTy.Bool)
+    let no = constTemp(em, IrConst.Bool(false))
+    instr(em, IrInstr.StoreSlot(flag, no))
+    let pending = externCallT1(em, EXC_PENDING, List<IrTy>(), IrTy.Bool, List<int>())
+    let take = newBlock(em)
+    let body = newBlock(em)
+    term(em, IrTerm.BranchIf(pending, take, body))
+    em.cur = take
+    let payload = externCallT1(em, EXC_TAKE, List<IrTy>(), IrTy.Ptr, List<int>())
+    instr(em, IrInstr.StoreSlot(saved, payload))
+    let yes = constTemp(em, IrConst.Bool(true))
+    instr(em, IrInstr.StoreSlot(flag, yes))
+    term(em, IrTerm.Branch(body))
+    em.cur = body
+    em.finallySavedSlot = saved
+    em.finallySavedFlag = flag
+}
+
+/// Re-publish the throw that `suspendThrowForFinally` took, unless the body
+/// raised a newer one. A `return`/`break`/`continue` out of the body keeps
+/// the older behavior where the in-flight throw wins over the exit.
+fn restoreThrowForFinally(em: Emitter) {
+    if (em.finallySavedSlot >= 0) {
+        let saved = em.finallySavedSlot
+        let flag = load(em, em.finallySavedFlag)
+        let check = newBlock(em)
+        let done = newBlock(em)
+        term(em, IrTerm.BranchIf(flag, check, done))
+        em.cur = check
+        let pending = externCallT1(em, EXC_PENDING, List<IrTy>(), IrTy.Bool, List<int>())
+        let rethrow = newBlock(em)
+        term(em, IrTerm.BranchIf(pending, done, rethrow))
+        em.cur = rethrow
+        let payload = load(em, saved)
+        externCallVoid(em, EXC_THROW, [IrTy.Ptr], [payload])
+        term(em, IrTerm.Branch(done))
+        em.cur = done
+    }
+}
+
 fn performExit(em: Emitter, exit: Exit) {
     match (exit) {
         case Exit.Return(v) -> {
+            restoreThrowForFinally(em)
             term(em, IrTerm.Return(v))
         }
         case Exit.Branch(target) -> {
+            restoreThrowForFinally(em)
             term(em, IrTerm.Branch(target))
         }
         case Exit.Propagate -> {

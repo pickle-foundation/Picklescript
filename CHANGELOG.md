@@ -119,6 +119,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `finally` body that allocates or runs a nested `try` no longer sees the
+  throw still travelling out of the `try` as its own. The in-flight payload
+  is suspended into a managed slot for the duration of the body and
+  re-published when the body completes, unless the body throws something
+  newer. A nested `try`/`catch` no longer catches the outer throw, and an
+  allocation inside the `finally` no longer returns null. A `return`,
+  `break` or `continue` inside the `finally` still lets the in-flight throw
+  win, as before.
 - An `#[extern]` declaration that names a narrow return width (`u8`, `u16`,
   `u32`, `i8`, `i16`, `i32`, `bool`) now builds. The narrowing step wrote the
   mask result back into the temp that already held the call result, so MIR
