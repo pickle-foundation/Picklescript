@@ -1,23 +1,20 @@
 # tools/selfhost/selfhost.ps1 - pickle-only toolchain bootstrap.
 #
-# Closes the self-hosting loop so Rust is needed only to produce a seed, never to
-# build the toolchain. Model:
+# The committed seed is the only bootstrap. Model:
 #
-#   stage0 (genesis, Rust)   pickle-cli build  ->  a single "seed" build driver
-#   seed  (pickle-runtime)   seed <src> <placeholder> <out>  ->  every other ported driver
+#   seed  (pickle-runtime)   seed <src> <placeholder> <out>  ->  every driver
 #
-# The seed is a `cli\build.pkl` driver that runs on the PICKLE runtime, not the
-# Rust runtime. Once it exists, every driver below is compiled by the seed from
-# pickle source - no rustc, no cargo, no combined.lib, no Rust compiler in the
-# loop. The build driver lowers each program's whole import closure into one
-# object, so no runtime archive is involved.
+# The seed is a `cli\build.pkl` driver that runs on the PICKLE runtime. Every
+# driver below is compiled by the seed from pickle source - no rustc, no cargo,
+# no combined.lib, no Rust toolchain anywhere. The build driver lowers each
+# program's whole import closure into one object, so no runtime archive is
+# involved.
 #
 # The fixed-point property is asserted unless -NoVerify: the pickle-built build
 # driver rebuilds itself byte-identically.
 #
-# Genesis is only needed once. On a tree that already ships a seed (a committed
-# tools\selfhost\seed.exe, or the output of a previous run), pass
-# -Seed <path> and no Rust tool is required at all.
+# The repository ships tools\selfhost\seed.exe. Pass -Seed <path> to bootstrap
+# from a different pickle-built driver.
 #
 # A seed that is used is checked against the SHA-256 in `<seed>.sha256` when that
 # pin exists. Rebuilding a seed changes its bytes, so after reviewing the new
@@ -45,8 +42,6 @@ $env:PKL_NO_AUTO_GC = "1"
 Remove-Item Env:AUTO_GC -ErrorAction SilentlyContinue
 
 $Root = (Resolve-Path ".").Path
-$CliPath = Join-Path $Root "target\debug\pickle-cli.exe"
-$RustCli = if (Test-Path -LiteralPath $CliPath) { $CliPath } else { $null }
 
 function ByteEq([string]$a, [string]$b) {
     if (-not (Test-Path -LiteralPath $a) -or -not (Test-Path -LiteralPath $b)) { return $false }
@@ -61,8 +56,7 @@ function Get-Sha([string]$path) {
 
 # Run a native command with every stream captured to a log, leaving the caller's
 # $ErrorActionPreference untouched. Under "Stop", a native stderr line forwarded by
-# the shell would otherwise become a terminating error before the exit code is read
-# (the Rust cli prints a cargo progress line to stderr on every build).
+# the shell would otherwise become a terminating error before the exit code is read.
 function Invoke-Quiet([string]$exe, [string[]]$argv, [string]$log) {
     $saved = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -101,29 +95,10 @@ New-Item -ItemType Directory -Path $OutDir  -Force | Out-Null
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
 # ---- Resolve the seed -----------------------------------------------------------
-if ($Seed -and (Test-Path -LiteralPath $Seed)) {
-    Write-Output "SELFHOST: using seed $Seed (no Rust required)"
-} else {
-    if (-not $RustCli) {
-        throw "selfhost: no seed at '$Seed' and no Rust bootstrap ('target\debug\pickle-cli.exe'). Build the Rust cli once, or pass -Seed <path> to a pickle-built driver."
-    }
-    Write-Output "SELFHOST: GENESIS - building stage0 seed with the Rust cli ($RustCli)"
-    $seed = Join-Path $WorkDir "seed.exe"
-    # stage0 must exist as a working driver before it can compile the pickle seed.
-    # Build it with the Rust cli (rustc-linked), then use it once to compile the
-    # pickle-runtime seed from the very same source.
-    $stage0Build = Join-Path $WorkDir "stage0_build.exe"
-    $t0 = Get-Date
-    Invoke-Quiet $RustCli @("build", "cli\build.pkl", "-o", $stage0Build) (Join-Path $WorkDir "stage0_build.log") | Out-Null
-    if (-not (Test-Path -LiteralPath $stage0Build)) { throw "selfhost: genesis stage0 build failed; see $WorkDir\stage0_build.log" }
-    Write-Output ("SELFHOST: stage0 build driver ready t={0}s" -f [math]::Round(((Get-Date) - $t0).TotalSeconds, 1))
-
-    $Seed = Join-Path $WorkDir "seed.exe"
-    $t0 = Get-Date
-    Invoke-Quiet $stage0Build @("cli\build.pkl", $Placeholder, $Seed) (Join-Path $WorkDir "seed_build.log") | Out-Null
-    if (-not (Test-Path -LiteralPath $Seed)) { throw "selfhost: seed build failed; see $WorkDir\seed_build.log" }
-    Write-Output ("SELFHOST: pickle seed ready t={0}s" -f [math]::Round(((Get-Date) - $t0).TotalSeconds, 1))
+if (-not ($Seed -and (Test-Path -LiteralPath $Seed))) {
+    throw "selfhost: no seed at '$Seed'. The repository ships tools\selfhost\seed.exe; pass -Seed <path> to a pickle-built driver."
 }
+Write-Output "SELFHOST: using seed $Seed"
 
 if (-not (Test-Path -LiteralPath $Placeholder)) {
     throw "selfhost: build placeholder '$Placeholder' missing (pass -Placeholder)"
@@ -154,12 +129,9 @@ if ($SeedOnly) { Write-Output "SELFHOST: DONE (seed only)"; exit 0 }
 $drivers = @(
     @{ src = "cli\build.pkl";         out = "pklc_build.exe"    },
     @{ src = "cli\run.pkl";           out = "pklc_run.exe"      },
-    @{ src = "cli\main.pkl";          out = "pklc_main.exe"     },
-    @{ src = "cli\main.pkl";          out = "pklc_cli.exe"      },
+    @{ src = "cli\pklc.pkl";          out = "pklc_cli.exe"      },
     @{ src = "cli\test.pkl";          out = "pklc_test.exe"     },
-    @{ src = "cli\gen2_run_one.pkl";  out = "pklc_gen2.exe"     },
     @{ src = "cli\run_irx.pkl";       out = "pklc_irx.exe"      },
-    @{ src = "cli\run_one_self.pkl";  out = "pklc_runone.exe"   },
     @{ src = "cli\selflink.pkl";      out = "pklc_selflink.exe" }
 )
 if ($Only) {

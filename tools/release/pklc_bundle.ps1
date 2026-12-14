@@ -11,7 +11,7 @@
 #   powershell -NoProfile -File tools\release\pklc_bundle.ps1
 #
 #   # rewrite the compiled-in constant in the drivers
-#   powershell -NoProfile -File tools\release\pklc_bundle.ps1 -UpdateSource cli\pklc.pkl,cli\main.pkl
+#   powershell -NoProfile -File tools\release\pklc_bundle.ps1 -UpdateSource cli\pklc.pkl
 #
 #   # append the blob to a built executable
 #   powershell -NoProfile -File tools\release\pklc_bundle.ps1 -Mode append -Exe dist\pklc.exe -Out out\pklc.exe

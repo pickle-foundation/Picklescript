@@ -1,9 +1,9 @@
 # tools/battery/battery_lite.ps1 - the behavior lane.
 #
-# User policy 2026-10-19: byte parity against the Rust oracle is demoted. The
-# bar is "the port's JIT + AOT return correct data" - assert suites passing +
-# exit codes. This runner keeps exactly that and nothing else: no oracle regen,
-# no Rust in the loop, no golden bytes, no CLI/UNCAUGHT parity theater.
+# The lane does not chase byte parity. The bar is "the port's JIT + AOT return
+# correct data" - assert suites passing + exit codes. This runner keeps exactly
+# that and nothing else: no golden bytes, no golden regeneration, no CLI
+# personality comparison.
 #
 # Gates:
 #   LITE GATE7  - the compiler corpus (tests\compiler\*_test.pkl), exit-only,
@@ -12,10 +12,9 @@
 #                 Windows-only *_win.pkl fixtures), requires exit 0 and
 #                 zero failing tests per module, sharded.
 #
-# Parity gates (IR/IRX/lex/stdout goldens, mains 12/12b, CLI/UNCAUGHT, GATE8)
-# stay the occasional audit inside battery_full.ps1. The self-host fixed point
-# and driver artifact upkeep are tooling concerns (selfhost.ps1), also outside
-# the behavior lane.
+# Parity gates (IR/IRX/lex/stdout goldens, mains 12/12b, CLI personality, GATE8)
+# stay the occasional audit inside battery_full.ps1. Driver artifact upkeep is a
+# tooling concern (selfhost.ps1), also outside the behavior lane.
 #
 # Expected warm wall: ~15 min at 6 workers (more workers help on a wide box:
 # this repo's dev machine has 16 logical cores, so `-Workers 10` is safe).

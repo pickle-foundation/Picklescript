@@ -13,8 +13,6 @@ tests/
     stdlib/        std.* suites
     async/         async and scheduler programs
     integration/   multi-file programs that build and run end to end
-    uncaught/      uncaught-throw behavior and exit codes
-    stderrstream/  stderr streaming fixtures
     symoverride/   symbol override fixtures
     elf/           small programs used to inspect ELF output
     tmp/           ignored scratch space, not part of the suite

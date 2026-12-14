@@ -21,7 +21,7 @@
 #   tools\release\build_release.ps1 -Compiler dist\pklc.exe -SkipCross
 #
 # The gate compiler must be built from the pinned seed and the source bundle
-# constants in cli\pklc.pkl and cli\main.pkl must match runtime/ and stdlib/.
+# constant in cli\pklc.pkl must match runtime/ and stdlib/.
 # When SOURCE_DATE_EPOCH is absent the commit time is used, so two clean builds
 # of the same commit pack the same zip hashes.
 
@@ -63,8 +63,8 @@ if ($dirty -and -not $AllowDirty -and $SignKey) { Fail "tracked files are modifi
 
 # The embedded bundle is what makes a single executable self-contained. A
 # stale constant would ship a source blob the driver refuses to extract.
-& powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -CheckSource "cli\pklc.pkl,cli\main.pkl"
-if ($LASTEXITCODE -ne 0) { Fail "the source bundle constants are stale (run pklc_bundle.ps1 -UpdateSource cli\pklc.pkl,cli\main.pkl and commit)" }
+& powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -CheckSource "cli\pklc.pkl"
+if ($LASTEXITCODE -ne 0) { Fail "the source bundle constants are stale (run pklc_bundle.ps1 -UpdateSource cli\pklc.pkl and commit)" }
 $bundleHash = (& powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" | Select-Object -Last 1)
 if ($LASTEXITCODE -ne 0) { Fail "cannot compute the source bundle hash" }
 

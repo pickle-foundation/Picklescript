@@ -272,6 +272,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so it could not build anything. New portable regression test:
   `tests/runtime/abi_fs_dirent_test.pkl`.
 
+### Removed
+
+- The frozen Rust compiler oracles are gone. The battery, parity and sovereign
+  gates compare against the frozen behaviour goldens in
+  `tools/goldens/golden.zip` and the seed-built `cli/pklc.pkl`, so no gate or
+  capture step needs a Rust toolchain, `target\debug\pickle-cli.exe` or the
+  legacy oracle bundle. The legacy `cli/main.pkl` parity target, its helper
+  drivers, the attic probes and the parity scripts that only wrapped the
+  oracle are removed with it. The `tests/stderrstream` fixture went with the
+  script that drove it, and the selfhost bootstrap now starts from the
+  committed pickle seed only.
+- The migration-only tooling is gone with the migration. The sovereign
+  selflink and build+run proofs, the extern-surface audit, the raw capture
+  helper, the selfhost fixed-point gate, the uncaught crash-stanza gate and
+  the one-off probe runners were development scaffolding for a Rust runtime
+  that no longer exists, and nothing in the build, battery or release flow
+  needs them. The full battery is shorter for it.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added
