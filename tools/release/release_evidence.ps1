@@ -195,7 +195,7 @@ try {
         }
     }
 
-    $crossHosts = @()
+    $crossHosts = New-Object System.Collections.Generic.List[object]
     if (-not $SkipCross) {
         Invoke-Step "cross-build" {
             $targets = @(
@@ -203,7 +203,7 @@ try {
                 @{ name = "linux-arm64"; target = "linux-arm64"; machine = 183 },
                 @{ name = "linux-riscv64"; target = "linux-riscv64"; machine = 243 }
             )
-            $parts = @()
+            $parts = New-Object System.Collections.Generic.List[string]
             foreach ($t in $targets) {
                 $out = Join-Path $work ("handoff\" + $t.name + "\pklc-" + $t.name)
                 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
@@ -215,8 +215,8 @@ try {
                 }
                 $machine = [int]$bytes[18] + ([int]$bytes[19] -shl 8)
                 if ($machine -ne $t.machine) { throw "$($t.name) e_machine $machine, expected $($t.machine)" }
-                $crossHosts += [pscustomobject]@{ Name = $t.name; Path = $out }
-                $parts += "$($t.name) $((Get-Item -LiteralPath $out).Length) bytes sha256 $(Get-Sha256 $out)"
+                $crossHosts.Add([pscustomobject]@{ Name = $t.name; Path = $out })
+                $parts.Add("$($t.name) $((Get-Item -LiteralPath $out).Length) bytes sha256 $(Get-Sha256 $out)")
             }
             $parts -join "; "
         }
@@ -227,16 +227,17 @@ try {
             if (-not $RemoteKey) { throw "-RemoteKey is required with -RemoteHost" }
             if ($crossHosts.Count -eq 0) { throw "the cross-build step produced no host compilers" }
             $remoteDir = "/tmp/ps-evidence"
-            $remoteFiles = @()
+            $remoteFiles = New-Object System.Collections.Generic.List[string]
             foreach ($h in $crossHosts) {
                 $bundled = $h.Path + "-bundled"
                 Remove-Item -LiteralPath $bundled -Force -ErrorAction SilentlyContinue
                 & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -Mode append -Exe $h.Path -Out $bundled | Out-Null
                 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bundled)) { throw "bundle append failed for $($h.Name)" }
-                $remoteFiles += $bundled
+                $remoteFiles.Add($bundled)
             }
             $hello = Join-Path $work "hello.pkl"
-            [System.IO.File]::WriteAllText($hello, "println(`"evidence hello`")`n", (New-Object System.Text.UTF8Encoding($false)))
+            $helloSource = "fn main() {`n    println(`"evidence hello`")`n}`n"
+            [System.IO.File]::WriteAllText($hello, $helloSource, (New-Object System.Text.UTF8Encoding($false)))
 
             $sshBase = @("-i", $RemoteKey, "-o", "StrictHostKeyChecking=accept-new")
             & ssh @sshBase $RemoteHost "rm -rf $remoteDir && mkdir -p $remoteDir" | Out-Null
@@ -255,13 +256,13 @@ try {
                 @{ runner = "$remoteDir/pklc-linux-arm64-bundled"; qemu = "qemu-aarch64"; label = "linux-arm64-qemu" },
                 @{ runner = "$remoteDir/pklc-linux-riscv64-bundled"; qemu = "qemu-riscv64"; label = "linux-riscv64-qemu" }
             )
-            $runs = @()
+            $runs = New-Object System.Collections.Generic.List[string]
             foreach ($t in $targets) {
                 $run = if ($t.qemu) { "$($t.qemu) $($t.runner)" } else { $t.runner }
                 $out = (& ssh @sshBase $RemoteHost "cd $remoteDir && chmod +x $(Split-Path -Leaf $t.runner) && rm -rf empty-$($t.label) && mkdir empty-$($t.label) && cp hello.pkl empty-$($t.label)/ && cd empty-$($t.label) && $run run hello.pkl" 2>&1 | Out-String).Trim()
                 if ($LASTEXITCODE -ne 0) { throw "$($t.label) run failed: $out" }
                 if ($out -ne "evidence hello") { throw "$($t.label) printed '$out', expected 'evidence hello'" }
-                $runs += "$($t.label) ok"
+                $runs.Add("$($t.label) ok")
             }
             $runs -join "; "
         }
@@ -269,13 +270,14 @@ try {
         Invoke-Step "local-host" {
             if ($crossHosts.Count -eq 0) { throw "the cross-build step produced no host compilers" }
             $hello = Join-Path $work "hello.pkl"
-            [System.IO.File]::WriteAllText($hello, "println(`"evidence hello`")`n", (New-Object System.Text.UTF8Encoding($false)))
+            $helloSource = "fn main() {`n    println(`"evidence hello`")`n}`n"
+            [System.IO.File]::WriteAllText($hello, $helloSource, (New-Object System.Text.UTF8Encoding($false)))
             $targets = @(
                 @{ name = "linux"; qemu = ""; label = "linux-x64" },
                 @{ name = "linux-arm64"; qemu = "qemu-aarch64"; label = "linux-arm64-qemu" },
                 @{ name = "linux-riscv64"; qemu = "qemu-riscv64"; label = "linux-riscv64-qemu" }
             )
-            $runs = @()
+            $runs = New-Object System.Collections.Generic.List[string]
             foreach ($t in $targets) {
                 $host = @($crossHosts | Where-Object { $_.Name -eq $t.name })[0]
                 if (-not $host) { throw "no cross-built compiler for $($t.name)" }
@@ -302,7 +304,7 @@ try {
                 }
                 if ($LASTEXITCODE -ne 0) { throw "$($t.label) run failed: $out" }
                 if ($out -ne "evidence hello") { throw "$($t.label) printed '$out', expected 'evidence hello'" }
-                $runs += "$($t.label) ok"
+                $runs.Add("$($t.label) ok")
             }
             $runs -join "; "
         }
