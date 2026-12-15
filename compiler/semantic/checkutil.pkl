@@ -191,6 +191,10 @@ fn classifyMessage(msg: string) -> string? {
         ["storing through a pointer to a", "E0343"],
         ["tuple index", "E0343"],
         ["use of undeclared name `", "E0351"],
+        ["pattern-only syntax", "E0351"],
+        ["would bind every value", "E0364"],
+        ["use of `", "E0356"],
+        ["cannot compare an option with `none`", "E0308"],
         ["cannot assign to undeclared name `", "E0351"],
         ["no member `", "E0352"],
         ["no assignable member `", "E0352"],
@@ -342,6 +346,83 @@ fn mergeFlowTypes(a: Ty, b: Ty) -> Ty? {
         return Ty.Unknown
     }
     none
+}
+
+/// True when the pattern matches every value, so a `match` arm carrying it
+/// always runs. Used by definite assignment: only an arm that always runs
+/// proves a variable is assigned after the `match`.
+fn patternIsCatchAll(p: Pattern) -> bool {
+    match (p) {
+        case Pattern.Wildcard -> true
+        case Pattern.Binding(_, _) -> true
+        case Pattern.Or(parts) -> {
+            // `case 0 | _` matches everything because one alternative does.
+            var any = false
+            for (part in parts) {
+                if (patternIsCatchAll(part)) {
+                    any = true
+                }
+            }
+            any
+        }
+        case _ -> false
+    }
+}
+
+/// True when the statement transfers control away (return, throw, break,
+/// continue), so the statements after it do not run on this path. Definite
+/// assignment uses this to avoid merging in a path that never reaches the
+/// join point.
+fn stmtAlwaysExits(s: Stmt) -> bool {
+    match (s) {
+        case Stmt.Return(_, _) -> true
+        case Stmt.Throw(_, _) -> true
+        case Stmt.Break(_) -> true
+        case Stmt.Continue(_) -> true
+        case Stmt.Expr(e) -> exprAlwaysExits(e)
+        case _ -> false
+    }
+}
+
+/// True when every path through the block leaves before its end.
+fn blockAlwaysExits(b: Block) -> bool {
+    for (s in b.stmts) {
+        if (stmtAlwaysExits(s)) {
+            return true
+        }
+    }
+    if (let some(e) = b.expr) {
+        return exprAlwaysExits(e)
+    }
+    false
+}
+
+/// True when every path through the expression leaves before producing a
+/// value. Only the branch and block shapes can prove that today.
+fn exprAlwaysExits(e: Expr) -> bool {
+    match (e.kind) {
+        case ExprKind.Block(b) -> blockAlwaysExits(b)
+        case ExprKind.Unsafe(b) -> blockAlwaysExits(b)
+        case ExprKind.If(_, thenBlock, elseExpr) -> {
+            if (let some(ee) = elseExpr) {
+                blockAlwaysExits(thenBlock) && exprAlwaysExits(ee)
+            } else {
+                false
+            }
+        }
+        case ExprKind.Match(_, arms) -> {
+            if (len(arms) == 0) {
+                return false
+            }
+            for (arm in arms) {
+                if (!exprAlwaysExits(arm.body)) {
+                    return false
+                }
+            }
+            true
+        }
+        case _ -> false
+    }
 }
 
 fn patternIntroducesBinding(p: Pattern) -> bool {
@@ -535,7 +616,7 @@ fn captureMoved(ck: Checker) -> List<Map<string, MovedBits>> {
     for (s in ck.scopes) {
         var snap = Map<string, MovedBits>()
         for (k in s.keys()) {
-            snap[k] = MovedBits(s[k].moved, s[k].freed)
+            snap[k] = MovedBits(s[k].moved, s[k].freed, s[k].assigned)
         }
         out.push(snap)
     }
@@ -550,12 +631,15 @@ fn setMoved(ck: Checker, state: List<Map<string, MovedBits>>) {
             if (let some(bits) = state[i].get(k)) {
                 scope[k].moved = bits.moved
                 scope[k].freed = bits.freed
+                scope[k].assigned = bits.assigned
             }
         }
         i = i + 1
     }
 }
 
+/// Merge two flow states: a value counts as moved/freed when either path
+/// moves or frees it, and as assigned only when both paths assign it.
 fn unionMoved(ck: Checker, a: List<Map<string, MovedBits>>, b: List<Map<string, MovedBits>>) {
     var i = 0
     while (i < len(a) && i < len(b)) {
@@ -564,13 +648,38 @@ fn unionMoved(ck: Checker, a: List<Map<string, MovedBits>>, b: List<Map<string, 
         for (k in sb.keys()) {
             let bm = sb[k]
             if (let some(am) = sa.get(k)) {
-                let nm = MovedBits(am.moved || bm.moved, am.freed || bm.freed)
+                let nm = MovedBits(am.moved || bm.moved, am.freed || bm.freed, am.assigned && bm.assigned)
                 sa[k] = nm
             } else {
-                sa[k] = MovedBits(bm.moved, bm.freed)
+                sa[k] = MovedBits(bm.moved, bm.freed, bm.assigned)
             }
         }
         i = i + 1
+    }
+}
+
+/// Record that the binding just declared has no initializer: reading it
+/// before an assignment is an error.
+fn markUnassigned(ck: Checker, name: string) {
+    var i = len(ck.scopes) - 1
+    while (i >= 0) {
+        if (let some(l) = ck.scopes[i].get(name)) {
+            l.assigned = false
+            return
+        }
+        i = i - 1
+    }
+}
+
+/// Record a definite assignment to the binding.
+fn markAssigned(ck: Checker, name: string) {
+    var i = len(ck.scopes) - 1
+    while (i >= 0) {
+        if (let some(l) = ck.scopes[i].get(name)) {
+            l.assigned = true
+            return
+        }
+        i = i - 1
     }
 }
 
@@ -669,6 +778,16 @@ fn okTypes(ck: Checker, want: Ty, got: Ty) -> bool {
     // none -> T?
     if (isNone(got) && isOption(want)) {
         return true
+    }
+    // none -> *T: a raw pointer is nullable, and `none` lowers to a null
+    // pointer, so a pointer-typed default or initializer may spell it.
+    match (want) {
+        case Ty.Ptr(_) -> {
+            if (isNone(got)) {
+                return true
+            }
+        }
+        case _ -> {}
     }
     if (isOption(want)) {
         if (isOption(got)) {
@@ -1646,7 +1765,9 @@ fn litTy(ck: Checker, lit: Lit) -> Ty {
 
 fn identTy(ck: Checker, e: Expr, name: string) -> Ty {
     if (let some(l) = lookup(ck, name)) {
-        if (l.freed) {
+        if (!l.assigned) {
+            errNote(ck, e.span, "use of `{name}` before it is assigned", "a binding declared without an initializer must be assigned on every path before it is read")
+        } else if (l.freed) {
             err(ck, e.span, "use of `{name}` after `free()`")
         } else if (l.moved) {
             errNote(ck, e.span, "use of `{name}` after it was moved", "a `#[manualAlloc]` value has a single owner; bind the new name and use that")
@@ -1701,6 +1822,16 @@ fn identTy(ck: Checker, e: Expr, name: string) -> Ty {
                 return Ty.Interface(t.name, tyVars(t.generics))
             }
         }
+    }
+    if (name == "some") {
+        // `some(x)` is pattern syntax. Reaching it in expression position
+        // is a common slip, so name the supported construction forms.
+        errNote(ck,
+            e.span,
+            "`some(x)` is pattern-only syntax, not an expression",
+            "build an option with a typed `let`, for example `let v: int? = 3`, or return it from a function with a `T?` return type",
+        )
+        return Ty.Unknown
     }
     errNote(ck, e.span, "use of undeclared name `{name}`", "names must be declared before use")
     Ty.Unknown
@@ -2182,6 +2313,25 @@ fn checkComparison(ck: Checker, e: Expr, op: BinOp, lt: Ty, rt: Ty) {
     if (eqOnly && tyEq(lt, rt)) {
         return // identity/equality on identical types (enums, containers, ...)
     }
+    if (eqOnly && (lt == Ty.None || rt == Ty.None)) {
+        // `x == none` reads naturally but the language has no option
+        // equality; say what to write instead of a generic operand error.
+        let other = if (lt == Ty.None) { rt } else { lt }
+        if (isOption(other)) {
+            errNote(ck,
+                e.span,
+                "cannot compare an option with `none`",
+                "test it with `value.isNone()`, `if (let none = value)`, or `if (let some(v) = value)`",
+            )
+        } else {
+            errNote(ck,
+                e.span,
+                "cannot compare `" + bareName(other) + "` with `none`",
+                "`none` is only an option value; compare a raw pointer with another pointer, or test the value it points to",
+            )
+        }
+        return
+    }
     if (tyEq(lt, rt)) {
         err(ck, e.span, "operator `" + binOpName(op) + "` is not supported for `" + bareName(lt) + "` operands")
     } else {
@@ -2216,7 +2366,23 @@ fn checkMatchPattern(ck: Checker, p: Pattern, st: Ty, span: Span) {
     }
     match (p) {
         case Pattern.Wildcard -> {}
-        case Pattern.Binding(_, _) -> {}
+        case Pattern.Binding(name, _) -> {
+            // A bare type name in an arm is an attempted type pattern: the
+            // pattern binds the whole value under that name, so a union arm
+            // written `case Dog ->` takes every value. Reject it and point at
+            // the narrowing operators instead of accepting a silent catch-all.
+            var isTypeName = ck.resolved.types.has(name)
+            if (let some(_t) = primitive(name)) {
+                isTypeName = true
+            }
+            if (isTypeName) {
+                errNote(ck,
+                    span,
+                    "`{name}` is a type name, so `case {name} ->` would bind every value instead of testing its type",
+                    "type patterns are not supported; narrow with `is` and `as`/`as?`, or bind under a different name",
+                )
+            }
+        }
         case Pattern.Tuple(parts) -> {
             match (st) {
                 case Ty.Tuple(tys) -> {

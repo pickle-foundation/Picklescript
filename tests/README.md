@@ -29,12 +29,17 @@ pklc test
 A directory runs its `*_test.pkl` files. A file named on the command line runs
 even when its name does not match.
 
-The harness cache lives under `.pickle/test` and is named after the test file's
-basename, so do not run two files with the same basename at the same time.
-`pklc clean` removes the cache.
+The harness cache lives under `.pickle/test`. Each entry is named after the
+test file's basename plus a hash of its full path, so files with the same
+basename in different directories do not collide. `pklc clean` removes the
+cache.
 
 Tests use `expect(value).toBe(expected)`, `expect(value).toExist()` and
 `assert(condition, "message")` from the bundled prelude.
+
+`tests/pickle/process_test.pkl` drives `cmd.exe` and `findstr`, and `run_spawn`
+is not ported on Linux, so that file is Windows-only. Skip it when running the
+pickle lane on another host.
 
 ## Platform fixtures
 

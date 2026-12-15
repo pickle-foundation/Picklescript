@@ -5,6 +5,56 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Float literals accept `_` digit separators: `1_000.25` is 1000.25. Before,
+  a literal with a separator produced 0.
+- An explicit `-> ()` return type is an ordinary unit function. A bare
+  `return`, a `return` of a unit call, and calling a unit function all lower
+  and run, including when the call is inlined.
+- `none` is accepted as a default argument or initializer for a `*T`
+  parameter. Before, a pointer parameter with a `none` default reported a
+  spurious `*int` mismatch.
+- Reading a local declared without an initializer before every path assigns
+  it is now a check error, E0356. The analysis follows `if`/`else`, `match`
+  arms without a guard, `try`, and loops. An assignment inside a loop body is
+  not definite, and a `match` proves one only when an arm without a guard
+  matches every value.
+- A local declared with a scalar annotation and no initializer, such as
+  `var x: int`, keeps its scalar representation. Before, the slot was typed
+  as a boxed pointer and `str(x)` printed the box address instead of the
+  assigned value.
+- A `match` arm that names a type, such as `case Dog ->` on a union, is
+  rejected with E0364 and a pointer to `is` and `as`/`as?`. Before, the arm
+  bound every value, so the first such arm always won.
+- Rest parameters are rejected at parse time with
+  `rest parameters (...) are not supported yet` instead of failing in the
+  emitter.
+- A struct `constructor` or `init` block is rejected at check time with
+  `structs do not support constructors` or ``structs do not support `init`
+  blocks``. Before, codegen reported `no inferred type available for this
+  expression`.
+- `x == none` is reported as a comparison with `none` plus the supported
+  option tests, a raw pointer gets its own wording, and `some(x)` in
+  expression position is reported as pattern-only syntax plus the typed `let`
+  form.
+- `pklc test` names the harness path when a harness cannot be spawned or
+  reaped. The harness cache key includes a hash of the full test path, so two
+  test files with the same basename no longer share an entry.
+- `pklc jar` writes the same UTF-8 bytes when standard output is redirected,
+  a pipe, or a file under a different console code page. The limitation row
+  is removed.
+
+### Changed
+
+- `documentation/language/limitations.md` drops the rows fixed in this
+  release and records the remaining behavior, including that `run_spawn` is
+  not ported on Linux, where `run_cmd` remains the supported capture path.
+- `tests/README.md` notes that the process test drives `cmd.exe` and is
+  Windows-only.
+
 ## [0.3.1] - 2026-12-14
 
 ### Added
