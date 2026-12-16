@@ -335,11 +335,6 @@ fn checkExportAttribute(ck: Checker, item: Item, f: FnDecl, a: Attribute, itemId
     if (f.isAsync) {
         err(ck, a.span, "`#[export]` functions cannot be async")
     }
-    for (p in f.params) {
-        if (p.rest) {
-            err(ck, p.span, "`#[export]` functions cannot take a rest parameter")
-        }
-    }
     var j = 0
     while (j < itemIdx) {
         let prev = ck.prog.items[j]
@@ -470,9 +465,6 @@ fn checkExternAttribute(ck: Checker, item: Item, f: FnDecl, a: Attribute, itemId
     // A body is rejected once, by `checkFnSignatureBodies`, which every
     // function declaration passes through.
     for (p in f.params) {
-        if (p.rest) {
-            err(ck, p.span, "`#[extern]` functions cannot take a rest parameter")
-        }
         if (let some(_) = p.default) {
             err(ck, p.span, "`#[extern]` parameters cannot have default values")
         }
@@ -1023,6 +1015,14 @@ fn checkStmtInner(ck: Checker, s: Stmt) -> Ty {
                 )
             }
             bindPattern(ck, pattern, finalTy, mutable, span)
+            if (isNoneExpr(init)) {
+                // `var x: T` leaves the slot uninitialized until an
+                // assignment on every path reaches it.
+                match (pattern) {
+                    case Pattern.Binding(name, _) -> markUnassigned(ck, name)
+                    case _ -> {}
+                }
+            }
             if (manual) {
                 match (pattern) {
                     case Pattern.Binding(name, _) -> markManual(ck, name)
@@ -1082,7 +1082,9 @@ fn checkStmtInner(ck: Checker, s: Stmt) -> Ty {
                 }
             }
             if (ck.retTy == Ty.Empty) {
-                if (!isNoneExpr(value)) {
+                // `return ()` and `return unitFn()` are unit-valued, so they
+                // match an explicit `-> ()`; only a real value is an error.
+                if (!isNoneExpr(value) && vt != Ty.Empty) {
                     errNote(ck,
                         span,
                         "cannot return a value from a function with no return type",
@@ -1108,16 +1110,26 @@ fn checkStmtInner(ck: Checker, s: Stmt) -> Ty {
         }
         case Stmt.While(cond, body, _span) -> {
             checkBoolCond(ck, cond)
+            let entry = captureMoved(ck)
             ck.loopDepth = ck.loopDepth + 1
             checkBlock(ck, body)
             ck.loopDepth = ck.loopDepth - 1
+            // The body may run zero times, so an assignment inside it is not
+            // definite after the loop.
+            let after = captureMoved(ck)
+            unionMoved(ck, after, entry)
+            setMoved(ck, after)
             Ty.Empty
         }
         case Stmt.For(header, body, _span) -> {
             checkForHeader(ck, header)
+            let entry = captureMoved(ck)
             ck.loopDepth = ck.loopDepth + 1
             checkBlock(ck, body)
             ck.loopDepth = ck.loopDepth - 1
+            let after = captureMoved(ck)
+            unionMoved(ck, after, entry)
+            setMoved(ck, after)
             Ty.Empty
         }
         case Stmt.Try(body, binder, handler, fin, _span) -> {
@@ -1142,10 +1154,20 @@ fn checkStmtInner(ck: Checker, s: Stmt) -> Ty {
 }
 
 fn checkTry(ck: Checker, body: Block, binder: string?, handler: Block?, fin: Block?) {
+    // A throw can leave the body at any point, so the handler starts from the
+    // state that holds on entry, merged with the body exit (the throw may sit
+    // after a move). Afterwards an assignment counts only when the normal
+    // body exit and the handler agree on it; a branch that always leaves
+    // reaches no join.
+    let entry = captureMoved(ck)
     checkBlock(ck, body)
-    var hasHandler = false
+    let afterBody = captureMoved(ck)
+    setMoved(ck, afterBody)
+    var mergeState = afterBody
     if (let some(h) = handler) {
-        hasHandler = true
+        var handlerEntry = captureMoved(ck)
+        unionMoved(ck, handlerEntry, entry)
+        setMoved(ck, handlerEntry)
         if (let some(name) = binder) {
             pushScope(ck)
             declare(ck, name, Ty.String, false)
@@ -1154,10 +1176,25 @@ fn checkTry(ck: Checker, body: Block, binder: string?, handler: Block?, fin: Blo
         } else {
             checkBlock(ck, h)
         }
+        let afterHandler = captureMoved(ck)
+        if (blockAlwaysExits(h)) {
+            // The handler never reaches the join, so the body state stands.
+            setMoved(ck, afterBody)
+        } else if (blockAlwaysExits(body)) {
+            mergeState = afterHandler
+        } else {
+            unionMoved(ck, afterBody, afterHandler)
+            mergeState = afterBody
+        }
+        setMoved(ck, mergeState)
     }
     if (let some(f) = fin) {
         checkBlock(ck, f)
+        // `finally` runs on every path that reaches the join, so its
+        // assignments apply after the statement.
+        mergeState = captureMoved(ck)
     }
+    setMoved(ck, mergeState)
 }
 
 fn checkBoolCond(ck: Checker, e: Expr) {
@@ -1397,6 +1434,20 @@ fn checkStructBodies(ck: Checker, s: StructDecl) {
                 }
                 case ClassMember.Method(md) -> checkMethodBody(ck, md, table)
                 case ClassMember.Property(p) -> checkPropertyBodies(ck, p, table.generics)
+                case ClassMember.Constructor(cd) -> {
+                    errNote(ck,
+                        cd.span,
+                        "structs do not support constructors",
+                        "create the value with a struct literal and set the fields, or write a factory function",
+                    )
+                }
+                case ClassMember.Init(b) -> {
+                    errNote(ck,
+                        b.span,
+                        "structs do not support `init` blocks",
+                        "set the fields in a struct literal, or write a factory function",
+                    )
+                }
                 case _ -> {}
             }
         }
@@ -1844,7 +1895,7 @@ fn checkExprImpl(ck: Checker, e: Expr) -> Ty {
             let _ = checkExpr(ck, end)
             Ty.Range(st)
         }
-        case ExprKind.Assign(target, _op, value) -> checkAssign(ck, e, target, value)
+        case ExprKind.Assign(target, op, value) -> checkAssign(ck, e, target, op, value)
         case ExprKind.Lambda(params, returnTy, isAsync, body) -> {
             let t = checkLambda(ck, e, params, returnTy, isAsync, body)
             t
@@ -4154,12 +4205,17 @@ fn assignTargetHint(ck: Checker, target: Expr) -> Ty {
     }
 }
 
-fn checkAssign(ck: Checker, e: Expr, target: Expr, value: Expr) -> Ty {
+fn checkAssign(ck: Checker, e: Expr, target: Expr, op: AssignOp, value: Expr) -> Ty {
     let vt = checkExprExpecting(ck, value, assignTargetHint(ck, target))
     let movedFrom = manualMoveSource(ck, value)
     let movedField = ownedFieldName(ck, value)
     match (target.kind) {
         case ExprKind.Ident(name) -> {
+            if (op != AssignOp.Assign) {
+                // `x += 1` reads the old value before it stores, so the same
+                // definite-assignment and move guards apply to the target.
+                let _ = identTy(ck, target, name)
+            }
             // Lexical scope wins: a fn-local (or parameter) shadows
             // session-wide globals by name, matching both identTy (reads)
             // and the emitter (writes). `resolved.globals` spans every
@@ -4178,6 +4234,7 @@ fn checkAssign(ck: Checker, e: Expr, target: Expr, value: Expr) -> Ty {
                     errNote(ck, target.span, "cannot assign `#[manualAlloc]` field `{fname}` to managed binding `{name}`", "the field keeps ownership; use the value through the field")
                 }
                 checkAssignable(ck, l.ty, adoptEmptyList(ck, value, l.ty, vt), target.span, "assignment")
+                markAssigned(ck, name)
                 return Ty.Empty
             }
             // A top-level `var` is assignable by name from anywhere in the
@@ -5398,7 +5455,16 @@ fn checkIf(ck: Checker, e: Expr, cond: IfCond, thenBlock: Block, elseExpr: Expr?
         setMoved(ck, before)
         let et = checkExprExpecting(ck, elseE, want)
         let afterElse = captureMoved(ck)
-        unionMoved(ck, after, afterElse)
+        if (blockAlwaysExits(thenBlock)) {
+            // The then path never reaches the join, so only the else state
+            // describes the code after the `if`.
+            setMoved(ck, afterElse)
+        } else if (exprAlwaysExits(elseE)) {
+            setMoved(ck, after)
+        } else {
+            unionMoved(ck, after, afterElse)
+            setMoved(ck, after)
+        }
         var resultTy = tt
         if (tt != Ty.Empty && et != Ty.Empty) {
             if (let some(merged) = mergeFlowTypes(tt, et)) {
@@ -5407,13 +5473,20 @@ fn checkIf(ck: Checker, e: Expr, cond: IfCond, thenBlock: Block, elseExpr: Expr?
                 errNote(ck, elseE.span, "`if` branches have mismatched types: `{bareName(tt)}` and `{bareName(et)}`", "both branches of an if-expression must produce the same type")
             }
         }
-        setMoved(ck, after)
         if (drops) {
             return Ty.Empty
         }
         resultTy
     } else {
-        setMoved(ck, after)
+        // Without an `else` the then-block may not run. A then-block that
+        // always leaves reaches no join at all, so the entry state stands;
+        // otherwise only an assignment that holds on both paths survives.
+        if (blockAlwaysExits(thenBlock)) {
+            setMoved(ck, before)
+        } else {
+            unionMoved(ck, after, before)
+            setMoved(ck, after)
+        }
         Ty.Empty
     }
 }
@@ -5434,10 +5507,14 @@ fn checkMatch(ck: Checker, e: Expr, scrutinee: Expr, arms: List<MatchArm>, want:
         let bt = checkExprExpecting(ck, arm.body, want)
         popScope(ck)
         let afterArm = captureMoved(ck)
-        if (let some(acc) = merged) {
-            unionMoved(ck, acc, afterArm)
-        } else {
-            merged = afterArm
+        // An arm that always leaves reaches no join, so it does not vote on
+        // the state after the `match`.
+        if (!exprAlwaysExits(arm.body)) {
+            if (let some(acc) = merged) {
+                unionMoved(ck, acc, afterArm)
+            } else {
+                merged = afterArm
+            }
         }
         if (result == Ty.Empty) {
             result = bt
@@ -5450,6 +5527,19 @@ fn checkMatch(ck: Checker, e: Expr, scrutinee: Expr, arms: List<MatchArm>, want:
         }
     }
     if (let some(acc) = merged) {
+        // A `match` proves an assignment only when some arm always runs;
+        // otherwise the unmatched path keeps the entry state.
+        var catchAll = false
+        for (arm in arms) {
+            if (arm.guard.isNone()) {
+                if (patternIsCatchAll(arm.pattern)) {
+                    catchAll = true
+                }
+            }
+        }
+        if (!catchAll) {
+            unionMoved(ck, acc, before)
+        }
         setMoved(ck, acc)
     }
     let _ = e.span

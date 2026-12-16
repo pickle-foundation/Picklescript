@@ -115,7 +115,7 @@ Modules that only declare functions export those functions.
 | `std.net` | Blocking TCP and UDP sockets, addresses, DNS, timeouts, and polling. |
 | `std.net.http` | HTTP/1.1 client and server. |
 | `std.net.websocket` | RFC 6455 WebSocket client and server. |
-| `std.tls` | TLS connections through the operating system provider. |
+| `std.tls` | TLS connections. Windows uses the OS provider (Schannel); Linux uses the system `openssl` command line tool. |
 | `std.crypto` | SHA-1, SHA-256, HMAC-SHA256, constant-time comparison, and OS randomness. |
 
 ## Tooling
