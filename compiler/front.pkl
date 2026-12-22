@@ -8,6 +8,7 @@ import { parse } from compiler.syntax.parsercore
 import { ResolvedProgram, Resolver } from compiler.semantic.resolvebag
 import { checkProgram } from compiler.semantic.checkcore
 import { resolve } from compiler.semantic.resolvecore
+import { activeStdlibImage, decodeStdlibModule, stdlibImageActive } from compiler.support.stdlibimage
 
 /// The backend variant this build resolves platform modules for.
 ///
@@ -184,6 +185,8 @@ class Workspace {
 enum ModuleLoc {
     File(path: string)
     Package(path: string)
+    EmbeddedFile(rel: string)
+    EmbeddedPackage(rel: string)
 }
 
 enum ItemTarget {
@@ -480,7 +483,13 @@ class Loader {
             match (l) {
                 case ModuleLoc.File(f) -> { return this.loadFile(f, ImportedAs(segments, span)) }
                 case ModuleLoc.Package(d) -> { return this.loadPackage(d, ImportedAs(segments, span)) }
+                case ModuleLoc.EmbeddedFile(rel) -> { return this.loadEmbeddedFile(rel, ImportedAs(segments, span)) }
+                case ModuleLoc.EmbeddedPackage(rel) -> { return this.loadEmbeddedPackage(rel, ImportedAs(segments, span)) }
             }
+        }
+        if (stdlibImageActive() && len(segments) > 0 && (segments[0] == "runtime" || segments[0] == "std")) {
+            this.diags.emit(Diagnostic.errorAt(span, "module `" + renderPath(segments) + "` is not in the embedded stdlib image").withCode("E0206").note("the compiler ships a fixed stdlib image; set PKL_STDLIB_SOURCE=1 and keep a source checkout to build against source modules"))
+            return none
         }
         var note = "searched up the importing file's directory tree, then `<cwd>/src/`"
         if (let some(dir) = this.workspace.crates.get(segments[0])) {
@@ -538,6 +547,56 @@ class Loader {
         none
     }
 
+    fn loadEmbeddedFile(relPath: string, importedAs: ImportedAs?) -> int? {
+        if (this.loaded.has(relPath)) {
+            return this.loaded[relPath]
+        }
+        let img = match (activeStdlibImage()) {
+            case some(i) -> i
+            case none -> {
+                return none
+            }
+        }
+        let base = this.nextSource * SOURCE_STRIDE
+        this.nextSource = this.nextSource + 1
+        let decoded = decodeStdlibModule(img, relPath, base)
+        if (let some(pp) = decoded.program) {
+            this.diags.addLineSource(base, relPath, decoded.lineStarts, decoded.sourceLength)
+            var declared: List<string>? = none
+            if (let some(md) = pp.modDecl) {
+                declared = md.path
+            }
+            if (let some(dp) = declared) {
+                if (let some(ia) = importedAs) {
+                    if (!eqStrs(dp, ia.path)) {
+                        this.diags.emit(Diagnostic.errorAt(ia.span, "file `" + relPath + "` declares module `" + renderPath(dp) + "`, not `" + renderPath(ia.path) + "`").withCode("E0208"))
+                    }
+                }
+            }
+            var modulePath = List<string>()
+            if (let some(d) = declared) {
+                modulePath = copyStrs(d)
+            } else if (let some(ia) = importedAs) {
+                modulePath = copyStrs(ia.path)
+            }
+            if (len(modulePath) > 0 && modulePath[0] == "runtime") {
+                this.diags.markRuntimeSource(base)
+            }
+            var exports = List<string>()
+            for (item in pp.items) {
+                exports.push(topLevelName(item))
+            }
+            let idx = len(this.files)
+            this.files.push(ModuleFile(relPath, modulePath, exports, false, List<PubNs>(), List<PubItem>(), pp.imports, pp, emptyFileImports()))
+            this.loaded[relPath] = idx
+            this.processImports(idx)
+            this.finishExports(idx)
+            return idx
+        }
+        this.diags.emit(Diagnostic.error("embedded stdlib image error: " + decoded.error))
+        none
+    }
+
     fn loadPackage(dir: string, importedAs: ImportedAs?) -> int? {
         var segments = List<string>()
         var ispan: Span? = none
@@ -570,6 +629,60 @@ class Loader {
         let emptyProg = Program(none, List<ImportDecl>(), List<Item>(), false)
         this.files.push(ModuleFile(dir, segments, exports, true, List<PubNs>(), List<PubItem>(), List<ImportDecl>(), emptyProg, emptyFileImports()))
         this.loaded[dir] = idx
+        var fi = emptyFileImports()
+        if (len(segments) > 0) {
+            let ownProvider = renderPath(segments)
+            for (name in exports) {
+                var provs = List<string>()
+                if (let some(existing) = fi.bindings.get(name)) {
+                    provs = existing
+                }
+                provs.push(ownProvider)
+                fi.bindings[name] = provs
+            }
+            fi.ownModule = ownProvider
+        }
+        this.files[idx].fi = fi
+        idx
+    }
+
+    fn loadEmbeddedPackage(dirRel: string, importedAs: ImportedAs?) -> int? {
+        if (this.loaded.has(dirRel)) {
+            return this.loaded[dirRel]
+        }
+        let img = match (activeStdlibImage()) {
+            case some(i) -> i
+            case none -> {
+                return none
+            }
+        }
+        var segments = List<string>()
+        var ispan: Span? = none
+        if (let some(ia) = importedAs) {
+            segments = copyStrs(ia.path)
+            ispan = ia.span
+        }
+        var exports = List<string>()
+        for (p in img.packageChildren(dirRel)) {
+            let stem = pathStem(p)
+            let mpath = copyStrs(segments)
+            mpath.push(stem)
+            var iana: ImportedAs? = none
+            if (let some(s) = ispan) {
+                iana = ImportedAs(mpath, s)
+            }
+            if (let some(idx) = this.loadEmbeddedFile(p, iana)) {
+                for (n in this.files[idx].exports) {
+                    if (!listHasStr(exports, n)) {
+                        exports.push(n)
+                    }
+                }
+            }
+        }
+        let idx = len(this.files)
+        let emptyProg = Program(none, List<ImportDecl>(), List<Item>(), false)
+        this.files.push(ModuleFile(dirRel, segments, exports, true, List<PubNs>(), List<PubItem>(), List<ImportDecl>(), emptyProg, emptyFileImports()))
+        this.loaded[dirRel] = idx
         var fi = emptyFileImports()
         if (len(segments) > 0) {
             let ownProvider = renderPath(segments)
@@ -630,26 +743,16 @@ class Loader {
                 match (l) {
                     case ModuleLoc.File(f) -> {
                         if (let some(idx) = this.loadFile(f, ImportedAs(segs, item.span))) {
-                            if (remLen == 1) {
-                                let name = item.path[t]
-                                if (!listHasStr(this.files[idx].exports, name)) {
-                                    this.diags.emit(Diagnostic.errorAt(item.span, "`" + name + "` is not exported by module `" + renderPath(segs) + "`").withCode("E0207"))
-                                    return none
-                                }
-                                var local = name
-                                if (let some(al) = item.alias) {
-                                    local = al
-                                }
-                                return ItemTarget.Symbol(idx, name, local)
-                            }
-                            var local2 = item.path[len(item.path) - 1]
-                            if (let some(al2) = item.alias) {
-                                local2 = al2
-                            }
-                            return ItemTarget.ModuleFile(idx, local2)
+                            return this.itemTargetFrom(idx, segs, item, t, remLen)
+                        }
+                    }
+                    case ModuleLoc.EmbeddedFile(rel) -> {
+                        if (let some(idx) = this.loadEmbeddedFile(rel, ImportedAs(segs, item.span))) {
+                            return this.itemTargetFrom(idx, segs, item, t, remLen)
                         }
                     }
                     case ModuleLoc.Package(_) -> {}
+                    case ModuleLoc.EmbeddedPackage(_) -> {}
                 }
             }
             t = t - 1
@@ -676,6 +779,26 @@ class Loader {
         none
     }
 
+    fn itemTargetFrom(idx: int, segs: List<string>, item: ImportItem, t: int, remLen: int) -> ItemTarget? {
+        if (remLen == 1) {
+            let name = item.path[t]
+            if (!listHasStr(this.files[idx].exports, name)) {
+                this.diags.emit(Diagnostic.errorAt(item.span, "`" + name + "` is not exported by module `" + renderPath(segs) + "`").withCode("E0207"))
+                return none
+            }
+            var local = name
+            if (let some(al) = item.alias) {
+                local = al
+            }
+            return ItemTarget.Symbol(idx, name, local)
+        }
+        var local2 = item.path[len(item.path) - 1]
+        if (let some(al2) = item.alias) {
+            local2 = al2
+        }
+        ItemTarget.ModuleFile(idx, local2)
+    }
+
     fn loadedFor(importer: string, segments: List<string>) -> int? {
         var loc = this.resolveModuleLoc(importer, segments)
         if (let some(l) = loc) {
@@ -686,6 +809,16 @@ class Loader {
                     none
                 }
                 case ModuleLoc.Package(d) -> if (let some(i) = this.loaded.get(d)) {
+                    i
+                } else {
+                    none
+                }
+                case ModuleLoc.EmbeddedFile(rel) -> if (let some(i) = this.loaded.get(rel)) {
+                    i
+                } else {
+                    none
+                }
+                case ModuleLoc.EmbeddedPackage(rel) -> if (let some(i) = this.loaded.get(rel)) {
                     i
                 } else {
                     none
@@ -708,9 +841,48 @@ class Loader {
         }
     }
 
+    fn imageModuleLoc(segments: List<string>) -> ModuleLoc? {
+        let img = match (activeStdlibImage()) {
+            case some(i) -> i
+            case none -> {
+                return none
+            }
+        }
+        var relBase = "runtime"
+        if (segments[0] == "std") {
+            relBase = "stdlib"
+        }
+        var i = 1
+        while (i < len(segments)) {
+            relBase = relBase + "/" + segments[i]
+            i = i + 1
+        }
+        if (buildArch != "") {
+            let candidate = relBase + "_" + buildPlatform + "_" + buildArch + ".pkl"
+            if (img.hasModule(candidate)) {
+                return ModuleLoc.EmbeddedFile(candidate)
+            }
+        }
+        let platformFile = relBase + "_" + buildPlatform + ".pkl"
+        if (img.hasModule(platformFile)) {
+            return ModuleLoc.EmbeddedFile(platformFile)
+        }
+        let plainFile = relBase + ".pkl"
+        if (img.hasModule(plainFile)) {
+            return ModuleLoc.EmbeddedFile(plainFile)
+        }
+        if (img.hasPackage(relBase)) {
+            return ModuleLoc.EmbeddedPackage(relBase)
+        }
+        none
+    }
+
     fn resolveModuleLoc(importer: string, segments: List<string>) -> ModuleLoc? {
         if (len(segments) == 0) {
             return none
+        }
+        if (stdlibImageActive() && (segments[0] == "runtime" || segments[0] == "std")) {
+            return this.imageModuleLoc(segments)
         }
         let rel = joinPathParts(segments)
         if (let some(crateDir) = this.workspace.crates.get(segments[0])) {

@@ -116,7 +116,7 @@ For an import such as `import { double } from util`, the compiler searches:
 
 A dotted path such as `models.user` becomes `models/user.pkl`. A file that declares `module models.user` must be imported as `models.user`; a mismatch is a compile error.
 
-`std.*` names are resolved from the compiler's bundled standard library. User modules cannot shadow `std`, `compiler`, `cli`, or `runtime`.
+`std.*` names are resolved from the compiler's embedded standard library image in a release build, or from the checkout's `stdlib/` in a source build. User modules cannot shadow `std`, `compiler`, `cli`, or `runtime`.
 
 ## Package projects
 

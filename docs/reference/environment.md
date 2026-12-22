@@ -49,6 +49,8 @@ These switches exist to bisect a suspected compiler bug. They are not a stable i
 | `PKL_VERIFY_MIR` | MIR verification. `0` skips the verifier; any other value verifies. | enabled |
 | `PKL_INTRINSIC_<NAME>` | The named intrinsic expansion. | enabled |
 
+`PKL_STDLIB_SOURCE=1` is different from the bisection switches: it makes a release compiler ignore its embedded stdlib image and resolve `runtime.*` and `std.*` from source files. Use it from a source checkout when working on the runtime or standard library. Without a source checkout, a build that needs an embedded module fails with the missing module diagnostic instead of extracting anything.
+
 `PKL_X64_PIN_LIMIT` takes a nonnegative decimal count and caps how many hot
 slots the x86-64 backend keeps in callee-saved registers. The default is 3.
 `0` disables slot pins, and a value at or above the number of callee-saved
@@ -83,7 +85,7 @@ Disabling an intrinsic changes generated code but not program output. Compare tw
 
 ## Files and caches
 
-The CLI locates its test harness cache and package cache through the usual platform variables: `XDG_CACHE_HOME`, then `HOME`, then `TMPDIR` on POSIX, and the Windows profile and temp directories on Windows. Setting `TMPDIR` to a fast local disk can speed up repeated `pklc test` runs.
+The CLI locates its test harness cache and package cache through the usual platform variables: `XDG_CACHE_HOME`, then `HOME`, then `TMPDIR` on POSIX, and the Windows profile and temp directories on Windows. Setting `TMPDIR` to a fast local disk can speed up repeated `pklc test` runs. A release compiler reads its embedded stdlib image from the executable and does not extract runtime or standard library files to a cache directory.
 
 ## See also
 

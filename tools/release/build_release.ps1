@@ -1,7 +1,7 @@
 # tools/release/build_release.ps1 - assemble the release archives.
 #
 # One command builds every host compiler from the gate compiler, appends the
-# embedded source bundle, writes the release tree, signs its manifest and packs
+# embedded stdlib image, writes the release tree, signs its manifest and packs
 # a deterministic zip:
 #
 #   pklc-<version>-windows-x64.zip
@@ -21,8 +21,8 @@
 #   # unsigned local dry run, Windows host only
 #   tools\release\build_release.ps1 -Compiler dist\pklc.exe -SkipCross
 #
-# The gate compiler must be built from the pinned seed and the source bundle
-# constant in cli\pklc.pkl must match runtime/ and stdlib/.
+# The gate compiler must be built from the pinned seed. One stdlib image built
+# from runtime/ and stdlib/ is appended to every host compiler.
 # When SOURCE_DATE_EPOCH is absent the commit time is used, so two clean builds
 # of the same commit pack the same zip hashes.
 
@@ -62,13 +62,6 @@ if ($LASTEXITCODE -ne 0 -or -not $commit) { Fail "not a git checkout" }
 $dirty = @(& git status --porcelain --untracked-files=no 2>$null | Where-Object { $_ -ne "" }).Count -gt 0
 if ($dirty -and -not $AllowDirty -and $SignKey) { Fail "tracked files are modified; commit them or pass -AllowDirty" }
 
-# The embedded bundle is what makes a single executable self-contained. A
-# stale constant would ship a source blob the driver refuses to extract.
-& powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -CheckSource "cli\pklc.pkl"
-if ($LASTEXITCODE -ne 0) { Fail "the source bundle constants are stale (run pklc_bundle.ps1 -UpdateSource cli\pklc.pkl and commit)" }
-$bundleHash = (& powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" | Select-Object -Last 1)
-if ($LASTEXITCODE -ne 0) { Fail "cannot compute the source bundle hash" }
-
 # A stable epoch makes PROVENANCE.txt and the zip timestamps reproducible. The
 # commit time is the natural default for a release tree.
 if (-not $env:SOURCE_DATE_EPOCH) {
@@ -78,6 +71,12 @@ if (-not $env:SOURCE_DATE_EPOCH) {
 
 $outFull = [System.IO.Path]::GetFullPath($OutDir)
 New-Item -ItemType Directory -Force -Path $outFull | Out-Null
+
+# One stdlib image serves all four targets: lowering happens per build.
+$imagePath = Join-Path $outFull ("stdlib-" + $Version + ".img")
+$imageLog = & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode build -Compiler $compilerFull -Out $imagePath 2>&1
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $imagePath)) { Fail ("stdlib image build failed: " + (($imageLog | Out-String).Trim())) }
+$imageHash = (Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 $targets = @(
     [pscustomobject]@{ Name = "windows-x64"; Tree = "windows-x64"; Target = "win"; Exe = "pklc.exe"; Cross = $false; Label = "Windows x64"; Evidence = "native" }
@@ -97,8 +96,8 @@ foreach ($t in $targets) {
     $artifact = Join-Path $tree $t.Exe
 
     if ($t.Name -eq "windows-x64") {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -Mode append -Exe $compilerFull -Out $artifact | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $artifact)) { Fail "Windows bundle append failed" }
+        & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode append -Image $imagePath -Exe $compilerFull -Out $artifact | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $artifact)) { Fail "Windows image append failed" }
     } else {
         $raw = Join-Path $outFull ("raw-" + $t.Name)
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $raw) | Out-Null
@@ -109,13 +108,13 @@ foreach ($t in $targets) {
         if ($bytes.Length -lt 20 -or $bytes[0] -ne 0x7f -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4c -or $bytes[3] -ne 0x46) {
             Fail "$($t.Label) did not produce an ELF image"
         }
-        & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -Mode append -Exe $raw -Out $artifact | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $artifact)) { Fail "$($t.Label) bundle append failed" }
+        & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode append -Image $imagePath -Exe $raw -Out $artifact | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $artifact)) { Fail "$($t.Label) image append failed" }
         Remove-Item -LiteralPath $raw -Force -ErrorAction SilentlyContinue
     }
 
-    & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -Mode verify -Exe $artifact | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail "$($t.Label) bundle footer verification failed" }
+    & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode verify -Image $imagePath -Exe $artifact | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "$($t.Label) image footer verification failed" }
 
     Copy-Item -LiteralPath "README.md" -Destination $tree
     Copy-Item -LiteralPath "CHANGELOG.md" -Destination $tree
@@ -126,7 +125,7 @@ foreach ($t in $targets) {
         "PickleScript $Version for $($t.Label)",
         "",
         "commit: $commit",
-        "bundle-sha256: $bundleHash",
+        "stdlib-image-sha256: $imageHash",
         "target: $($t.Target)",
         "evidence: $($t.Evidence)",
         "",
@@ -141,7 +140,7 @@ foreach ($t in $targets) {
     )
     [System.IO.File]::WriteAllLines((Join-Path $tree "RELEASE.txt"), $releaseText, (New-Object System.Text.UTF8Encoding($false)))
 
-    $manifestArgs = @("-Dir", $tree)
+    $manifestArgs = @("-Dir", $tree, "-ImageHash", $imageHash)
     if ($SignKey) {
         $manifestArgs += @("-Strict", "-SignKey", $SignKey)
         if ($AllowDirty) { $manifestArgs += "-AllowDirty" }
@@ -166,7 +165,7 @@ if ($built.Count -eq 0) { Fail "no targets were built" }
 Write-Output ""
 Write-Output "PickleScript $Version release archives"
 Write-Output "commit: $commit (dirty=$dirty)"
-Write-Output "bundle-sha256: $bundleHash"
+Write-Output "stdlib-image-sha256: $imageHash"
 foreach ($b in $built) {
     if ($b.Zip) {
         Write-Output ("{0}  {1} bytes  {2}" -f $b.Sha256, $b.Size, $b.Zip)

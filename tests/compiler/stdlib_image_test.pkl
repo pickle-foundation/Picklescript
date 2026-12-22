@@ -1,0 +1,212 @@
+module compiler.stdlib_image_test
+
+import { VERSION, STDLIB_ABI_VERSION } from compiler.version
+import { buildStdlibImage, buildStdlibImageEx, loadStdlibImageBytes, decodeStdlibModule, imageHashHexOf, IMAGE_FORMAT_VERSION, clearActiveStdlibImage, setActiveStdlibImage } from compiler.support.stdlibimage
+import { frontend, setBuildPlatform, setBuildArch } from compiler.front
+import { DiagnosticSink } from compiler.support.diag
+import { ensureDir } from compiler.support.cache
+
+fn scratch(name: string) -> string {
+    let dir = "target/pickle-test-image/" + name
+    ensureDir(dir)
+    dir
+}
+
+fn sourceTree(name: string) -> string {
+    let root = scratch(name)
+    ensureDir(root + "/runtime")
+    ensureDir(root + "/stdlib")
+    write_file(root + "/runtime/probe.pkl", "module runtime.probe\n\npublic fn answer() -> int \{\n    42\n\}\n")
+    write_file(root + "/stdlib/probe.pkl", "module std.probe\n\nimport \{ answer \} from runtime.probe\n\npublic fn value() -> int \{\n    answer()\n\}\n")
+    root
+}
+
+fn copyBytes(data: List<byte>) -> List<byte> {
+    var out = List<byte>()
+    for (b in data) {
+        out.push(b)
+    }
+    out
+}
+
+fn patchByte(data: List<byte>, index: int, value: int) -> List<byte> {
+    var out = copyBytes(data)
+    out[index] = value as byte
+    out
+}
+
+fn u32At(data: List<byte>, off: int) -> int {
+    (data[off] as int) + (data[off + 1] as int) * 256 + (data[off + 2] as int) * 65536 + (data[off + 3] as int) * 16777216
+}
+
+test fn builds_loads_and_decodes_a_small_image() {
+    let root = sourceTree("roundtrip")
+    let build = buildStdlibImage(root)
+    expect(build.error).toBe("")
+    expect(build.moduleCount).toBe(2)
+    let parsed = loadStdlibImageBytes(build.data, build.hashHex)
+    match (parsed.image) {
+        case some(img) -> {
+            expect(img.formatVersion).toBe(IMAGE_FORMAT_VERSION)
+            expect(img.stdlibAbi).toBe(STDLIB_ABI_VERSION)
+            expect(img.minCompiler).toBe(VERSION)
+            expect(img.maxCompiler).toBe(VERSION)
+            expect(img.hasModule("runtime/probe.pkl")).toBe(true)
+            expect(img.hasModule("stdlib/probe.pkl")).toBe(true)
+            expect(img.hasPackage("runtime")).toBe(true)
+            expect(len(img.packageChildren("runtime"))).toBe(1)
+            let base = 7000000000
+            let decoded = decodeStdlibModule(img, "runtime/probe.pkl", base)
+            expect(decoded.error).toBe("")
+            match (decoded.program) {
+                case some(prog) -> {
+                    expect(len(prog.items)).toBe(1)
+                    expect(prog.items[0].span.start >= base).toBe(true)
+                }
+                case none -> assert(false, "runtime module did not decode")
+            }
+            let missing = decodeStdlibModule(img, "runtime/missing.pkl", base)
+            expect(missing.program.isNone()).toBe(true)
+            expect(missing.error).toContain("not in the embedded stdlib image")
+        }
+        case none -> assert(false, "valid image did not parse")
+    }
+}
+
+test fn checksum_and_header_fail_closed() {
+    let root = sourceTree("corrupt")
+    let build = buildStdlibImage(root)
+    expect(build.error).toBe("")
+    // A changed byte with the old hash is a checksum mismatch.
+    let flipped = patchByte(build.data, 0, 88)
+    let badHash = loadStdlibImageBytes(flipped, build.hashHex)
+    expect(badHash.image.isNone()).toBe(true)
+    expect(badHash.error).toContain("checksum mismatch")
+    // Structural header mutations are rejected after the hash is recomputed.
+    let magic = loadStdlibImageBytes(patchByte(build.data, 0, 88), imageHashHexOf(patchByte(build.data, 0, 88)))
+    expect(magic.error).toContain("wrong image magic")
+    let total = patchByte(build.data, 16, (build.data[16] as int) + 1)
+    let badTotal = loadStdlibImageBytes(total, imageHashHexOf(total))
+    expect(badTotal.error).toContain("length field does not match")
+    let count = copyBytes(build.data)
+    count[20] = 255 as byte
+    count[21] = 255 as byte
+    count[22] = 255 as byte
+    count[23] = 255 as byte
+    let badCount = loadStdlibImageBytes(count, imageHashHexOf(count))
+    expect(badCount.error).toContain("bad module count")
+    // A truncated image does not parse.
+    var truncated = List<byte>()
+    var i = 0
+    while (i < len(build.data) - 7) {
+        truncated.push(build.data[i])
+        i = i + 1
+    }
+    let cut = loadStdlibImageBytes(truncated, imageHashHexOf(truncated))
+    expect(cut.image.isNone()).toBe(true)
+    expect(cut.error != "").toBe(true)
+}
+
+test fn corrupt_module_blocks_fail_at_decode_time() {
+    let root = sourceTree("corrupt-module")
+    let build = buildStdlibImage(root)
+    expect(build.error).toBe("")
+    let dirStart = 24 + 4 + len(VERSION) + 4 + len(VERSION)
+    let firstLen = u32At(build.data, dirStart)
+    let blockOffset = u32At(build.data, dirStart + 4 + firstLen)
+    // Zero the first module's line count while keeping every outer section
+    // valid and recomputing the image hash.
+    let badBlock = copyBytes(build.data)
+    badBlock[blockOffset] = 0 as byte
+    badBlock[blockOffset + 1] = 0 as byte
+    badBlock[blockOffset + 2] = 0 as byte
+    badBlock[blockOffset + 3] = 0 as byte
+    let badHash = imageHashHexOf(badBlock)
+    let parsed = loadStdlibImageBytes(badBlock, badHash)
+    match (parsed.image) {
+        case some(img) -> {
+            let decoded = decodeStdlibModule(img, "runtime/probe.pkl", 0)
+            expect(decoded.program.isNone()).toBe(true)
+            expect(decoded.error).toContain("bad line table count")
+        }
+        case none -> assert(false, "outer image with a corrupt module block should parse: " + parsed.error)
+    }
+}
+
+test fn format_abi_and_compiler_version_ranges_are_checked() {
+    let root = sourceTree("versions")
+    let badFormat = buildStdlibImageEx(root, VERSION, VERSION, STDLIB_ABI_VERSION, IMAGE_FORMAT_VERSION + 1)
+    expect(badFormat.error).toBe("")
+    let parsedFormat = loadStdlibImageBytes(badFormat.data, badFormat.hashHex)
+    expect(parsedFormat.image.isNone()).toBe(true)
+    expect(parsedFormat.error).toContain("unsupported stdlib image format version")
+    let badAbi = buildStdlibImageEx(root, VERSION, VERSION, STDLIB_ABI_VERSION + 7, IMAGE_FORMAT_VERSION)
+    let parsedAbi = loadStdlibImageBytes(badAbi.data, badAbi.hashHex)
+    expect(parsedAbi.image.isNone()).toBe(true)
+    expect(parsedAbi.error).toContain("stdlib image ABI " + str(STDLIB_ABI_VERSION + 7))
+    expect(parsedAbi.error).toContain("compiler ABI " + str(STDLIB_ABI_VERSION))
+    let oldRange = buildStdlibImageEx(root, "0.0.1", "0.0.2", STDLIB_ABI_VERSION, IMAGE_FORMAT_VERSION)
+    let parsedRange = loadStdlibImageBytes(oldRange.data, oldRange.hashHex)
+    expect(parsedRange.image.isNone()).toBe(true)
+    expect(parsedRange.error).toContain("requires compiler 0.0.1 through 0.0.2")
+}
+
+test fn duplicate_and_unsafe_module_paths_are_rejected() {
+    let root = scratch("paths")
+    ensureDir(root + "/runtime")
+    ensureDir(root + "/stdlib")
+    write_file(root + "/runtime/a.pkl", "module runtime.a\n")
+    write_file(root + "/runtime/b.pkl", "module runtime.b\n")
+    let build = buildStdlibImage(root)
+    expect(build.error).toBe("")
+    let minLen = len(VERSION)
+    // Header is 24 bytes, then min/max compiler version strings.
+    let dirStart = 24 + 4 + minLen + 4 + minLen
+    let firstLen = u32At(build.data, dirStart)
+    let secondPathAt = dirStart + 4 + firstLen + 8 + 4
+    // Turn runtime/b.pkl into runtime/a.pkl.
+    let duplicate = patchByte(build.data, secondPathAt + 8, 97)
+    let dupHash = imageHashHexOf(duplicate)
+    let dupResult = loadStdlibImageBytes(duplicate, dupHash)
+    expect(dupResult.image.isNone()).toBe(true)
+    expect(dupResult.error).toContain("duplicate module")
+    // Move the first path outside the runtime/ or stdlib/ namespaces.
+    let badPath = patchByte(build.data, dirStart + 4, 120)
+    let badPathResult = loadStdlibImageBytes(badPath, imageHashHexOf(badPath))
+    expect(badPathResult.image.isNone()).toBe(true)
+    expect(badPathResult.error).toContain("unsafe module path")
+}
+
+test fn frontend_loads_runtime_from_an_embedded_image() {
+    clearActiveStdlibImage()
+    let build = buildStdlibImage(".")
+    if (build.error != "") {
+        assert(false, "repository image build failed: " + build.error)
+    }
+    let parsed = loadStdlibImageBytes(build.data, build.hashHex)
+    match (parsed.image) {
+        case some(img) -> {
+            setBuildPlatform("win")
+            setBuildArch("")
+            setActiveStdlibImage(img)
+            let diags = DiagnosticSink()
+            let out = frontend("image_source_free_probe.pkl", "fn main() \{\n    println(\"ok\")\n\}\n", diags)
+            clearActiveStdlibImage()
+            match (out) {
+                case some(front) -> {
+                    expect(diags.anyError()).toBe(false)
+                    expect(len(front.paths) > 20).toBe(true)
+                    var sawImage = false
+                    for (p in front.paths) {
+                        if (p == "runtime/abi_runtime.pkl") {
+                            sawImage = true
+                        }
+                    }
+                    expect(sawImage).toBe(true)
+                }
+                case none -> assert(false, "frontend failed with the embedded image: " + diags.renderAll())
+            }
+        }
+        case none -> assert(false, "repository image did not parse: " + parsed.error)
+    }
+}

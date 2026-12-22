@@ -5,7 +5,7 @@
 # built from. This script writes (or verifies) three files in the directory:
 #
 #   PROVENANCE.txt       version, full commit SHA, dirty flag, platform, host,
-#                        seed pin, bundle hash, tool versions
+#                        seed pin, stdlib image hash, tool versions
 #   SHA256SUMS.txt       sha256sum-compatible hashes for every regular file
 #   SHA256SUMS.txt.sig   detached Ed25519 signature (OpenSSL) over the manifest
 #
@@ -25,6 +25,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Dir,
     [string]$SignKey,
     [string]$PublicKey,
+    [string]$ImageHash = "",
     [switch]$Verify,
     [switch]$Strict,
     [switch]$AllowDirty
@@ -188,15 +189,10 @@ if ($env:SOURCE_DATE_EPOCH) {
 $provider = "unknown"
 if ($seedPinned) { $provider = "selfhost" }
 
-# The source bundle hash pins the runtime and stdlib sources the compiler was
+# The stdlib image hash pins the runtime and stdlib sources the compiler was
 # built with. Host and tool versions say what produced the tree. They are
 # recorded, not enforced, so an older archive still verifies.
-$bundleHash = ""
-if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "pklc_bundle.ps1")) {
-    $bundleHash = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "pklc_bundle.ps1") 2>$null | Select-Object -Last 1)
-    if ($LASTEXITCODE -ne 0) { $bundleHash = "" }
-    $bundleHash = "$bundleHash".Trim()
-}
+$stdlibImageHash = "$ImageHash".Trim()
 $hostArch = $env:PROCESSOR_ARCHITECTURE
 if (-not $hostArch) { $hostArch = "unknown" }
 $hostOs = "posix"
@@ -222,7 +218,7 @@ $prov = @(
     "seed: $seedRel",
     "seed-sha256: $seedHash",
     "seed-pinned: $($seedPinned.ToString().ToLowerInvariant())",
-    "bundle-sha256: $bundleHash",
+    "stdlib-image-sha256: $stdlibImageHash",
     "tools: $($toolParts -join ', ')",
     "manifest: $manifestName",
     "signature: $signatureName (ed25519, openssl)"
