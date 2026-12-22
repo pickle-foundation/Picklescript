@@ -9,7 +9,7 @@ It features native code generation, type inference, automatic memory management,
 ## Explore
 
 - [Website](https://picklescript.xyz/)
-- [Documentation](https://picklescript.xyz/docs)
+- [Documentation](https://github.com/pickle-foundation/Picklescript/tree/main/docs)
 - [Learn PickleScript](https://picklescript.xyz/learn)
 - [Examples](https://picklescript.xyz/examples)
 - [Package Registry](https://picklescript.xyz/packages)
@@ -79,7 +79,7 @@ Use `#[export]` to expose functions through the native ABI and `#[extern]` to im
 
 Generated libraries include `.pki` interface manifests and C-compatible `.h` headers. The C ABI is version 2: the version 1 scalar mapping is unchanged, `string` parameters cross as borrowed NUL-terminated `const char*`, `string` results are library-owned `char*` buffers released with `pickle_free`, and raw pointers cross as `void*`.
 
-See the [documentation](https://picklescript.xyz/docs) for details.
+See the [documentation](https://github.com/pickle-foundation/Picklescript/tree/main/docs) for details.
 
 ## Building from source
 
@@ -123,6 +123,7 @@ pklc test [file|dir]
 | `stdlib/` | Standard library |
 | `tests/` | Compiler and runtime tests |
 | `tools/` | Build scripts and development tools |
+| `docs/` | Documentation source |
 
 ## Legacy compiler
 
