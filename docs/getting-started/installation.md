@@ -26,7 +26,7 @@ Choose another output directory with `-OutDir`:
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -OutDir C:\tools\pickle
 ```
 
-The development build resolves `runtime/` and `stdlib/` from the checkout, so keep the repository available. A single-file release build bundles those sources into the executable.
+The development build resolves `runtime/` and `stdlib/` from the checkout, so keep the repository available. A release build carries those modules as a verified internal stdlib image and does not extract source files. Set `PKL_STDLIB_SOURCE=1` to force a source-based build against the checkout.
 
 The same compiler also emits native libraries. See [Native libraries and C interop](../language/interop.md) for the `--dll` and `--so` build modes.
 
@@ -54,7 +54,7 @@ pklc help
 Expected version for this documentation:
 
 ```text
-pickle 0.3.2
+pickle 0.4.0
 ```
 
 ## Linux x86-64
@@ -75,7 +75,7 @@ chmod +x pklc
 ./hello
 ```
 
-The development build resolves `runtime/` and `stdlib/` from the checkout, so keep `pklc` in the checkout root (or use a bundled release build). The program it produces is a freestanding ELF executable and does not need a PickleScript installation at runtime.
+The development build resolves `runtime/` and `stdlib/` from the checkout, so keep `pklc` in the checkout root (or use a release build with the embedded stdlib image). The program it produces is a freestanding ELF executable and does not need a PickleScript installation at runtime.
 
 Networking, including DNS resolution and TLS, is available on Linux x86-64. Programs that import `std.tls` build and run for this target, including HTTPS registry traffic.
 
@@ -94,7 +94,7 @@ qemu-aarch64 ./pklc-arm64 build --target linux-arm64 -o hello-arm64 hello.pkl
 qemu-aarch64 ./hello-arm64
 ```
 
-The AArch64 build exposes the same commands and behavior as the x86-64 and Windows builds, including `run`, `test`, the package commands, TLS, and archive extraction. Keep the compiler in the checkout like the x86-64 development build; the programs it produces are self-contained. AArch64 is exercised locally under `qemu-aarch64`, and the compiler and runtime lane run natively on GitHub Actions ARM64 runners. There is no native ARM64 timing baseline, so treat performance claims as unmeasured.
+The AArch64 build exposes the same commands and behavior as the x86-64 and Windows builds, including `run`, `test`, the package commands, TLS, and archive extraction. Development builds keep the compiler in the checkout like the x86-64 development build; release builds carry the embedded stdlib image, and the programs they produce are self-contained. AArch64 is exercised locally under `qemu-aarch64`, and the compiler and runtime lane run natively on GitHub Actions ARM64 runners. There is no native ARM64 timing baseline, so treat performance claims as unmeasured.
 
 ## Linux riscv64
 
@@ -127,7 +127,7 @@ sha256sum -c SHA256SUMS.txt
 ```
 
 On Windows, compare the entries with `Get-FileHash -Algorithm SHA256`.
-`PROVENANCE.txt` records the version, full commit, build host, and the seed pin.
+`PROVENANCE.txt` records the version, full commit, build host, the seed pin, and the stdlib image hash (`stdlib-image-sha256`).
 A failed signature or a hash mismatch means do not run the binary.
 
 ## Verify the checkout

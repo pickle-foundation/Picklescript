@@ -1,0 +1,2585 @@
+module compiler.support.imagecodec
+
+import { Span } from compiler.support.diag
+import * from compiler.syntax.ast
+
+/// Binary encoder for the embedded stdlib image. Strings are interned in a
+/// single table; spans are relative to `spanBase` and decoded against the
+/// base the loader assigns to the file.
+class ImageOut {
+    var data: List<byte>
+    var strings: List<string>
+    var stringIds: Map<string, int>
+    var spanBase: int
+
+    constructor() {
+        this.data = List<byte>()
+        this.strings = List<string>()
+        this.stringIds = Map<string, int>()
+        this.spanBase = 0
+    }
+
+    fn rawByte(v: int) {
+        if (v < 0 || v > 255) {
+            throw "image: byte out of range"
+        }
+        this.data.push(v as byte)
+    }
+
+    fn u32(v: int) {
+        if (v < 0) {
+            throw "image: negative length"
+        }
+        this.rawByte(v & 255)
+        this.rawByte((v / 256) & 255)
+        this.rawByte((v / 65536) & 255)
+        this.rawByte((v / 16777216) & 255)
+    }
+
+    fn ulen(v: int) {
+        if (v < 0) {
+            throw "image: negative varint"
+        }
+        var n = v
+        while (n >= 128) {
+            this.rawByte((n % 128) + 128)
+            n = n / 128
+        }
+        this.rawByte(n)
+    }
+
+    fn boolVal(v: bool) {
+        if (v) {
+            this.rawByte(1)
+        } else {
+            this.rawByte(0)
+        }
+    }
+
+    fn charVal(v: char) {
+        this.ulen(v as int)
+    }
+
+    fn intVal(v: int) {
+        var m = v
+        if (v < 0) {
+            this.rawByte(1)
+            m = 0 - v
+        } else {
+            this.rawByte(0)
+        }
+        var i = 0
+        while (i < 8) {
+            this.rawByte(m % 256)
+            m = m / 256
+            i = i + 1
+        }
+    }
+
+    fn span(v: Span) {
+        var a = v.start
+        var b = v.end
+        if (!(a == 0 && b == 0)) {
+            a = a - this.spanBase
+            b = b - this.spanBase
+        }
+        if (a < 0 || b < 0 || b < a) {
+            throw "image: span outside source"
+        }
+        this.ulen(a)
+        this.ulen(b)
+    }
+
+    fn str(v: string) {
+        if (this.stringIds.has(v)) {
+            if (let some(id) = this.stringIds.get(v)) {
+                this.ulen(id)
+                return
+            }
+        }
+        let id = len(this.strings)
+        this.strings.push(v)
+        this.stringIds[v] = id
+        this.ulen(id)
+    }
+}
+
+/// Bounds-checked binary decoder. Every read fails closed with a thrown
+/// message; the caller catches it and reports one loader error.
+class ImageIn {
+    var data: List<byte>
+    var pos: int
+    var end: int
+    var strings: List<string>
+    var base: int
+    var sourceLength: int
+
+    constructor(data: List<byte>, start: int, end: int, strings: List<string>, base: int) {
+        this.data = data
+        this.pos = start
+        this.end = end
+        this.strings = strings
+        this.base = base
+        this.sourceLength = 0
+    }
+
+    fn rawByte() -> int {
+        if (this.pos < 0 || this.pos >= this.end || this.pos >= len(this.data)) {
+            throw "image: truncated module data"
+        }
+        let v = this.data[this.pos] as int
+        this.pos = this.pos + 1
+        v
+    }
+
+    fn u32() -> int {
+        let a = this.rawByte()
+        let b = this.rawByte()
+        let c = this.rawByte()
+        let d = this.rawByte()
+        a + b * 256 + c * 65536 + d * 16777216
+    }
+
+    fn ulen() -> int {
+        var value = 0
+        var factor = 1
+        var count = 0
+        while (true) {
+            let b = this.rawByte()
+            value = value + (b % 128) * factor
+            count = count + 1
+            if (b < 128) {
+                return value
+            }
+            if (count >= 5) {
+                throw "image: oversized varint"
+            }
+            factor = factor * 128
+        }
+        value
+    }
+
+    fn boolVal() -> bool {
+        let b = this.rawByte()
+        if (b == 0) {
+            return false
+        }
+        if (b == 1) {
+            return true
+        }
+        throw "image: invalid boolean"
+        false
+    }
+
+    fn charVal() -> char {
+        let v = this.ulen()
+        if (v > 1114111) {
+            throw "image: invalid character"
+        }
+        v as char
+    }
+
+    fn intVal() -> int {
+        let sign = this.rawByte()
+        if (sign != 0 && sign != 1) {
+            throw "image: invalid integer sign"
+        }
+        var m = 0
+        var factor = 1
+        var i = 0
+        var overflow = false
+        while (i < 8) {
+            let b = this.rawByte()
+            if (i == 7 && b > 127) {
+                overflow = true
+            }
+            if (!overflow) {
+                m = m + b * factor
+            }
+            if (i < 7) {
+                factor = factor * 256
+            }
+            i = i + 1
+        }
+        if (overflow) {
+            throw "image: integer out of range"
+        }
+        if (sign == 1) {
+            return 0 - m
+        }
+        m
+    }
+
+    fn span() -> Span {
+        let a = this.ulen()
+        let b = this.ulen()
+        if (b < a) {
+            throw "image: reversed span"
+        }
+        if (a == 0 && b == 0) {
+            return Span(0, 0)
+        }
+        if (this.sourceLength > 0 && b > this.sourceLength) {
+            throw "image: span outside source"
+        }
+        Span(a + this.base, b + this.base)
+    }
+
+    fn str() -> string {
+        let id = this.ulen()
+        if (id < 0 || id >= len(this.strings)) {
+            throw "image: bad string reference"
+        }
+        this.strings[id]
+    }
+
+    fn count() -> int {
+        let n = this.ulen()
+        if (n > 2000000) {
+            throw "image: list too large"
+        }
+        if (n > this.end - this.pos) {
+            throw "image: truncated list"
+        }
+        n
+    }
+}
+
+fn imgTooDeep(depth: int) {
+    if (depth > 512) {
+        throw "image: syntax tree too deep"
+    }
+}
+
+fn imgEncString(w: ImageOut, v: string) {
+    w.str(v)
+}
+
+fn imgDecString(r: ImageIn, depth: int) -> string {
+    imgTooDeep(depth)
+    r.str()
+}
+
+fn imgEncInt(w: ImageOut, v: int) {
+    w.intVal(v)
+}
+
+fn imgDecInt(r: ImageIn, depth: int) -> int {
+    imgTooDeep(depth)
+    r.intVal()
+}
+
+fn imgEncBool(w: ImageOut, v: bool) {
+    w.boolVal(v)
+}
+
+fn imgDecBool(r: ImageIn, depth: int) -> bool {
+    imgTooDeep(depth)
+    r.boolVal()
+}
+
+fn imgEncChar(w: ImageOut, v: char) {
+    w.charVal(v)
+}
+
+fn imgDecChar(r: ImageIn, depth: int) -> char {
+    imgTooDeep(depth)
+    r.charVal()
+}
+
+fn imgEncSpan(w: ImageOut, v: Span) {
+    w.span(v)
+}
+
+fn imgDecSpan(r: ImageIn, depth: int) -> Span {
+    imgTooDeep(depth)
+    r.span()
+}
+
+fn imgEncProgram(w: ImageOut, v: Program) {
+    imgEncOptModuleDecl(w, v.modDecl)
+    imgEncListImportDecl(w, v.imports)
+    imgEncListItem(w, v.items)
+    imgEncBool(w, v.intLiteralOverflow)
+}
+
+fn imgDecProgram(r: ImageIn, depth: int) -> Program {
+    imgTooDeep(depth)
+    let f0 = imgDecOptModuleDecl(r, depth + 1)
+    let f1 = imgDecListImportDecl(r, depth + 1)
+    let f2 = imgDecListItem(r, depth + 1)
+    let f3 = imgDecBool(r, depth + 1)
+    Program(f0, f1, f2, f3)
+}
+
+fn imgEncModuleDecl(w: ImageOut, v: ModuleDecl) {
+    imgEncListString(w, v.path)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecModuleDecl(r: ImageIn, depth: int) -> ModuleDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecListString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    ModuleDecl(f0, f1)
+}
+
+fn imgEncListString(w: ImageOut, v: List<string>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncString(w, item)
+    }
+}
+
+fn imgDecListString(r: ImageIn, depth: int) -> List<string> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<string>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecString(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncOptModuleDecl(w: ImageOut, v: ModuleDecl?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncModuleDecl(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptModuleDecl(r: ImageIn, depth: int) -> ModuleDecl? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecModuleDecl(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for ModuleDecl?"
+    none
+}
+
+fn imgEncImportDecl(w: ImageOut, v: ImportDecl) {
+    imgEncBool(w, v.isPublic)
+    imgEncListString(w, v.source)
+    imgEncImportKind(w, v.kind)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecImportDecl(r: ImageIn, depth: int) -> ImportDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecBool(r, depth + 1)
+    let f1 = imgDecListString(r, depth + 1)
+    let f2 = imgDecImportKind(r, depth + 1)
+    let f3 = imgDecSpan(r, depth + 1)
+    ImportDecl(f0, f1, f2, f3)
+}
+
+fn imgEncImportKind(w: ImageOut, v: ImportKind) {
+    match (v) {
+        case ImportKind.Module(alias) -> {
+            w.rawByte(0)
+            imgEncOptString(w, alias)
+        }
+        case ImportKind.Items(items) -> {
+            w.rawByte(1)
+            imgEncListImportItem(w, items)
+        }
+        case ImportKind.Wildcard -> w.rawByte(2)
+    }
+}
+
+fn imgDecImportKind(r: ImageIn, depth: int) -> ImportKind {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecOptString(r, depth + 1)
+        return ImportKind.Module(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecListImportItem(r, depth + 1)
+        return ImportKind.Items(f0)
+    }
+    if (tag == 2) {
+        return ImportKind.Wildcard
+    }
+    throw "image: invalid enum tag for ImportKind"
+
+}
+
+fn imgEncOptString(w: ImageOut, v: string?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncString(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptString(r: ImageIn, depth: int) -> string? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecString(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for string?"
+    none
+}
+
+fn imgEncImportItem(w: ImageOut, v: ImportItem) {
+    imgEncListString(w, v.path)
+    imgEncOptString(w, v.alias)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecImportItem(r: ImageIn, depth: int) -> ImportItem {
+    imgTooDeep(depth)
+    let f0 = imgDecListString(r, depth + 1)
+    let f1 = imgDecOptString(r, depth + 1)
+    let f2 = imgDecSpan(r, depth + 1)
+    ImportItem(f0, f1, f2)
+}
+
+fn imgEncListImportItem(w: ImageOut, v: List<ImportItem>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncImportItem(w, item)
+    }
+}
+
+fn imgDecListImportItem(r: ImageIn, depth: int) -> List<ImportItem> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<ImportItem>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecImportItem(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncListImportDecl(w: ImageOut, v: List<ImportDecl>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncImportDecl(w, item)
+    }
+}
+
+fn imgDecListImportDecl(r: ImageIn, depth: int) -> List<ImportDecl> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<ImportDecl>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecImportDecl(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncItem(w: ImageOut, v: Item) {
+    imgEncListString(w, v.doc)
+    imgEncListAttribute(w, v.attrs)
+    imgEncSpan(w, v.span)
+    imgEncItemKind(w, v.kind)
+}
+
+fn imgDecItem(r: ImageIn, depth: int) -> Item {
+    imgTooDeep(depth)
+    let f0 = imgDecListString(r, depth + 1)
+    let f1 = imgDecListAttribute(r, depth + 1)
+    let f2 = imgDecSpan(r, depth + 1)
+    let f3 = imgDecItemKind(r, depth + 1)
+    Item(f0, f1, f2, f3)
+}
+
+fn imgEncAttribute(w: ImageOut, v: Attribute) {
+    imgEncString(w, v.name)
+    imgEncListExpr(w, v.args)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecAttribute(r: ImageIn, depth: int) -> Attribute {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecListExpr(r, depth + 1)
+    let f2 = imgDecSpan(r, depth + 1)
+    Attribute(f0, f1, f2)
+}
+
+fn imgEncExpr(w: ImageOut, v: Expr) {
+    imgEncSpan(w, v.span)
+    imgEncExprKind(w, v.kind)
+}
+
+fn imgDecExpr(r: ImageIn, depth: int) -> Expr {
+    imgTooDeep(depth)
+    let f0 = imgDecSpan(r, depth + 1)
+    let f1 = imgDecExprKind(r, depth + 1)
+    Expr(f0, f1)
+}
+
+fn imgEncExprKind(w: ImageOut, v: ExprKind) {
+    match (v) {
+        case ExprKind.Lit(l) -> {
+            w.rawByte(0)
+            imgEncLit(w, l)
+        }
+        case ExprKind.Ident(name) -> {
+            w.rawByte(1)
+            imgEncString(w, name)
+        }
+        case ExprKind.This -> w.rawByte(2)
+        case ExprKind.Super -> w.rawByte(3)
+        case ExprKind.Call(callee, args) -> {
+            w.rawByte(4)
+            imgEncExpr(w, callee)
+            imgEncListCallArg(w, args)
+        }
+        case ExprKind.Member(object, name) -> {
+            w.rawByte(5)
+            imgEncExpr(w, object)
+            imgEncString(w, name)
+        }
+        case ExprKind.Index(object, index) -> {
+            w.rawByte(6)
+            imgEncExpr(w, object)
+            imgEncExpr(w, index)
+        }
+        case ExprKind.Binary(op, lhs, rhs) -> {
+            w.rawByte(7)
+            imgEncBinOp(w, op)
+            imgEncExpr(w, lhs)
+            imgEncExpr(w, rhs)
+        }
+        case ExprKind.Unary(op, operand) -> {
+            w.rawByte(8)
+            imgEncUnOp(w, op)
+            imgEncExpr(w, operand)
+        }
+        case ExprKind.Assign(target, op, value) -> {
+            w.rawByte(9)
+            imgEncExpr(w, target)
+            imgEncAssignOp(w, op)
+            imgEncExpr(w, value)
+        }
+        case ExprKind.Lambda(params, returnTy, isAsync, body) -> {
+            w.rawByte(10)
+            imgEncListParam(w, params)
+            imgEncOptTypeExpr(w, returnTy)
+            imgEncBool(w, isAsync)
+            imgEncFnBody(w, body)
+        }
+        case ExprKind.If(cond, then, elseElse) -> {
+            w.rawByte(11)
+            imgEncIfCond(w, cond)
+            imgEncBlock(w, then)
+            imgEncOptExpr(w, elseElse)
+        }
+        case ExprKind.Match(scrutinee, arms) -> {
+            w.rawByte(12)
+            imgEncExpr(w, scrutinee)
+            imgEncListMatchArm(w, arms)
+        }
+        case ExprKind.Await(e) -> {
+            w.rawByte(13)
+            imgEncExpr(w, e)
+        }
+        case ExprKind.GenericCall(name, typeArgs) -> {
+            w.rawByte(14)
+            imgEncString(w, name)
+            imgEncListTypeExpr(w, typeArgs)
+        }
+        case ExprKind.Cast(expr, ty, kind) -> {
+            w.rawByte(15)
+            imgEncExpr(w, expr)
+            imgEncTypeExpr(w, ty)
+            imgEncCastKind(w, kind)
+        }
+        case ExprKind.SizeOf(ty) -> {
+            w.rawByte(16)
+            imgEncTypeExpr(w, ty)
+        }
+        case ExprKind.Unsafe(b) -> {
+            w.rawByte(17)
+            imgEncBlock(w, b)
+        }
+        case ExprKind.Block(b) -> {
+            w.rawByte(18)
+            imgEncBlock(w, b)
+        }
+        case ExprKind.Tuple(parts) -> {
+            w.rawByte(19)
+            imgEncListExpr(w, parts)
+        }
+        case ExprKind.Array(parts) -> {
+            w.rawByte(20)
+            imgEncListExpr(w, parts)
+        }
+        case ExprKind.Spread(inner) -> {
+            w.rawByte(21)
+            imgEncExpr(w, inner)
+        }
+        case ExprKind.Map(entries) -> {
+            w.rawByte(22)
+            imgEncListMapEntry(w, entries)
+        }
+        case ExprKind.OptAccess(object, name) -> {
+            w.rawByte(23)
+            imgEncExpr(w, object)
+            imgEncString(w, name)
+        }
+        case ExprKind.OptUnwrap(e) -> {
+            w.rawByte(24)
+            imgEncExpr(w, e)
+        }
+        case ExprKind.Range(start, end, incl) -> {
+            w.rawByte(25)
+            imgEncExpr(w, start)
+            imgEncExpr(w, end)
+            imgEncBool(w, incl)
+        }
+    }
+}
+
+fn imgDecExprKind(r: ImageIn, depth: int) -> ExprKind {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecLit(r, depth + 1)
+        return ExprKind.Lit(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecString(r, depth + 1)
+        return ExprKind.Ident(f0)
+    }
+    if (tag == 2) {
+        return ExprKind.This
+    }
+    if (tag == 3) {
+        return ExprKind.Super
+    }
+    if (tag == 4) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecListCallArg(r, depth + 1)
+        return ExprKind.Call(f0, f1)
+    }
+    if (tag == 5) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecString(r, depth + 1)
+        return ExprKind.Member(f0, f1)
+    }
+    if (tag == 6) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        return ExprKind.Index(f0, f1)
+    }
+    if (tag == 7) {
+        let f0 = imgDecBinOp(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        let f2 = imgDecExpr(r, depth + 1)
+        return ExprKind.Binary(f0, f1, f2)
+    }
+    if (tag == 8) {
+        let f0 = imgDecUnOp(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        return ExprKind.Unary(f0, f1)
+    }
+    if (tag == 9) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecAssignOp(r, depth + 1)
+        let f2 = imgDecExpr(r, depth + 1)
+        return ExprKind.Assign(f0, f1, f2)
+    }
+    if (tag == 10) {
+        let f0 = imgDecListParam(r, depth + 1)
+        let f1 = imgDecOptTypeExpr(r, depth + 1)
+        let f2 = imgDecBool(r, depth + 1)
+        let f3 = imgDecFnBody(r, depth + 1)
+        return ExprKind.Lambda(f0, f1, f2, f3)
+    }
+    if (tag == 11) {
+        let f0 = imgDecIfCond(r, depth + 1)
+        let f1 = imgDecBlock(r, depth + 1)
+        let f2 = imgDecOptExpr(r, depth + 1)
+        return ExprKind.If(f0, f1, f2)
+    }
+    if (tag == 12) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecListMatchArm(r, depth + 1)
+        return ExprKind.Match(f0, f1)
+    }
+    if (tag == 13) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return ExprKind.Await(f0)
+    }
+    if (tag == 14) {
+        let f0 = imgDecString(r, depth + 1)
+        let f1 = imgDecListTypeExpr(r, depth + 1)
+        return ExprKind.GenericCall(f0, f1)
+    }
+    if (tag == 15) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecTypeExpr(r, depth + 1)
+        let f2 = imgDecCastKind(r, depth + 1)
+        return ExprKind.Cast(f0, f1, f2)
+    }
+    if (tag == 16) {
+        let f0 = imgDecTypeExpr(r, depth + 1)
+        return ExprKind.SizeOf(f0)
+    }
+    if (tag == 17) {
+        let f0 = imgDecBlock(r, depth + 1)
+        return ExprKind.Unsafe(f0)
+    }
+    if (tag == 18) {
+        let f0 = imgDecBlock(r, depth + 1)
+        return ExprKind.Block(f0)
+    }
+    if (tag == 19) {
+        let f0 = imgDecListExpr(r, depth + 1)
+        return ExprKind.Tuple(f0)
+    }
+    if (tag == 20) {
+        let f0 = imgDecListExpr(r, depth + 1)
+        return ExprKind.Array(f0)
+    }
+    if (tag == 21) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return ExprKind.Spread(f0)
+    }
+    if (tag == 22) {
+        let f0 = imgDecListMapEntry(r, depth + 1)
+        return ExprKind.Map(f0)
+    }
+    if (tag == 23) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecString(r, depth + 1)
+        return ExprKind.OptAccess(f0, f1)
+    }
+    if (tag == 24) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return ExprKind.OptUnwrap(f0)
+    }
+    if (tag == 25) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        let f2 = imgDecBool(r, depth + 1)
+        return ExprKind.Range(f0, f1, f2)
+    }
+    throw "image: invalid enum tag for ExprKind"
+
+}
+
+fn imgEncLit(w: ImageOut, v: Lit) {
+    match (v) {
+        case Lit.Int(value) -> {
+            w.rawByte(0)
+            imgEncInt(w, value)
+        }
+        case Lit.Float(text) -> {
+            w.rawByte(1)
+            imgEncString(w, text)
+        }
+        case Lit.Bool(b) -> {
+            w.rawByte(2)
+            imgEncBool(w, b)
+        }
+        case Lit.Char(c) -> {
+            w.rawByte(3)
+            imgEncChar(w, c)
+        }
+        case Lit.String(parts) -> {
+            w.rawByte(4)
+            imgEncListStrPart(w, parts)
+        }
+        case Lit.None -> w.rawByte(5)
+    }
+}
+
+fn imgDecLit(r: ImageIn, depth: int) -> Lit {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecInt(r, depth + 1)
+        return Lit.Int(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecString(r, depth + 1)
+        return Lit.Float(f0)
+    }
+    if (tag == 2) {
+        let f0 = imgDecBool(r, depth + 1)
+        return Lit.Bool(f0)
+    }
+    if (tag == 3) {
+        let f0 = imgDecChar(r, depth + 1)
+        return Lit.Char(f0)
+    }
+    if (tag == 4) {
+        let f0 = imgDecListStrPart(r, depth + 1)
+        return Lit.String(f0)
+    }
+    if (tag == 5) {
+        return Lit.None
+    }
+    throw "image: invalid enum tag for Lit"
+
+}
+
+fn imgEncStrPart(w: ImageOut, v: StrPart) {
+    match (v) {
+        case StrPart.Text(t) -> {
+            w.rawByte(0)
+            imgEncString(w, t)
+        }
+        case StrPart.Expr(e) -> {
+            w.rawByte(1)
+            imgEncExpr(w, e)
+        }
+    }
+}
+
+fn imgDecStrPart(r: ImageIn, depth: int) -> StrPart {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecString(r, depth + 1)
+        return StrPart.Text(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return StrPart.Expr(f0)
+    }
+    throw "image: invalid enum tag for StrPart"
+
+}
+
+fn imgEncListStrPart(w: ImageOut, v: List<StrPart>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncStrPart(w, item)
+    }
+}
+
+fn imgDecListStrPart(r: ImageIn, depth: int) -> List<StrPart> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<StrPart>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecStrPart(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncCallArg(w: ImageOut, v: CallArg) {
+    imgEncOptString(w, v.name)
+    imgEncExpr(w, v.value)
+    imgEncBool(w, v.spread)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecCallArg(r: ImageIn, depth: int) -> CallArg {
+    imgTooDeep(depth)
+    let f0 = imgDecOptString(r, depth + 1)
+    let f1 = imgDecExpr(r, depth + 1)
+    let f2 = imgDecBool(r, depth + 1)
+    let f3 = imgDecSpan(r, depth + 1)
+    CallArg(f0, f1, f2, f3)
+}
+
+fn imgEncListCallArg(w: ImageOut, v: List<CallArg>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncCallArg(w, item)
+    }
+}
+
+fn imgDecListCallArg(r: ImageIn, depth: int) -> List<CallArg> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<CallArg>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecCallArg(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncBinOp(w: ImageOut, v: BinOp) {
+    match (v) {
+        case BinOp.Add -> w.rawByte(0)
+        case BinOp.Sub -> w.rawByte(1)
+        case BinOp.Mul -> w.rawByte(2)
+        case BinOp.Div -> w.rawByte(3)
+        case BinOp.Mod -> w.rawByte(4)
+        case BinOp.Pow -> w.rawByte(5)
+        case BinOp.Shl -> w.rawByte(6)
+        case BinOp.Shr -> w.rawByte(7)
+        case BinOp.BitAnd -> w.rawByte(8)
+        case BinOp.BitOr -> w.rawByte(9)
+        case BinOp.BitXor -> w.rawByte(10)
+        case BinOp.Lt -> w.rawByte(11)
+        case BinOp.Le -> w.rawByte(12)
+        case BinOp.Gt -> w.rawByte(13)
+        case BinOp.Ge -> w.rawByte(14)
+        case BinOp.Eq -> w.rawByte(15)
+        case BinOp.Ne -> w.rawByte(16)
+        case BinOp.And -> w.rawByte(17)
+        case BinOp.Or -> w.rawByte(18)
+        case BinOp.Range -> w.rawByte(19)
+        case BinOp.RangeIncl -> w.rawByte(20)
+        case BinOp.NullCoalesce -> w.rawByte(21)
+        case BinOp.Send -> w.rawByte(22)
+        case BinOp.Is -> w.rawByte(23)
+        case BinOp.In -> w.rawByte(24)
+    }
+}
+
+fn imgDecBinOp(r: ImageIn, depth: int) -> BinOp {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return BinOp.Add
+    }
+    if (tag == 1) {
+        return BinOp.Sub
+    }
+    if (tag == 2) {
+        return BinOp.Mul
+    }
+    if (tag == 3) {
+        return BinOp.Div
+    }
+    if (tag == 4) {
+        return BinOp.Mod
+    }
+    if (tag == 5) {
+        return BinOp.Pow
+    }
+    if (tag == 6) {
+        return BinOp.Shl
+    }
+    if (tag == 7) {
+        return BinOp.Shr
+    }
+    if (tag == 8) {
+        return BinOp.BitAnd
+    }
+    if (tag == 9) {
+        return BinOp.BitOr
+    }
+    if (tag == 10) {
+        return BinOp.BitXor
+    }
+    if (tag == 11) {
+        return BinOp.Lt
+    }
+    if (tag == 12) {
+        return BinOp.Le
+    }
+    if (tag == 13) {
+        return BinOp.Gt
+    }
+    if (tag == 14) {
+        return BinOp.Ge
+    }
+    if (tag == 15) {
+        return BinOp.Eq
+    }
+    if (tag == 16) {
+        return BinOp.Ne
+    }
+    if (tag == 17) {
+        return BinOp.And
+    }
+    if (tag == 18) {
+        return BinOp.Or
+    }
+    if (tag == 19) {
+        return BinOp.Range
+    }
+    if (tag == 20) {
+        return BinOp.RangeIncl
+    }
+    if (tag == 21) {
+        return BinOp.NullCoalesce
+    }
+    if (tag == 22) {
+        return BinOp.Send
+    }
+    if (tag == 23) {
+        return BinOp.Is
+    }
+    if (tag == 24) {
+        return BinOp.In
+    }
+    throw "image: invalid enum tag for BinOp"
+
+}
+
+fn imgEncUnOp(w: ImageOut, v: UnOp) {
+    match (v) {
+        case UnOp.Neg -> w.rawByte(0)
+        case UnOp.Not -> w.rawByte(1)
+        case UnOp.BitNot -> w.rawByte(2)
+        case UnOp.Deref -> w.rawByte(3)
+        case UnOp.AddrOf -> w.rawByte(4)
+    }
+}
+
+fn imgDecUnOp(r: ImageIn, depth: int) -> UnOp {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return UnOp.Neg
+    }
+    if (tag == 1) {
+        return UnOp.Not
+    }
+    if (tag == 2) {
+        return UnOp.BitNot
+    }
+    if (tag == 3) {
+        return UnOp.Deref
+    }
+    if (tag == 4) {
+        return UnOp.AddrOf
+    }
+    throw "image: invalid enum tag for UnOp"
+
+}
+
+fn imgEncAssignOp(w: ImageOut, v: AssignOp) {
+    match (v) {
+        case AssignOp.Assign -> w.rawByte(0)
+        case AssignOp.Add -> w.rawByte(1)
+        case AssignOp.Sub -> w.rawByte(2)
+        case AssignOp.Mul -> w.rawByte(3)
+        case AssignOp.Div -> w.rawByte(4)
+        case AssignOp.Mod -> w.rawByte(5)
+        case AssignOp.Shl -> w.rawByte(6)
+        case AssignOp.Shr -> w.rawByte(7)
+        case AssignOp.BitAnd -> w.rawByte(8)
+        case AssignOp.BitOr -> w.rawByte(9)
+        case AssignOp.BitXor -> w.rawByte(10)
+    }
+}
+
+fn imgDecAssignOp(r: ImageIn, depth: int) -> AssignOp {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return AssignOp.Assign
+    }
+    if (tag == 1) {
+        return AssignOp.Add
+    }
+    if (tag == 2) {
+        return AssignOp.Sub
+    }
+    if (tag == 3) {
+        return AssignOp.Mul
+    }
+    if (tag == 4) {
+        return AssignOp.Div
+    }
+    if (tag == 5) {
+        return AssignOp.Mod
+    }
+    if (tag == 6) {
+        return AssignOp.Shl
+    }
+    if (tag == 7) {
+        return AssignOp.Shr
+    }
+    if (tag == 8) {
+        return AssignOp.BitAnd
+    }
+    if (tag == 9) {
+        return AssignOp.BitOr
+    }
+    if (tag == 10) {
+        return AssignOp.BitXor
+    }
+    throw "image: invalid enum tag for AssignOp"
+
+}
+
+fn imgEncParam(w: ImageOut, v: Param) {
+    imgEncString(w, v.name)
+    imgEncOptTypeExpr(w, v.ty)
+    imgEncOptExpr(w, v.default)
+    imgEncBool(w, v.rest)
+    imgEncListAttribute(w, v.attrs)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecParam(r: ImageIn, depth: int) -> Param {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecOptTypeExpr(r, depth + 1)
+    let f2 = imgDecOptExpr(r, depth + 1)
+    let f3 = imgDecBool(r, depth + 1)
+    let f4 = imgDecListAttribute(r, depth + 1)
+    let f5 = imgDecSpan(r, depth + 1)
+    Param(f0, f1, f2, f3, f4, f5)
+}
+
+fn imgEncTypeExpr(w: ImageOut, v: TypeExpr) {
+    imgEncSpan(w, v.span)
+    imgEncTypeExprKind(w, v.kind)
+}
+
+fn imgDecTypeExpr(r: ImageIn, depth: int) -> TypeExpr {
+    imgTooDeep(depth)
+    let f0 = imgDecSpan(r, depth + 1)
+    let f1 = imgDecTypeExprKind(r, depth + 1)
+    TypeExpr(f0, f1)
+}
+
+fn imgEncTypeExprKind(w: ImageOut, v: TypeExprKind) {
+    match (v) {
+        case TypeExprKind.Path(path) -> {
+            w.rawByte(0)
+            imgEncListString(w, path)
+        }
+        case TypeExprKind.Generic(inner, args) -> {
+            w.rawByte(1)
+            imgEncTypeExpr(w, inner)
+            imgEncListTypeExpr(w, args)
+        }
+        case TypeExprKind.Pointer(inner) -> {
+            w.rawByte(2)
+            imgEncTypeExpr(w, inner)
+        }
+        case TypeExprKind.Ref(inner) -> {
+            w.rawByte(3)
+            imgEncTypeExpr(w, inner)
+        }
+        case TypeExprKind.Option(inner) -> {
+            w.rawByte(4)
+            imgEncTypeExpr(w, inner)
+        }
+        case TypeExprKind.Tuple(parts) -> {
+            w.rawByte(5)
+            imgEncListTypeExpr(w, parts)
+        }
+        case TypeExprKind.Fn(params, ret, isAsync) -> {
+            w.rawByte(6)
+            imgEncListTypeExpr(w, params)
+            imgEncOptTypeExpr(w, ret)
+            imgEncBool(w, isAsync)
+        }
+        case TypeExprKind.Infer -> w.rawByte(7)
+        case TypeExprKind.Union(parts) -> {
+            w.rawByte(8)
+            imgEncListTypeExpr(w, parts)
+        }
+    }
+}
+
+fn imgDecTypeExprKind(r: ImageIn, depth: int) -> TypeExprKind {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecListString(r, depth + 1)
+        return TypeExprKind.Path(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecTypeExpr(r, depth + 1)
+        let f1 = imgDecListTypeExpr(r, depth + 1)
+        return TypeExprKind.Generic(f0, f1)
+    }
+    if (tag == 2) {
+        let f0 = imgDecTypeExpr(r, depth + 1)
+        return TypeExprKind.Pointer(f0)
+    }
+    if (tag == 3) {
+        let f0 = imgDecTypeExpr(r, depth + 1)
+        return TypeExprKind.Ref(f0)
+    }
+    if (tag == 4) {
+        let f0 = imgDecTypeExpr(r, depth + 1)
+        return TypeExprKind.Option(f0)
+    }
+    if (tag == 5) {
+        let f0 = imgDecListTypeExpr(r, depth + 1)
+        return TypeExprKind.Tuple(f0)
+    }
+    if (tag == 6) {
+        let f0 = imgDecListTypeExpr(r, depth + 1)
+        let f1 = imgDecOptTypeExpr(r, depth + 1)
+        let f2 = imgDecBool(r, depth + 1)
+        return TypeExprKind.Fn(f0, f1, f2)
+    }
+    if (tag == 7) {
+        return TypeExprKind.Infer
+    }
+    if (tag == 8) {
+        let f0 = imgDecListTypeExpr(r, depth + 1)
+        return TypeExprKind.Union(f0)
+    }
+    throw "image: invalid enum tag for TypeExprKind"
+
+}
+
+fn imgEncListTypeExpr(w: ImageOut, v: List<TypeExpr>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncTypeExpr(w, item)
+    }
+}
+
+fn imgDecListTypeExpr(r: ImageIn, depth: int) -> List<TypeExpr> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<TypeExpr>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecTypeExpr(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncOptTypeExpr(w: ImageOut, v: TypeExpr?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncTypeExpr(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptTypeExpr(r: ImageIn, depth: int) -> TypeExpr? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecTypeExpr(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for TypeExpr?"
+    none
+}
+
+fn imgEncOptExpr(w: ImageOut, v: Expr?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncExpr(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptExpr(r: ImageIn, depth: int) -> Expr? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecExpr(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for Expr?"
+    none
+}
+
+fn imgEncListAttribute(w: ImageOut, v: List<Attribute>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncAttribute(w, item)
+    }
+}
+
+fn imgDecListAttribute(r: ImageIn, depth: int) -> List<Attribute> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<Attribute>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecAttribute(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncListParam(w: ImageOut, v: List<Param>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncParam(w, item)
+    }
+}
+
+fn imgDecListParam(r: ImageIn, depth: int) -> List<Param> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<Param>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecParam(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncFnBody(w: ImageOut, v: FnBody) {
+    match (v) {
+        case FnBody.Block(b) -> {
+            w.rawByte(0)
+            imgEncBlock(w, b)
+        }
+        case FnBody.Expr(e) -> {
+            w.rawByte(1)
+            imgEncExpr(w, e)
+        }
+    }
+}
+
+fn imgDecFnBody(r: ImageIn, depth: int) -> FnBody {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecBlock(r, depth + 1)
+        return FnBody.Block(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return FnBody.Expr(f0)
+    }
+    throw "image: invalid enum tag for FnBody"
+
+}
+
+fn imgEncBlock(w: ImageOut, v: Block) {
+    imgEncListStmt(w, v.stmts)
+    imgEncOptExpr(w, v.expr)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecBlock(r: ImageIn, depth: int) -> Block {
+    imgTooDeep(depth)
+    let f0 = imgDecListStmt(r, depth + 1)
+    let f1 = imgDecOptExpr(r, depth + 1)
+    let f2 = imgDecSpan(r, depth + 1)
+    Block(f0, f1, f2)
+}
+
+fn imgEncStmt(w: ImageOut, v: Stmt) {
+    match (v) {
+        case Stmt.Let(pattern, ty, init, mutable, attrs, span) -> {
+            w.rawByte(0)
+            imgEncPattern(w, pattern)
+            imgEncOptTypeExpr(w, ty)
+            imgEncOptExpr(w, init)
+            imgEncBool(w, mutable)
+            imgEncListAttribute(w, attrs)
+            imgEncSpan(w, span)
+        }
+        case Stmt.Const(name, ty, value, span) -> {
+            w.rawByte(1)
+            imgEncString(w, name)
+            imgEncOptTypeExpr(w, ty)
+            imgEncExpr(w, value)
+            imgEncSpan(w, span)
+        }
+        case Stmt.Return(value, span) -> {
+            w.rawByte(2)
+            imgEncOptExpr(w, value)
+            imgEncSpan(w, span)
+        }
+        case Stmt.Break(span) -> {
+            w.rawByte(3)
+            imgEncSpan(w, span)
+        }
+        case Stmt.Continue(span) -> {
+            w.rawByte(4)
+            imgEncSpan(w, span)
+        }
+        case Stmt.While(cond, body, span) -> {
+            w.rawByte(5)
+            imgEncExpr(w, cond)
+            imgEncBlock(w, body)
+            imgEncSpan(w, span)
+        }
+        case Stmt.For(header, body, span) -> {
+            w.rawByte(6)
+            imgEncForHeader(w, header)
+            imgEncBlock(w, body)
+            imgEncSpan(w, span)
+        }
+        case Stmt.Try(body, binder, handler, fin, span) -> {
+            w.rawByte(7)
+            imgEncBlock(w, body)
+            imgEncOptString(w, binder)
+            imgEncOptBlock(w, handler)
+            imgEncOptBlock(w, fin)
+            imgEncSpan(w, span)
+        }
+        case Stmt.Throw(value, span) -> {
+            w.rawByte(8)
+            imgEncExpr(w, value)
+            imgEncSpan(w, span)
+        }
+        case Stmt.Expr(e) -> {
+            w.rawByte(9)
+            imgEncExpr(w, e)
+        }
+        case Stmt.Empty(span) -> {
+            w.rawByte(10)
+            imgEncSpan(w, span)
+        }
+    }
+}
+
+fn imgDecStmt(r: ImageIn, depth: int) -> Stmt {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecPattern(r, depth + 1)
+        let f1 = imgDecOptTypeExpr(r, depth + 1)
+        let f2 = imgDecOptExpr(r, depth + 1)
+        let f3 = imgDecBool(r, depth + 1)
+        let f4 = imgDecListAttribute(r, depth + 1)
+        let f5 = imgDecSpan(r, depth + 1)
+        return Stmt.Let(f0, f1, f2, f3, f4, f5)
+    }
+    if (tag == 1) {
+        let f0 = imgDecString(r, depth + 1)
+        let f1 = imgDecOptTypeExpr(r, depth + 1)
+        let f2 = imgDecExpr(r, depth + 1)
+        let f3 = imgDecSpan(r, depth + 1)
+        return Stmt.Const(f0, f1, f2, f3)
+    }
+    if (tag == 2) {
+        let f0 = imgDecOptExpr(r, depth + 1)
+        let f1 = imgDecSpan(r, depth + 1)
+        return Stmt.Return(f0, f1)
+    }
+    if (tag == 3) {
+        let f0 = imgDecSpan(r, depth + 1)
+        return Stmt.Break(f0)
+    }
+    if (tag == 4) {
+        let f0 = imgDecSpan(r, depth + 1)
+        return Stmt.Continue(f0)
+    }
+    if (tag == 5) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecBlock(r, depth + 1)
+        let f2 = imgDecSpan(r, depth + 1)
+        return Stmt.While(f0, f1, f2)
+    }
+    if (tag == 6) {
+        let f0 = imgDecForHeader(r, depth + 1)
+        let f1 = imgDecBlock(r, depth + 1)
+        let f2 = imgDecSpan(r, depth + 1)
+        return Stmt.For(f0, f1, f2)
+    }
+    if (tag == 7) {
+        let f0 = imgDecBlock(r, depth + 1)
+        let f1 = imgDecOptString(r, depth + 1)
+        let f2 = imgDecOptBlock(r, depth + 1)
+        let f3 = imgDecOptBlock(r, depth + 1)
+        let f4 = imgDecSpan(r, depth + 1)
+        return Stmt.Try(f0, f1, f2, f3, f4)
+    }
+    if (tag == 8) {
+        let f0 = imgDecExpr(r, depth + 1)
+        let f1 = imgDecSpan(r, depth + 1)
+        return Stmt.Throw(f0, f1)
+    }
+    if (tag == 9) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return Stmt.Expr(f0)
+    }
+    if (tag == 10) {
+        let f0 = imgDecSpan(r, depth + 1)
+        return Stmt.Empty(f0)
+    }
+    throw "image: invalid enum tag for Stmt"
+
+}
+
+fn imgEncPattern(w: ImageOut, v: Pattern) {
+    match (v) {
+        case Pattern.Wildcard -> w.rawByte(0)
+        case Pattern.Binding(name, ty) -> {
+            w.rawByte(1)
+            imgEncString(w, name)
+            imgEncOptTypeExpr(w, ty)
+        }
+        case Pattern.Literal(l) -> {
+            w.rawByte(2)
+            imgEncLit(w, l)
+        }
+        case Pattern.Tuple(parts) -> {
+            w.rawByte(3)
+            imgEncListPattern(w, parts)
+        }
+        case Pattern.Variant(path, payloads) -> {
+            w.rawByte(4)
+            imgEncListString(w, path)
+            imgEncListPattern(w, payloads)
+        }
+        case Pattern.Or(parts) -> {
+            w.rawByte(5)
+            imgEncListPattern(w, parts)
+        }
+        case Pattern.Fields(names) -> {
+            w.rawByte(6)
+            imgEncListString(w, names)
+        }
+    }
+}
+
+fn imgDecPattern(r: ImageIn, depth: int) -> Pattern {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return Pattern.Wildcard
+    }
+    if (tag == 1) {
+        let f0 = imgDecString(r, depth + 1)
+        let f1 = imgDecOptTypeExpr(r, depth + 1)
+        return Pattern.Binding(f0, f1)
+    }
+    if (tag == 2) {
+        let f0 = imgDecLit(r, depth + 1)
+        return Pattern.Literal(f0)
+    }
+    if (tag == 3) {
+        let f0 = imgDecListPattern(r, depth + 1)
+        return Pattern.Tuple(f0)
+    }
+    if (tag == 4) {
+        let f0 = imgDecListString(r, depth + 1)
+        let f1 = imgDecListPattern(r, depth + 1)
+        return Pattern.Variant(f0, f1)
+    }
+    if (tag == 5) {
+        let f0 = imgDecListPattern(r, depth + 1)
+        return Pattern.Or(f0)
+    }
+    if (tag == 6) {
+        let f0 = imgDecListString(r, depth + 1)
+        return Pattern.Fields(f0)
+    }
+    throw "image: invalid enum tag for Pattern"
+
+}
+
+fn imgEncListPattern(w: ImageOut, v: List<Pattern>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncPattern(w, item)
+    }
+}
+
+fn imgDecListPattern(r: ImageIn, depth: int) -> List<Pattern> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<Pattern>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecPattern(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncForHeader(w: ImageOut, v: ForHeader) {
+    match (v) {
+        case ForHeader.In(pattern, sequence) -> {
+            w.rawByte(0)
+            imgEncPattern(w, pattern)
+            imgEncExpr(w, sequence)
+        }
+        case ForHeader.Range(init, cond, step) -> {
+            w.rawByte(1)
+            imgEncStmt(w, init)
+            imgEncExpr(w, cond)
+            imgEncExpr(w, step)
+        }
+    }
+}
+
+fn imgDecForHeader(r: ImageIn, depth: int) -> ForHeader {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecPattern(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        return ForHeader.In(f0, f1)
+    }
+    if (tag == 1) {
+        let f0 = imgDecStmt(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        let f2 = imgDecExpr(r, depth + 1)
+        return ForHeader.Range(f0, f1, f2)
+    }
+    throw "image: invalid enum tag for ForHeader"
+
+}
+
+fn imgEncOptBlock(w: ImageOut, v: Block?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncBlock(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptBlock(r: ImageIn, depth: int) -> Block? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecBlock(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for Block?"
+    none
+}
+
+fn imgEncListStmt(w: ImageOut, v: List<Stmt>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncStmt(w, item)
+    }
+}
+
+fn imgDecListStmt(r: ImageIn, depth: int) -> List<Stmt> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<Stmt>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecStmt(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncIfCond(w: ImageOut, v: IfCond) {
+    match (v) {
+        case IfCond.Cond(e) -> {
+            w.rawByte(0)
+            imgEncExpr(w, e)
+        }
+        case IfCond.Binding(pattern, value) -> {
+            w.rawByte(1)
+            imgEncPattern(w, pattern)
+            imgEncExpr(w, value)
+        }
+    }
+}
+
+fn imgDecIfCond(r: ImageIn, depth: int) -> IfCond {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return IfCond.Cond(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecPattern(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        return IfCond.Binding(f0, f1)
+    }
+    throw "image: invalid enum tag for IfCond"
+
+}
+
+fn imgEncMatchArm(w: ImageOut, v: MatchArm) {
+    imgEncPattern(w, v.pattern)
+    imgEncOptExpr(w, v.guard)
+    imgEncExpr(w, v.body)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecMatchArm(r: ImageIn, depth: int) -> MatchArm {
+    imgTooDeep(depth)
+    let f0 = imgDecPattern(r, depth + 1)
+    let f1 = imgDecOptExpr(r, depth + 1)
+    let f2 = imgDecExpr(r, depth + 1)
+    let f3 = imgDecSpan(r, depth + 1)
+    MatchArm(f0, f1, f2, f3)
+}
+
+fn imgEncListMatchArm(w: ImageOut, v: List<MatchArm>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncMatchArm(w, item)
+    }
+}
+
+fn imgDecListMatchArm(r: ImageIn, depth: int) -> List<MatchArm> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<MatchArm>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecMatchArm(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncCastKind(w: ImageOut, v: CastKind) {
+    match (v) {
+        case CastKind.As -> w.rawByte(0)
+        case CastKind.TryAs -> w.rawByte(1)
+        case CastKind.Is -> w.rawByte(2)
+    }
+}
+
+fn imgDecCastKind(r: ImageIn, depth: int) -> CastKind {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return CastKind.As
+    }
+    if (tag == 1) {
+        return CastKind.TryAs
+    }
+    if (tag == 2) {
+        return CastKind.Is
+    }
+    throw "image: invalid enum tag for CastKind"
+
+}
+
+fn imgEncListExpr(w: ImageOut, v: List<Expr>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncExpr(w, item)
+    }
+}
+
+fn imgDecListExpr(r: ImageIn, depth: int) -> List<Expr> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<Expr>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecExpr(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncMapEntry(w: ImageOut, v: MapEntry) {
+    imgEncExpr(w, v.key)
+    imgEncExpr(w, v.value)
+}
+
+fn imgDecMapEntry(r: ImageIn, depth: int) -> MapEntry {
+    imgTooDeep(depth)
+    let f0 = imgDecExpr(r, depth + 1)
+    let f1 = imgDecExpr(r, depth + 1)
+    MapEntry(f0, f1)
+}
+
+fn imgEncListMapEntry(w: ImageOut, v: List<MapEntry>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncMapEntry(w, item)
+    }
+}
+
+fn imgDecListMapEntry(r: ImageIn, depth: int) -> List<MapEntry> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<MapEntry>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecMapEntry(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncItemKind(w: ImageOut, v: ItemKind) {
+    match (v) {
+        case ItemKind.Fn(f) -> {
+            w.rawByte(0)
+            imgEncFnDecl(w, f)
+        }
+        case ItemKind.Class(c) -> {
+            w.rawByte(1)
+            imgEncClassDecl(w, c)
+        }
+        case ItemKind.Struct(s) -> {
+            w.rawByte(2)
+            imgEncStructDecl(w, s)
+        }
+        case ItemKind.Enum(e) -> {
+            w.rawByte(3)
+            imgEncEnumDecl(w, e)
+        }
+        case ItemKind.Interface(i) -> {
+            w.rawByte(4)
+            imgEncInterfaceDecl(w, i)
+        }
+        case ItemKind.Const(c) -> {
+            w.rawByte(5)
+            imgEncConstDecl(w, c)
+        }
+        case ItemKind.Global(g) -> {
+            w.rawByte(6)
+            imgEncGlobalDecl(w, g)
+        }
+        case ItemKind.Test(f) -> {
+            w.rawByte(7)
+            imgEncFnDecl(w, f)
+        }
+        case ItemKind.Alias(a) -> {
+            w.rawByte(8)
+            imgEncAliasDecl(w, a)
+        }
+    }
+}
+
+fn imgDecItemKind(r: ImageIn, depth: int) -> ItemKind {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecFnDecl(r, depth + 1)
+        return ItemKind.Fn(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecClassDecl(r, depth + 1)
+        return ItemKind.Class(f0)
+    }
+    if (tag == 2) {
+        let f0 = imgDecStructDecl(r, depth + 1)
+        return ItemKind.Struct(f0)
+    }
+    if (tag == 3) {
+        let f0 = imgDecEnumDecl(r, depth + 1)
+        return ItemKind.Enum(f0)
+    }
+    if (tag == 4) {
+        let f0 = imgDecInterfaceDecl(r, depth + 1)
+        return ItemKind.Interface(f0)
+    }
+    if (tag == 5) {
+        let f0 = imgDecConstDecl(r, depth + 1)
+        return ItemKind.Const(f0)
+    }
+    if (tag == 6) {
+        let f0 = imgDecGlobalDecl(r, depth + 1)
+        return ItemKind.Global(f0)
+    }
+    if (tag == 7) {
+        let f0 = imgDecFnDecl(r, depth + 1)
+        return ItemKind.Test(f0)
+    }
+    if (tag == 8) {
+        let f0 = imgDecAliasDecl(r, depth + 1)
+        return ItemKind.Alias(f0)
+    }
+    throw "image: invalid enum tag for ItemKind"
+
+}
+
+fn imgEncFnDecl(w: ImageOut, v: FnDecl) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncBool(w, v.isAsync)
+    imgEncListGenericParam(w, v.generics)
+    imgEncListParam(w, v.params)
+    imgEncOptTypeExpr(w, v.returnTy)
+    imgEncOptFnBody(w, v.body)
+}
+
+fn imgDecFnDecl(r: ImageIn, depth: int) -> FnDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecBool(r, depth + 1)
+    let f4 = imgDecListGenericParam(r, depth + 1)
+    let f5 = imgDecListParam(r, depth + 1)
+    let f6 = imgDecOptTypeExpr(r, depth + 1)
+    let f7 = imgDecOptFnBody(r, depth + 1)
+    FnDecl(f0, f1, f2, f3, f4, f5, f6, f7)
+}
+
+fn imgEncVisibility(w: ImageOut, v: Visibility) {
+    match (v) {
+        case Visibility.Public -> w.rawByte(0)
+        case Visibility.Private -> w.rawByte(1)
+        case Visibility.Protected -> w.rawByte(2)
+        case Visibility.Default -> w.rawByte(3)
+    }
+}
+
+fn imgDecVisibility(r: ImageIn, depth: int) -> Visibility {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return Visibility.Public
+    }
+    if (tag == 1) {
+        return Visibility.Private
+    }
+    if (tag == 2) {
+        return Visibility.Protected
+    }
+    if (tag == 3) {
+        return Visibility.Default
+    }
+    throw "image: invalid enum tag for Visibility"
+
+}
+
+fn imgEncGenericParam(w: ImageOut, v: GenericParam) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecGenericParam(r: ImageIn, depth: int) -> GenericParam {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    GenericParam(f0, f1)
+}
+
+fn imgEncListGenericParam(w: ImageOut, v: List<GenericParam>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncGenericParam(w, item)
+    }
+}
+
+fn imgDecListGenericParam(r: ImageIn, depth: int) -> List<GenericParam> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<GenericParam>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecGenericParam(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncOptFnBody(w: ImageOut, v: FnBody?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncFnBody(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptFnBody(r: ImageIn, depth: int) -> FnBody? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecFnBody(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for FnBody?"
+    none
+}
+
+fn imgEncClassDecl(w: ImageOut, v: ClassDecl) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncListGenericParam(w, v.generics)
+    imgEncOptTypeExpr(w, v.extends)
+    imgEncListTypeExpr(w, v.implements)
+    imgEncListClassMember(w, v.members)
+    imgEncBool(w, v.isAbstract)
+    imgEncBool(w, v.isFinal)
+}
+
+fn imgDecClassDecl(r: ImageIn, depth: int) -> ClassDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecListGenericParam(r, depth + 1)
+    let f4 = imgDecOptTypeExpr(r, depth + 1)
+    let f5 = imgDecListTypeExpr(r, depth + 1)
+    let f6 = imgDecListClassMember(r, depth + 1)
+    let f7 = imgDecBool(r, depth + 1)
+    let f8 = imgDecBool(r, depth + 1)
+    ClassDecl(f0, f1, f2, f3, f4, f5, f6, f7, f8)
+}
+
+fn imgEncClassMember(w: ImageOut, v: ClassMember) {
+    match (v) {
+        case ClassMember.Field(name, ty, init, visibility, isStatic, isConst, attrs, span) -> {
+            w.rawByte(0)
+            imgEncString(w, name)
+            imgEncOptTypeExpr(w, ty)
+            imgEncOptExpr(w, init)
+            imgEncVisibility(w, visibility)
+            imgEncBool(w, isStatic)
+            imgEncBool(w, isConst)
+            imgEncListAttribute(w, attrs)
+            imgEncSpan(w, span)
+        }
+        case ClassMember.Method(m) -> {
+            w.rawByte(1)
+            imgEncMethodDecl(w, m)
+        }
+        case ClassMember.Constructor(c) -> {
+            w.rawByte(2)
+            imgEncConstructorDecl(w, c)
+        }
+        case ClassMember.Property(p) -> {
+            w.rawByte(3)
+            imgEncPropertyDecl(w, p)
+        }
+        case ClassMember.Init(b) -> {
+            w.rawByte(4)
+            imgEncBlock(w, b)
+        }
+        case ClassMember.Deinit(b) -> {
+            w.rawByte(5)
+            imgEncBlock(w, b)
+        }
+        case ClassMember.Const(name, visibility, ty, value, span) -> {
+            w.rawByte(6)
+            imgEncString(w, name)
+            imgEncVisibility(w, visibility)
+            imgEncOptTypeExpr(w, ty)
+            imgEncExpr(w, value)
+            imgEncSpan(w, span)
+        }
+    }
+}
+
+fn imgDecClassMember(r: ImageIn, depth: int) -> ClassMember {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecString(r, depth + 1)
+        let f1 = imgDecOptTypeExpr(r, depth + 1)
+        let f2 = imgDecOptExpr(r, depth + 1)
+        let f3 = imgDecVisibility(r, depth + 1)
+        let f4 = imgDecBool(r, depth + 1)
+        let f5 = imgDecBool(r, depth + 1)
+        let f6 = imgDecListAttribute(r, depth + 1)
+        let f7 = imgDecSpan(r, depth + 1)
+        return ClassMember.Field(f0, f1, f2, f3, f4, f5, f6, f7)
+    }
+    if (tag == 1) {
+        let f0 = imgDecMethodDecl(r, depth + 1)
+        return ClassMember.Method(f0)
+    }
+    if (tag == 2) {
+        let f0 = imgDecConstructorDecl(r, depth + 1)
+        return ClassMember.Constructor(f0)
+    }
+    if (tag == 3) {
+        let f0 = imgDecPropertyDecl(r, depth + 1)
+        return ClassMember.Property(f0)
+    }
+    if (tag == 4) {
+        let f0 = imgDecBlock(r, depth + 1)
+        return ClassMember.Init(f0)
+    }
+    if (tag == 5) {
+        let f0 = imgDecBlock(r, depth + 1)
+        return ClassMember.Deinit(f0)
+    }
+    if (tag == 6) {
+        let f0 = imgDecString(r, depth + 1)
+        let f1 = imgDecVisibility(r, depth + 1)
+        let f2 = imgDecOptTypeExpr(r, depth + 1)
+        let f3 = imgDecExpr(r, depth + 1)
+        let f4 = imgDecSpan(r, depth + 1)
+        return ClassMember.Const(f0, f1, f2, f3, f4)
+    }
+    throw "image: invalid enum tag for ClassMember"
+
+}
+
+fn imgEncMethodDecl(w: ImageOut, v: MethodDecl) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncBool(w, v.isStatic)
+    imgEncBool(w, v.isOverride)
+    imgEncBool(w, v.isAsync)
+    imgEncBool(w, v.isTest)
+    imgEncOptString(w, v.operator)
+    imgEncListGenericParam(w, v.generics)
+    imgEncListParam(w, v.params)
+    imgEncOptTypeExpr(w, v.returnTy)
+    imgEncOptFnBody(w, v.body)
+    imgEncBool(w, v.isAbstract)
+    imgEncBool(w, v.isFinal)
+}
+
+fn imgDecMethodDecl(r: ImageIn, depth: int) -> MethodDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecBool(r, depth + 1)
+    let f4 = imgDecBool(r, depth + 1)
+    let f5 = imgDecBool(r, depth + 1)
+    let f6 = imgDecBool(r, depth + 1)
+    let f7 = imgDecOptString(r, depth + 1)
+    let f8 = imgDecListGenericParam(r, depth + 1)
+    let f9 = imgDecListParam(r, depth + 1)
+    let f10 = imgDecOptTypeExpr(r, depth + 1)
+    let f11 = imgDecOptFnBody(r, depth + 1)
+    let f12 = imgDecBool(r, depth + 1)
+    let f13 = imgDecBool(r, depth + 1)
+    MethodDecl(f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13)
+}
+
+fn imgEncConstructorDecl(w: ImageOut, v: ConstructorDecl) {
+    imgEncOptString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncListParam(w, v.params)
+    imgEncBlock(w, v.body)
+}
+
+fn imgDecConstructorDecl(r: ImageIn, depth: int) -> ConstructorDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecOptString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecListParam(r, depth + 1)
+    let f4 = imgDecBlock(r, depth + 1)
+    ConstructorDecl(f0, f1, f2, f3, f4)
+}
+
+fn imgEncPropertyDecl(w: ImageOut, v: PropertyDecl) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncOptTypeExpr(w, v.ty)
+    imgEncOptPropertyAccessor(w, v.get)
+    imgEncOptPropertyAccessor(w, v.set)
+    imgEncBool(w, v.isStatic)
+}
+
+fn imgDecPropertyDecl(r: ImageIn, depth: int) -> PropertyDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecOptTypeExpr(r, depth + 1)
+    let f4 = imgDecOptPropertyAccessor(r, depth + 1)
+    let f5 = imgDecOptPropertyAccessor(r, depth + 1)
+    let f6 = imgDecBool(r, depth + 1)
+    PropertyDecl(f0, f1, f2, f3, f4, f5, f6)
+}
+
+fn imgEncPropertyAccessor(w: ImageOut, v: PropertyAccessor) {
+    match (v) {
+        case PropertyAccessor.Expr(e) -> {
+            w.rawByte(0)
+            imgEncExpr(w, e)
+        }
+        case PropertyAccessor.Block(b) -> {
+            w.rawByte(1)
+            imgEncBlock(w, b)
+        }
+    }
+}
+
+fn imgDecPropertyAccessor(r: ImageIn, depth: int) -> PropertyAccessor {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecExpr(r, depth + 1)
+        return PropertyAccessor.Expr(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecBlock(r, depth + 1)
+        return PropertyAccessor.Block(f0)
+    }
+    throw "image: invalid enum tag for PropertyAccessor"
+
+}
+
+fn imgEncOptPropertyAccessor(w: ImageOut, v: PropertyAccessor?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncPropertyAccessor(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptPropertyAccessor(r: ImageIn, depth: int) -> PropertyAccessor? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecPropertyAccessor(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for PropertyAccessor?"
+    none
+}
+
+fn imgEncListClassMember(w: ImageOut, v: List<ClassMember>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncClassMember(w, item)
+    }
+}
+
+fn imgDecListClassMember(r: ImageIn, depth: int) -> List<ClassMember> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<ClassMember>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecClassMember(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncStructDecl(w: ImageOut, v: StructDecl) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncListGenericParam(w, v.generics)
+    imgEncListTypeExpr(w, v.implements)
+    imgEncListClassMember(w, v.members)
+}
+
+fn imgDecStructDecl(r: ImageIn, depth: int) -> StructDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecListGenericParam(r, depth + 1)
+    let f4 = imgDecListTypeExpr(r, depth + 1)
+    let f5 = imgDecListClassMember(r, depth + 1)
+    StructDecl(f0, f1, f2, f3, f4, f5)
+}
+
+fn imgEncEnumDecl(w: ImageOut, v: EnumDecl) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncListGenericParam(w, v.generics)
+    imgEncListEnumVariant(w, v.variants)
+    imgEncListTypeExpr(w, v.implements)
+}
+
+fn imgDecEnumDecl(r: ImageIn, depth: int) -> EnumDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecListGenericParam(r, depth + 1)
+    let f4 = imgDecListEnumVariant(r, depth + 1)
+    let f5 = imgDecListTypeExpr(r, depth + 1)
+    EnumDecl(f0, f1, f2, f3, f4, f5)
+}
+
+fn imgEncEnumVariant(w: ImageOut, v: EnumVariant) {
+    imgEncString(w, v.name)
+    imgEncListEnumField(w, v.fields)
+    imgEncOptInt(w, v.discriminant)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecEnumVariant(r: ImageIn, depth: int) -> EnumVariant {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecListEnumField(r, depth + 1)
+    let f2 = imgDecOptInt(r, depth + 1)
+    let f3 = imgDecSpan(r, depth + 1)
+    EnumVariant(f0, f1, f2, f3)
+}
+
+fn imgEncEnumField(w: ImageOut, v: EnumField) {
+    imgEncString(w, v.name)
+    imgEncTypeExpr(w, v.ty)
+}
+
+fn imgDecEnumField(r: ImageIn, depth: int) -> EnumField {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecTypeExpr(r, depth + 1)
+    EnumField(f0, f1)
+}
+
+fn imgEncListEnumField(w: ImageOut, v: List<EnumField>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncEnumField(w, item)
+    }
+}
+
+fn imgDecListEnumField(r: ImageIn, depth: int) -> List<EnumField> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<EnumField>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecEnumField(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncOptInt(w: ImageOut, v: int?) {
+    match (v) {
+        case some(x) -> {
+            w.rawByte(1)
+            imgEncInt(w, x)
+        }
+        case none -> {
+            w.rawByte(0)
+        }
+    }
+}
+
+fn imgDecOptInt(r: ImageIn, depth: int) -> int? {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        return none
+    }
+    if (tag == 1) {
+        let v = imgDecInt(r, depth + 1)
+        return v
+    }
+    throw "image: invalid optional tag for int?"
+    none
+}
+
+fn imgEncListEnumVariant(w: ImageOut, v: List<EnumVariant>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncEnumVariant(w, item)
+    }
+}
+
+fn imgDecListEnumVariant(r: ImageIn, depth: int) -> List<EnumVariant> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<EnumVariant>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecEnumVariant(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncInterfaceDecl(w: ImageOut, v: InterfaceDecl) {
+    imgEncString(w, v.name)
+    imgEncSpan(w, v.span)
+    imgEncVisibility(w, v.visibility)
+    imgEncListGenericParam(w, v.generics)
+    imgEncListTypeExpr(w, v.extends)
+    imgEncListInterfaceMember(w, v.members)
+}
+
+fn imgDecInterfaceDecl(r: ImageIn, depth: int) -> InterfaceDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecSpan(r, depth + 1)
+    let f2 = imgDecVisibility(r, depth + 1)
+    let f3 = imgDecListGenericParam(r, depth + 1)
+    let f4 = imgDecListTypeExpr(r, depth + 1)
+    let f5 = imgDecListInterfaceMember(r, depth + 1)
+    InterfaceDecl(f0, f1, f2, f3, f4, f5)
+}
+
+fn imgEncInterfaceMember(w: ImageOut, v: InterfaceMember) {
+    match (v) {
+        case InterfaceMember.Method(m) -> {
+            w.rawByte(0)
+            imgEncMethodDecl(w, m)
+        }
+        case InterfaceMember.Property(name, ty, span) -> {
+            w.rawByte(1)
+            imgEncString(w, name)
+            imgEncTypeExpr(w, ty)
+            imgEncSpan(w, span)
+        }
+        case InterfaceMember.Const(name, value, span) -> {
+            w.rawByte(2)
+            imgEncString(w, name)
+            imgEncExpr(w, value)
+            imgEncSpan(w, span)
+        }
+    }
+}
+
+fn imgDecInterfaceMember(r: ImageIn, depth: int) -> InterfaceMember {
+    imgTooDeep(depth)
+    let tag = r.rawByte()
+    if (tag == 0) {
+        let f0 = imgDecMethodDecl(r, depth + 1)
+        return InterfaceMember.Method(f0)
+    }
+    if (tag == 1) {
+        let f0 = imgDecString(r, depth + 1)
+        let f1 = imgDecTypeExpr(r, depth + 1)
+        let f2 = imgDecSpan(r, depth + 1)
+        return InterfaceMember.Property(f0, f1, f2)
+    }
+    if (tag == 2) {
+        let f0 = imgDecString(r, depth + 1)
+        let f1 = imgDecExpr(r, depth + 1)
+        let f2 = imgDecSpan(r, depth + 1)
+        return InterfaceMember.Const(f0, f1, f2)
+    }
+    throw "image: invalid enum tag for InterfaceMember"
+
+}
+
+fn imgEncListInterfaceMember(w: ImageOut, v: List<InterfaceMember>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncInterfaceMember(w, item)
+    }
+}
+
+fn imgDecListInterfaceMember(r: ImageIn, depth: int) -> List<InterfaceMember> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<InterfaceMember>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecInterfaceMember(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+
+fn imgEncConstDecl(w: ImageOut, v: ConstDecl) {
+    imgEncString(w, v.name)
+    imgEncVisibility(w, v.visibility)
+    imgEncOptTypeExpr(w, v.ty)
+    imgEncExpr(w, v.value)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecConstDecl(r: ImageIn, depth: int) -> ConstDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecVisibility(r, depth + 1)
+    let f2 = imgDecOptTypeExpr(r, depth + 1)
+    let f3 = imgDecExpr(r, depth + 1)
+    let f4 = imgDecSpan(r, depth + 1)
+    ConstDecl(f0, f1, f2, f3, f4)
+}
+
+fn imgEncGlobalDecl(w: ImageOut, v: GlobalDecl) {
+    imgEncString(w, v.name)
+    imgEncVisibility(w, v.visibility)
+    imgEncOptTypeExpr(w, v.ty)
+    imgEncExpr(w, v.value)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecGlobalDecl(r: ImageIn, depth: int) -> GlobalDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecVisibility(r, depth + 1)
+    let f2 = imgDecOptTypeExpr(r, depth + 1)
+    let f3 = imgDecExpr(r, depth + 1)
+    let f4 = imgDecSpan(r, depth + 1)
+    GlobalDecl(f0, f1, f2, f3, f4)
+}
+
+fn imgEncAliasDecl(w: ImageOut, v: AliasDecl) {
+    imgEncString(w, v.name)
+    imgEncVisibility(w, v.visibility)
+    imgEncListString(w, v.generics)
+    imgEncTypeExpr(w, v.ty)
+    imgEncSpan(w, v.span)
+}
+
+fn imgDecAliasDecl(r: ImageIn, depth: int) -> AliasDecl {
+    imgTooDeep(depth)
+    let f0 = imgDecString(r, depth + 1)
+    let f1 = imgDecVisibility(r, depth + 1)
+    let f2 = imgDecListString(r, depth + 1)
+    let f3 = imgDecTypeExpr(r, depth + 1)
+    let f4 = imgDecSpan(r, depth + 1)
+    AliasDecl(f0, f1, f2, f3, f4)
+}
+
+fn imgEncListItem(w: ImageOut, v: List<Item>) {
+    w.ulen(len(v))
+    for (item in v) {
+        imgEncItem(w, item)
+    }
+}
+
+fn imgDecListItem(r: ImageIn, depth: int) -> List<Item> {
+    imgTooDeep(depth)
+    let n = r.count()
+    var out = List<Item>()
+    var i = 0
+    while (i < n) {
+        out.push(imgDecItem(r, depth + 1))
+        i = i + 1
+    }
+    out
+}
+

@@ -150,15 +150,15 @@ See [Packages](../packages/README.md) for the manifest and registry workflow.
 
 | Command | Output |
 | --- | --- |
-| `pklc --version`, `pklc -V`, `pklc version` | `pickle 0.3.2` |
+| `pklc --version`, `pklc -V`, `pklc version` | `pickle 0.4.0` |
 | `pklc help`, `pklc --help`, `pklc -h` | Usage summary |
-| `pklc jar` | Live diagnostics with a pickle theme: version, bundle seal, paths, test cache inventory and last failure |
-| `pklc doctor` | Version, targets, bundle, cache, project and last failure |
+| `pklc jar` | Live diagnostics with a pickle theme: version, image seal and hash, paths, test cache inventory and last failure |
+| `pklc doctor` | Version, targets, image hash and format, stdlib ABI, sources, project and last failure |
 | `pklc clean [--dry-run]` | Remove build and test caches and default executables |
 
-`pklc jar` reports the same live state as `pklc doctor` with a pickle theme. It prints the compiler version and host, the default target, whether the embedded bundle is sealed or the build is a source build, the source, cache and project locations, the number and total size of cached test harnesses, the pinned seed when there is one, and the last recorded error. It is safe to paste into a bug report, and it does not change any state.
+`pklc jar` reports the same live state as `pklc doctor` with a pickle theme. It prints the compiler version and host, the default target, whether the embedded stdlib image is sealed or the build is a source build, the image hash and format version, the stdlib ABI, the source and project locations, the number and total size of cached test harnesses, the pinned seed when there is one, and the last recorded error. It is safe to paste into a bug report, and it does not change any state.
 
-`pklc doctor` prints stable key/value lines for a bug report: the binary target, the supported build targets, the bundle hash or `none (source build)`, whether the sources come from the embedded bundle or the checkout the binary was built in, the cache and project directories, the checkout's pinned seed when there is one, and the last build or check failure. A failure is recorded only inside a project with a `picklescript.toml`, so a failed check in a scratch directory leaves nothing behind. `pklc clean` removes `.pickle/test`, `target/pickle-cache/pkl`, the recorded failure and the `.exe` a plain build leaves beside each source; `--dry-run` lists them instead.
+`pklc doctor` prints stable key/value lines for a bug report: the binary target, the supported build targets, the embedded image hash and format version (or `none (source build)`), the stdlib ABI, whether sources come from the embedded image or the checkout the binary was built in, the project directory, the checkout's pinned seed when there is one, and the last build or check failure. A failure is recorded only inside a project with a `picklescript.toml`, so a failed check in a scratch directory leaves nothing behind. `pklc clean` removes `.pickle/test`, `target/pickle-cache/pkl`, the recorded failure and the `.exe` a plain build leaves beside each source; `--dry-run` lists them instead.
 
 ## Diagnostics
 
@@ -174,8 +174,9 @@ These commands are for compiler development. They accept source files and print 
 | `pklc explain <code>` | Explain a diagnostic code |
 | `pklc history` | Show compiler history metadata |
 | `pklc builds` | Show build metadata |
+| `pklc image -o <path> [dir]` | Build the internal stdlib image from `runtime/` and `stdlib/` (release tooling) |
 
-The exact output of these commands is not a stable public interface.
+The exact output of these commands is not a stable public interface. `pklc image` writes an internal, compiler-version-locked image; it is not a public package or module format.
 
 `pklc lir` prints the plan the x64 selector compiles: frame shape, call clobbers, register pins, shadow-root cells, and the allocator's placement of every virtual value. The text is deterministic, so two runs or two compiler revisions can be diffed line by line. `--target win` and `--target linux` select the ABI the matching build uses; the default is the build target of the platform the compiler runs on. The dump covers the x64 selector only, so `linux-arm64` and `linux-riscv64` are rejected.
 
@@ -192,7 +193,7 @@ error[E0308] -- type mismatch in initializer: expected `int`, found `string`
     note: `string` does not satisfy `int`; use `as` for an explicit conversion
 ```
 
-The path, line, and column name the file that produced the diagnostic, which may be an imported module rather than the file on the command line. The caret sits under the first byte of the span, and tabs in the printed source line expand to four columns so the caret stays aligned. Notes come after the source block.
+The path, line, and column name the file that produced the diagnostic, which may be an imported module rather than the file on the command line. The caret sits under the first byte of the span, and tabs in the printed source line expand to four columns so the caret stays aligned. Notes come after the source block. Modules loaded from the embedded stdlib image have line tables but no source text, so their diagnostics print only the module path, line, and column, with no source line or caret.
 
 ### JSON diagnostics
 
@@ -225,6 +226,7 @@ A compiled program reads the runtime collector controls at startup. `pklc` reads
 | `PKL_NO_AUTO_GC` | Disables automatic collection. The heap grows until `gcCollect(true)` or exit. |
 | `PKL_GC_THRESHOLD` | Fixes the collection threshold in decimal bytes and disables the adaptive policy. |
 | `PKL_GIL` | `1` keeps the process-wide lock, serializing threads. |
+| `PKL_STDLIB_SOURCE` | `1` ignores the embedded stdlib image and resolves `runtime/` and `stdlib/` from source files, for standard library work. |
 | `PICKLE_TOKEN` | Registry API token used by `pklc publish`. |
 
 The package manager also reads `.pickle/token` in the project root when `PICKLE_TOKEN` is not set.

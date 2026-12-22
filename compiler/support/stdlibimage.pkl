@@ -1,0 +1,973 @@
+module compiler.support.stdlibimage
+
+import { VERSION, STDLIB_ABI_VERSION } from compiler.version
+import { DiagnosticSink } from compiler.support.diag
+import { ImageOut, ImageIn, imgEncProgram, imgDecProgram } from compiler.support.imagecodec
+import { Lexer } from compiler.syntax.lexer
+import { parse } from compiler.syntax.parsercore
+import * from compiler.syntax.ast
+import { sha256 } from std.crypto
+
+// The embedded stdlib image is an internal, compiler-version-locked container.
+// It carries every runtime/ and stdlib/ source module as a parsed AST plus a
+// line table, so a release compiler never parses the standard library at
+// runtime and never extracts source files to disk.
+//
+// Footer after the executable image:
+//   [sha256 32][blob length u64 LE 8][magic 8 "PKLIMG01"]
+//
+// Blob:
+//   magic 8 "PKLIMG01"
+//   format version u32
+//   stdlib ABI version u32
+//   total length u32
+//   module count u32
+//   min compiler version: u32 len, bytes
+//   max compiler version: u32 len, bytes
+//   directory: module count entries
+//     path length u32, path bytes
+//     block offset u32, block length u32
+//   module blocks, back to back, in directory order
+//
+// Module block:
+//   line count u32, line starts u32 * count
+//   source byte length u32
+//   string count u32, (length u32, bytes) * count
+//   AST data length u32, AST data bytes
+
+const IMAGE_MAGIC: string = "PKLIMG01"
+const IMAGE_FOOTER_MAGIC: string = "PKLIMG01"
+const IMAGE_FOOTER_BYTES: int = 48
+const IMAGE_FORMAT_VERSION: int = 1
+const MAX_IMAGE_BYTES: int = 134217728
+const MAX_MODULES: int = 4096
+const MAX_BLOCK_BYTES: int = 16777216
+const MAX_STRING_BYTES: int = 1048576
+const MAX_LINE_COUNT: int = 2000000
+const MAX_SOURCE_BYTES: int = 33554432
+const MAX_VERSION_BYTES: int = 64
+const MAX_PATH_BYTES: int = 512
+const LEGACY_FOOTER_MAGIC: string = "PKLSRC01"
+
+class ImageSourceFile {
+    var fullPath: string
+    var relPath: string
+
+    constructor(fullPath: string, relPath: string) {
+        this.fullPath = fullPath
+        this.relPath = relPath
+    }
+}
+
+class ImageBlock {
+    var relPath: string
+    var bytes: List<byte>
+
+    constructor(relPath: string, bytes: List<byte>) {
+        this.relPath = relPath
+        this.bytes = bytes
+    }
+}
+
+class ImageBuildResult {
+    var data: List<byte>
+    var hashHex: string
+    var moduleCount: int
+    var error: string
+
+    constructor(data: List<byte>, hashHex: string, moduleCount: int, error: string) {
+        this.data = data
+        this.hashHex = hashHex
+        this.moduleCount = moduleCount
+        this.error = error
+    }
+}
+
+class StdlibImageEntry {
+    var relPath: string
+    var offset: int
+    var length: int
+
+    constructor(relPath: string, offset: int, length: int) {
+        this.relPath = relPath
+        this.offset = offset
+        this.length = length
+    }
+}
+
+class StdlibImage {
+    var data: List<byte>
+    var formatVersion: int
+    var stdlibAbi: int
+    var minCompiler: string
+    var maxCompiler: string
+    var hashHex: string
+    var entryByPath: Map<string, StdlibImageEntry>
+    var paths: List<string>
+
+    constructor(data: List<byte>, formatVersion: int, stdlibAbi: int, minCompiler: string, maxCompiler: string, hashHex: string, entryByPath: Map<string, StdlibImageEntry>, paths: List<string>) {
+        this.data = data
+        this.formatVersion = formatVersion
+        this.stdlibAbi = stdlibAbi
+        this.minCompiler = minCompiler
+        this.maxCompiler = maxCompiler
+        this.hashHex = hashHex
+        this.entryByPath = entryByPath
+        this.paths = paths
+    }
+
+    fn hasModule(relPath: string) -> bool {
+        this.entryByPath.has(relPath)
+    }
+
+    fn hasPackage(dirRel: string) -> bool {
+        let prefix = dirRel + "/"
+        for (p in this.paths) {
+            if (imageStartsWith(p, prefix)) {
+                return true
+            }
+        }
+        false
+    }
+
+    fn packageChildren(dirRel: string) -> List<string> {
+        let prefix = dirRel + "/"
+        var out = List<string>()
+        for (p in this.paths) {
+            if (imageStartsWith(p, prefix) && imageEndsWith(p, ".pkl")) {
+                let rest = imageSubStr(p, len(prefix), len(p) - len(prefix))
+                if (imageIndexOfByte(rest, 47) < 0) {
+                    out.push(p)
+                }
+            }
+        }
+        imageSortStrings(out)
+        out
+    }
+}
+
+class ImageDecodeResult {
+    var program: Program?
+    var lineStarts: List<int>
+    var sourceLength: int
+    var error: string
+
+    constructor(program: Program?, lineStarts: List<int>, sourceLength: int, error: string) {
+        this.program = program
+        this.lineStarts = lineStarts
+        this.sourceLength = sourceLength
+        this.error = error
+    }
+}
+
+class ImageParseResult {
+    var image: StdlibImage?
+    var error: string
+
+    constructor(image: StdlibImage?, error: string) {
+        this.image = image
+        this.error = error
+    }
+}
+
+class ImageReadResult {
+    var present: bool
+    var image: StdlibImage?
+    var error: string
+
+    constructor(present: bool, image: StdlibImage?, error: string) {
+        this.present = present
+        this.image = image
+        this.error = error
+    }
+}
+
+// ---------------------------------------------------------------- byte helpers
+
+fn imageBytesString(data: List<byte>, start: int, count: int) -> string {
+    var out = bytes("")
+    var i = start
+    let end = start + count
+    while (i < end) {
+        out.push(data[i])
+        i = i + 1
+    }
+    str(out)
+}
+
+fn imageStartsWith(s: string, prefix: string) -> bool {
+    let sb = bytes(s)
+    let pb = bytes(prefix)
+    if (len(pb) > len(sb)) {
+        return false
+    }
+    var i = 0
+    while (i < len(pb)) {
+        if (sb[i] != pb[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn imageEndsWith(s: string, suffix: string) -> bool {
+    let sb = bytes(s)
+    let fb = bytes(suffix)
+    if (len(fb) > len(sb)) {
+        return false
+    }
+    var i = 0
+    while (i < len(fb)) {
+        if (sb[len(sb) - len(fb) + i] != fb[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn imageSubStr(s: string, start: int, count: int) -> string {
+    let bs = bytes(s)
+    var out = bytes("")
+    var i = 0
+    while (i < count && start + i < len(bs)) {
+        out.push(bs[start + i])
+        i = i + 1
+    }
+    str(out)
+}
+
+fn imageIndexOfByte(s: string, want: int) -> int {
+    let bs = bytes(s)
+    var i = 0
+    while (i < len(bs)) {
+        if ((bs[i] as int) == want) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn imagePathBase(p: string) -> string {
+    let bs = bytes(p)
+    var last = -1
+    var i = 0
+    while (i < len(bs)) {
+        let c = bs[i] as int
+        if (c == 47 || c == 92) {
+            last = i
+        }
+        i = i + 1
+    }
+    imageSubStr(p, last + 1, len(bs) - last - 1)
+}
+
+fn imageByteLess(a: string, b: string) -> bool {
+    let x = bytes(a)
+    let y = bytes(b)
+    var n = len(x)
+    if (len(y) < n) {
+        n = len(y)
+    }
+    var i = 0
+    while (i < n) {
+        let xb = x[i] as int
+        let yb = y[i] as int
+        if (xb != yb) {
+            return xb < yb
+        }
+        i = i + 1
+    }
+    len(x) < len(y)
+}
+
+fn imageSortStrings(xs: List<string>) {
+    var i = 1
+    while (i < len(xs)) {
+        let v = xs[i]
+        var j = i - 1
+        while (j >= 0 && imageByteLess(v, xs[j])) {
+            xs[j + 1] = xs[j]
+            j = j - 1
+        }
+        xs[j + 1] = v
+        i = i + 1
+    }
+}
+
+fn imageHexOfBytes(data: List<byte>, start: int, count: int) -> string {
+    let digits = "0123456789abcdef"
+    var out = ""
+    var i = start
+    let end = start + count
+    while (i < end) {
+        let v = data[i] as int
+        out = out + imageSubStr(digits, v / 16, 1) + imageSubStr(digits, v % 16, 1)
+        i = i + 1
+    }
+    out
+}
+
+fn imageHashHexOf(data: List<byte>) -> string {
+    let digest = sha256(data)
+    imageHexOfBytes(digest, 0, len(digest))
+}
+
+fn imageAppendU32(out: List<byte>, value: int) {
+    if (value < 0 || value > 4294967295) {
+        throw "image: value out of range"
+    }
+    out.push((value & 255) as byte)
+    out.push(((value / 256) & 255) as byte)
+    out.push(((value / 65536) & 255) as byte)
+    out.push(((value / 16777216) & 255) as byte)
+}
+
+fn imageAppendVarint(out: List<byte>, value: int) {
+    if (value < 0) {
+        throw "image: negative varint"
+    }
+    var n = value
+    while (n >= 128) {
+        out.push(((n % 128) + 128) as byte)
+        n = n / 128
+    }
+    out.push(n as byte)
+}
+
+fn imageAppendStringBytes(out: List<byte>, s: string) {
+    for (b in bytes(s)) {
+        out.push(b)
+    }
+}
+
+fn imageAppendU32String(out: List<byte>, s: string) {
+    let bs = bytes(s)
+    imageAppendU32(out, len(bs))
+    for (b in bs) {
+        out.push(b)
+    }
+}
+
+fn imageSafeRelPath(rel: string) -> bool {
+    if (rel == "") {
+        return false
+    }
+    if (!imageStartsWith(rel, "runtime/") && !imageStartsWith(rel, "stdlib/")) {
+        return false
+    }
+    if (!imageEndsWith(rel, ".pkl")) {
+        return false
+    }
+    let bs = bytes(rel)
+    var start = 0
+    var i = 0
+    while (i <= len(bs)) {
+        let atEnd = i == len(bs)
+        var c = 47
+        if (!atEnd) {
+            c = bs[i] as int
+        }
+        if (atEnd || c == 47) {
+            if (i == start) {
+                return false
+            }
+            let part = imageSubStr(rel, start, i - start)
+            if (part == "." || part == "..") {
+                return false
+            }
+            start = i + 1
+        } else if (c == 92 || c == 58 || c < 32 || c == 127) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn imageVersionPart(v: string, index: int) -> (int, int) {
+    // Returns (numeric value of the index-th dot part, index of the next part).
+    let bs = bytes(v)
+    var part = 0
+    var i = 0
+    var seen = 0
+    var start = 0
+    while (i <= len(bs)) {
+        let atEnd = i == len(bs)
+        var c = 0
+        if (!atEnd) {
+            c = bs[i] as int
+        }
+        if (atEnd || c == 46 || c == 45 || c == 43) {
+            if (seen == index) {
+                return (part, i)
+            }
+            seen = seen + 1
+            part = 0
+            if (atEnd || c != 46) {
+                return (-1, i)
+            }
+            start = i + 1
+        } else if (c >= 48 && c <= 57) {
+            part = part * 10 + (c - 48)
+        } else {
+            return (-1, i)
+        }
+        i = i + 1
+    }
+    (-1, len(bs))
+}
+
+fn imageVersionCmp(a: string, b: string) -> int {
+    var i = 0
+    while (i < 3) {
+        let (pa, _) = imageVersionPart(a, i)
+        let (pb, _) = imageVersionPart(b, i)
+        if (pa < 0 || pb < 0) {
+            if (imageByteLess(a, b)) {
+                return -1
+            }
+            if (imageByteLess(b, a)) {
+                return 1
+            }
+            return 0
+        }
+        if (pa < pb) {
+            return -1
+        }
+        if (pa > pb) {
+            return 1
+        }
+        i = i + 1
+    }
+    // The numeric triple matches; compare the remainder byte-wise.
+    let sa = imageVersionSuffix(a)
+    let sb = imageVersionSuffix(b)
+    if (sa == sb) {
+        return 0
+    }
+    if (imageByteLess(sa, sb)) {
+        return -1
+    }
+    1
+}
+
+fn imageVersionSuffix(v: string) -> string {
+    let bs = bytes(v)
+    var i = 0
+    var dots = 0
+    while (i < len(bs)) {
+        let c = bs[i] as int
+        if (c == 46) {
+            dots = dots + 1
+            if (dots >= 3) {
+                return imageSubStr(v, i + 1, len(bs) - i - 1)
+            }
+        } else if (c == 45 || c == 43) {
+            return imageSubStr(v, i, len(bs) - i)
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn imageVersionTextOk(s: string) -> bool {
+    let bs = bytes(s)
+    if (len(bs) == 0 || len(bs) > MAX_VERSION_BYTES) {
+        return false
+    }
+    for (b in bs) {
+        let c = b as int
+        if (c < 33 || c > 126) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- active image
+
+// A managed top-level var is registered as a GC root by the emitter. A class
+// static cell is not traced, so the active image must live here rather than in
+// a static field.
+var activeStdlibImages: List<StdlibImage> = []
+
+fn activeStdlibImage() -> StdlibImage? {
+    if (len(activeStdlibImages) > 0) {
+        return activeStdlibImages[0]
+    }
+    none
+}
+
+fn stdlibImageActive() -> bool {
+    len(activeStdlibImages) > 0
+}
+
+fn setActiveStdlibImage(img: StdlibImage) {
+    activeStdlibImages = [img]
+}
+
+fn clearActiveStdlibImage() {
+    activeStdlibImages = []
+}
+
+// ---------------------------------------------------------------- decoding
+
+fn decodeStdlibModule(img: StdlibImage, relPath: string, base: int) -> ImageDecodeResult {
+    match (img.entryByPath.get(relPath)) {
+        case none -> {
+            return ImageDecodeResult(none, List<int>(), 0, "module `" + relPath + "` is not in the embedded stdlib image")
+        }
+        case some(entry) -> {
+            try {
+                let r = ImageIn(img.data, entry.offset, entry.offset + entry.length, List<string>(), base)
+                let lineCount = r.u32()
+                if (lineCount < 1 || lineCount > MAX_LINE_COUNT) {
+                    throw "bad line table count"
+                }
+                if (lineCount > r.end - r.pos) {
+                    throw "truncated line table"
+                }
+                var starts = List<int>()
+                var prev = -1
+                var li = 0
+                while (li < lineCount) {
+                    let delta = r.ulen()
+                    if (li == 0) {
+                        if (delta != 0) {
+                            throw "line table does not start at zero"
+                        }
+                        prev = 0
+                    } else {
+                        if (delta <= 0) {
+                            throw "line table is not increasing"
+                        }
+                        prev = prev + delta
+                    }
+                    starts.push(prev)
+                    li = li + 1
+                }
+                let sourceLength = r.u32()
+                if (sourceLength <= 0 || sourceLength > MAX_SOURCE_BYTES) {
+                    throw "bad source length"
+                }
+                if (prev > sourceLength) {
+                    throw "line table extends past the source"
+                }
+                let stringCount = r.u32()
+                if (stringCount > MAX_LINE_COUNT || stringCount > (r.end - r.pos) / 4) {
+                    throw "truncated string table"
+                }
+                var strings = List<string>()
+                var si = 0
+                while (si < stringCount) {
+                    let slen = r.u32()
+                    if (slen > MAX_STRING_BYTES || slen > r.end - r.pos) {
+                        throw "bad string length"
+                    }
+                    strings.push(imageBytesString(img.data, r.pos, slen))
+                    r.pos = r.pos + slen
+                    si = si + 1
+                }
+                let dataLen = r.u32()
+                if (dataLen <= 0 || dataLen > MAX_BLOCK_BYTES) {
+                    throw "bad AST block length"
+                }
+                let dataStart = r.pos
+                if (dataLen != r.end - dataStart) {
+                    throw "AST block length does not match module block"
+                }
+                let dr = ImageIn(img.data, dataStart, dataStart + dataLen, strings, base)
+                dr.sourceLength = sourceLength
+                let prog = imgDecProgram(dr, 0)
+                if (dr.pos != dr.end) {
+                    throw "trailing AST data"
+                }
+                return ImageDecodeResult(prog, starts, sourceLength, "")
+            } catch (e) {
+                return ImageDecodeResult(none, List<int>(), 0, "module `" + relPath + "`: " + e)
+            }
+        }
+    }
+    ImageDecodeResult(none, List<int>(), 0, "module `" + relPath + "` is not in the embedded stdlib image")
+}
+
+fn parseStdlibImageBody(blob: List<byte>, hashHex: string) -> ImageParseResult {
+    let total = len(blob)
+    if (total < 24) {
+        return ImageParseResult(none, "image is truncated")
+    }
+    if (total > MAX_IMAGE_BYTES) {
+        return ImageParseResult(none, "image is larger than the allowed maximum")
+    }
+    if (imageBytesString(blob, 0, 8) != IMAGE_MAGIC) {
+        return ImageParseResult(none, "wrong image magic")
+    }
+    try {
+        let r = ImageIn(blob, 8, total, List<string>(), 0)
+        let formatVersion = r.u32()
+        let stdlibAbi = r.u32()
+        let totalLength = r.u32()
+        let moduleCount = r.u32()
+        if (formatVersion != IMAGE_FORMAT_VERSION) {
+            return ImageParseResult(none, "unsupported stdlib image format version " + str(formatVersion) + " (this compiler supports " + str(IMAGE_FORMAT_VERSION) + ")")
+        }
+        if (totalLength != total) {
+            return ImageParseResult(none, "image length field does not match the blob")
+        }
+        if (stdlibAbi != STDLIB_ABI_VERSION) {
+            return ImageParseResult(none, "stdlib image ABI " + str(stdlibAbi) + " does not match compiler ABI " + str(STDLIB_ABI_VERSION))
+        }
+        if (moduleCount < 1 || moduleCount > MAX_MODULES) {
+            return ImageParseResult(none, "bad module count")
+        }
+        let minLen = r.u32()
+        if (minLen < 1 || minLen > MAX_VERSION_BYTES || minLen > r.end - r.pos) {
+            return ImageParseResult(none, "bad minimum compiler version")
+        }
+        let minCompiler = imageBytesString(blob, r.pos, minLen)
+        r.pos = r.pos + minLen
+        let maxLen = r.u32()
+        if (maxLen < 1 || maxLen > MAX_VERSION_BYTES || maxLen > r.end - r.pos) {
+            return ImageParseResult(none, "bad maximum compiler version")
+        }
+        let maxCompiler = imageBytesString(blob, r.pos, maxLen)
+        r.pos = r.pos + maxLen
+        if (!imageVersionTextOk(minCompiler) || !imageVersionTextOk(maxCompiler)) {
+            return ImageParseResult(none, "bad compiler version range")
+        }
+        if (imageVersionCmp(VERSION, minCompiler) < 0 || imageVersionCmp(VERSION, maxCompiler) > 0) {
+            return ImageParseResult(none, "stdlib image requires compiler " + minCompiler + " through " + maxCompiler + ", this is " + VERSION)
+        }
+        var entries = List<StdlibImageEntry>()
+        var byPath = Map<string, StdlibImageEntry>()
+        var mi = 0
+        while (mi < moduleCount) {
+            let pathLen = r.u32()
+            if (pathLen < 1 || pathLen > MAX_PATH_BYTES || pathLen > r.end - r.pos) {
+                return ImageParseResult(none, "bad module path length")
+            }
+            let rel = imageBytesString(blob, r.pos, pathLen)
+            r.pos = r.pos + pathLen
+            if (!imageSafeRelPath(rel)) {
+                return ImageParseResult(none, "unsafe module path `" + rel + "`")
+            }
+            if (byPath.has(rel)) {
+                return ImageParseResult(none, "duplicate module `" + rel + "`")
+            }
+            let offset = r.u32()
+            let length = r.u32()
+            if (length < 1 || length > MAX_BLOCK_BYTES || offset > total || length > total - offset) {
+                return ImageParseResult(none, "module `" + rel + "` has an out-of-range block")
+            }
+            let entry = StdlibImageEntry(rel, offset, length)
+            entries.push(entry)
+            byPath[rel] = entry
+            mi = mi + 1
+        }
+        let dirEnd = r.pos
+        var expectedOffset = dirEnd
+        for (entry in entries) {
+            if (entry.offset != expectedOffset) {
+                return ImageParseResult(none, "module `" + entry.relPath + "` block is not contiguous")
+            }
+            expectedOffset = expectedOffset + entry.length
+        }
+        if (expectedOffset != total) {
+            return ImageParseResult(none, "image has trailing bytes")
+        }
+        var paths = List<string>()
+        for (entry in entries) {
+            paths.push(entry.relPath)
+        }
+        imageSortStrings(paths)
+        return ImageParseResult(StdlibImage(blob, formatVersion, stdlibAbi, minCompiler, maxCompiler, hashHex, byPath, paths), "")
+    } catch (e) {
+        return ImageParseResult(none, e)
+    }
+}
+
+/// Parse an image blob after checking its SHA-256 against `expectedHashHex`.
+/// Callers must pass the hash from the executable footer or a test fixture;
+/// parsing never runs before the checksum comparison.
+fn loadStdlibImageBytes(blob: List<byte>, expectedHashHex: string) -> ImageParseResult {
+    if (len(blob) == 0) {
+        return ImageParseResult(none, "image is empty")
+    }
+    if (len(blob) > MAX_IMAGE_BYTES) {
+        return ImageParseResult(none, "image is larger than the allowed maximum")
+    }
+    let actual = imageHashHexOf(blob)
+    if (actual != expectedHashHex) {
+        return ImageParseResult(none, "image checksum mismatch (expected " + expectedHashHex + ", got " + actual + ")")
+    }
+    parseStdlibImageBody(blob, actual)
+}
+
+// ---------------------------------------------------------------- footer
+
+fn readEmbeddedImage(exePath: string) -> ImageReadResult {
+    if (exePath == "") {
+        return ImageReadResult(false, none, "")
+    }
+    match (read_file(exePath)) {
+        case none -> {
+            return ImageReadResult(false, none, "")
+        }
+        case some(exe) -> {
+            let raw = bytes(exe)
+            let total = len(raw)
+            if (total < IMAGE_FOOTER_BYTES) {
+                return ImageReadResult(false, none, "")
+            }
+            let footerStart = total - IMAGE_FOOTER_BYTES
+            let magic = imageBytesString(raw, total - 8, 8)
+            if (magic == LEGACY_FOOTER_MAGIC) {
+                return ImageReadResult(true, none, "the legacy embedded source bundle is no longer supported")
+            }
+            if (magic != IMAGE_FOOTER_MAGIC) {
+                return ImageReadResult(false, none, "")
+            }
+            let hashHex = imageHexOfBytes(raw, footerStart, 32)
+            let lenLo = (raw[footerStart + 32] as int) + (raw[footerStart + 33] as int) * 256 + (raw[footerStart + 34] as int) * 65536 + (raw[footerStart + 35] as int) * 16777216
+            for (j in range(4)) {
+                if ((raw[footerStart + 36 + j] as int) != 0) {
+                    return ImageReadResult(true, none, "image length is out of range")
+                }
+            }
+            if (lenLo <= 0 || lenLo > MAX_IMAGE_BYTES) {
+                return ImageReadResult(true, none, "image length is out of range")
+            }
+            if (lenLo > total - IMAGE_FOOTER_BYTES) {
+                return ImageReadResult(true, none, "image length is past the start of the executable")
+            }
+            let blobStart = total - IMAGE_FOOTER_BYTES - lenLo
+            var blob = List<byte>()
+            var i = 0
+            while (i < lenLo) {
+                blob.push(raw[blobStart + i])
+                i = i + 1
+            }
+            let parsed = loadStdlibImageBytes(blob, hashHex)
+            if (let some(img) = parsed.image) {
+                return ImageReadResult(true, img, "")
+            }
+            return ImageReadResult(true, none, parsed.error)
+        }
+    }
+    ImageReadResult(false, none, "")
+}
+
+/// Read the executable footer and make a valid image active. Returns an empty
+/// string on success, including a source build with no footer. A present but
+/// malformed image returns a non-empty error and leaves no active image.
+fn activateEmbeddedImage(exePath: string) -> string {
+    clearActiveStdlibImage()
+    let read = readEmbeddedImage(exePath)
+    if (read.error != "") {
+        return read.error
+    }
+    if (read.present) {
+        if (let some(img) = read.image) {
+            setActiveStdlibImage(img)
+        }
+    }
+    ""
+}
+
+fn imageFooterBytes(hashBytes: List<byte>, length: int) -> List<byte> {
+    var out = List<byte>()
+    var i = 0
+    while (i < 32) {
+        out.push(hashBytes[i])
+        i = i + 1
+    }
+    let v = length
+    out.push((v & 255) as byte)
+    out.push(((v / 256) & 255) as byte)
+    out.push(((v / 65536) & 255) as byte)
+    out.push(((v / 16777216) & 255) as byte)
+    out.push(0 as byte)
+    out.push(0 as byte)
+    out.push(0 as byte)
+    out.push(0 as byte)
+    imageAppendStringBytes(out, IMAGE_FOOTER_MAGIC)
+    out
+}
+
+// ---------------------------------------------------------------- writing
+
+fn imageCollectSources(dir: string, relDir: string, out: List<ImageSourceFile>) {
+    if (let some(entries) = list_dir(dir)) {
+        var names = List<string>()
+        for (e in entries) {
+            names.push(e)
+        }
+        imageSortStrings(names)
+        for (e in names) {
+            let name = imagePathBase(e)
+            let rel = relDir + "/" + name
+            if (imageEndsWith(name, ".pkl")) {
+                out.push(ImageSourceFile(e, rel))
+            } else {
+                if (let some(_) = list_dir(e)) {
+                    imageCollectSources(e, rel, out)
+                }
+            }
+        }
+    }
+}
+
+fn imageLineStarts(src: string) -> List<int> {
+    var starts = List<int>()
+    starts.push(0)
+    let bs = bytes(src)
+    var i = 0
+    while (i < len(bs)) {
+        if ((bs[i] as int) == 10) {
+            starts.push(i + 1)
+        }
+        i = i + 1
+    }
+    starts
+}
+
+fn imageEncodeBlock(relPath: string, src: string) -> List<byte> {
+    let diags = DiagnosticSink()
+    diags.addSource(0, relPath, src)
+    let lx = Lexer(bytes(src), 0, 0, none, range(0), 0)
+    let toks = lx.run()
+    if (len(lx.badSpans) > 0) {
+        throw "lexical error in " + relPath
+    }
+    match (parse(toks, diags)) {
+        case none -> {
+            throw "parse error in " + relPath + ": " + diags.renderAll()
+        }
+        case some(prog) -> {
+            let w = ImageOut()
+            w.spanBase = 0
+            imgEncProgram(w, prog)
+            var block = List<byte>()
+            let starts = imageLineStarts(src)
+            imageAppendU32(block, len(starts))
+            var prevStart = 0
+            for (s in starts) {
+                imageAppendVarint(block, s - prevStart)
+                prevStart = s
+            }
+            imageAppendU32(block, len(bytes(src)))
+            imageAppendU32(block, len(w.strings))
+            for (s in w.strings) {
+                imageAppendU32String(block, s)
+            }
+            imageAppendU32(block, len(w.data))
+            for (b in w.data) {
+                block.push(b)
+            }
+            block
+        }
+    }
+}
+
+/// Build an image with explicit version fields. Tests use this to construct
+/// deliberate ABI and version mismatch images; the release writer calls
+/// `buildStdlibImage`, which uses the current compiler constants.
+fn buildStdlibImageEx(root: string, minCompiler: string, maxCompiler: string, stdlibAbi: int, formatVersion: int) -> ImageBuildResult {
+    try {
+        if (!imageVersionTextOk(minCompiler) || !imageVersionTextOk(maxCompiler)) {
+            return ImageBuildResult(List<byte>(), "", 0, "bad compiler version range")
+        }
+        if (imageVersionCmp(minCompiler, maxCompiler) > 0) {
+            return ImageBuildResult(List<byte>(), "", 0, "compiler version range is reversed")
+        }
+        var files = List<ImageSourceFile>()
+        imageCollectSources(root + "/runtime", "runtime", files)
+        imageCollectSources(root + "/stdlib", "stdlib", files)
+        if (len(files) == 0) {
+            return ImageBuildResult(List<byte>(), "", 0, "no runtime/ or stdlib/ modules found")
+        }
+        if (len(files) > MAX_MODULES) {
+            return ImageBuildResult(List<byte>(), "", 0, "too many modules for the image")
+        }
+        var sorted = List<ImageSourceFile>()
+        var rels = List<string>()
+        for (f in files) {
+            if (!imageSafeRelPath(f.relPath)) {
+                return ImageBuildResult(List<byte>(), "", 0, "unsafe module path `" + f.relPath + "`")
+            }
+            rels.push(f.relPath)
+        }
+        imageSortStrings(rels)
+        for (rel in rels) {
+            for (f in files) {
+                if (f.relPath == rel) {
+                    sorted.push(f)
+                    break
+                }
+            }
+        }
+        var blocks = List<ImageBlock>()
+        for (f in sorted) {
+            match (read_file(f.fullPath)) {
+                case none -> {
+                    return ImageBuildResult(List<byte>(), "", 0, "cannot read " + f.relPath)
+                }
+                case some(src) -> {
+                    let block = imageEncodeBlock(f.relPath, src)
+                    if (len(block) > MAX_BLOCK_BYTES) {
+                        return ImageBuildResult(List<byte>(), "", 0, "module `" + f.relPath + "` block is too large")
+                    }
+                    blocks.push(ImageBlock(f.relPath, block))
+                }
+            }
+        }
+        let minBytes = bytes(minCompiler)
+        let maxBytes = bytes(maxCompiler)
+        var dirSize = 0
+        var blocksSize = 0
+        for (b in blocks) {
+            dirSize = dirSize + 4 + len(bytes(b.relPath)) + 8
+            blocksSize = blocksSize + len(b.bytes)
+        }
+        let headerSize = 24 + 4 + len(minBytes) + 4 + len(maxBytes) + dirSize
+        let totalLength = headerSize + blocksSize
+        if (totalLength > MAX_IMAGE_BYTES || totalLength > 4294967295) {
+            return ImageBuildResult(List<byte>(), "", 0, "image would exceed the maximum size")
+        }
+        var image = List<byte>()
+        imageAppendStringBytes(image, IMAGE_MAGIC)
+        imageAppendU32(image, formatVersion)
+        imageAppendU32(image, stdlibAbi)
+        imageAppendU32(image, totalLength)
+        imageAppendU32(image, len(blocks))
+        imageAppendU32String(image, minCompiler)
+        imageAppendU32String(image, maxCompiler)
+        var offset = headerSize
+        for (b in blocks) {
+            imageAppendU32String(image, b.relPath)
+            imageAppendU32(image, offset)
+            imageAppendU32(image, len(b.bytes))
+            offset = offset + len(b.bytes)
+        }
+        for (b in blocks) {
+            for (v in b.bytes) {
+                image.push(v)
+            }
+        }
+        if (len(image) != totalLength) {
+            return ImageBuildResult(List<byte>(), "", 0, "internal image length mismatch")
+        }
+        let hashHex = imageHashHexOf(image)
+        return ImageBuildResult(image, hashHex, len(blocks), "")
+    } catch (e) {
+        return ImageBuildResult(List<byte>(), "", 0, e)
+    }
+    ImageBuildResult(List<byte>(), "", 0, "cannot build the stdlib image")
+}
+
+fn buildStdlibImage(root: string) -> ImageBuildResult {
+    buildStdlibImageEx(root, VERSION, VERSION, STDLIB_ABI_VERSION, IMAGE_FORMAT_VERSION)
+}

@@ -12,6 +12,7 @@ version = 1
 name = "acme/json"
 version = "1.2.0"
 module = "json"
+stdlib_abi = 1
 install = ".pickle/packages/acme/json/1.2.0"
 crate = ".pickle/packages/acme/json/1.2.0"
 download = "https://registry.example/archives/acme/json/1.2.0.zip"
@@ -27,6 +28,7 @@ The file starts with `version = 1`. Each package is one `[[package]]` table. Ent
 | `name` | `vendor/package` identity |
 | `version` | Exact resolved version |
 | `module` | Import name derived from the package name |
+| `stdlib_abi` | Standard library ABI version the entry was locked against |
 | `install` | Project-relative extraction directory |
 | `crate` | Project-relative crate root the compiler should read |
 | `download` | HTTPS archive URL |
@@ -61,7 +63,9 @@ A malformed lockfile is rejected rather than partially trusted:
 error: picklescript.lock is invalid; run `pklc update` to regenerate it
 ```
 
-Validation covers the package name, version, module name, install path, crate path, download URL, and digest. An entry whose `module` is not the derived import name for its package is rejected, so a lockfile cannot map a package onto another crate's import path. Install and crate paths must stay under the project root.
+Validation covers the package name, version, module name, `stdlib_abi`, install path, crate path, download URL, and digest. An entry whose `module` is not the derived import name for its package is rejected, so a lockfile cannot map a package onto another crate's import path. Install and crate paths must stay under the project root.
+
+`pklc add`, `install`, `update`, and `remove` record the compiler's `STDLIB_ABI_VERSION` in each entry as `stdlib_abi`. Loading an entry recorded for a different ABI fails with an error that names the package and both ABI versions instead of installing or building it; run `pklc update` to resolve the package for the current compiler.
 
 ## Update and remove
 

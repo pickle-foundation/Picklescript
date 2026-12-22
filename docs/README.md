@@ -2,7 +2,7 @@
 
 PickleScript is a small, statically typed programming language with classes, structs, enums, interfaces, generics, exceptions, tasks, and a batteries-included standard library. The compiler is self-hosted: it is written in PickleScript and builds itself from a committed seed. It builds self-contained executables and native DLL or shared-object libraries.
 
-This documentation describes version `0.3.2` and the behavior of the current compiler. Where a feature is incomplete, the page says so instead of describing an intended design.
+This documentation describes version `0.4.0` and the behavior of the current compiler. Where a feature is incomplete, the page says so instead of describing an intended design.
 
 ## Start here
 
@@ -55,6 +55,8 @@ Version `0.3.0` added native library output. `pklc build --dll` writes a Windows
 Version `0.3.1` adds the optional shared runtime, signed release manifests, JSON diagnostics, `pklc doctor` and `pklc clean`, and one release driver for every host. `pklc build --dll --shared-runtime` or `pklc build --so --shared-runtime` writes `pickle_runtime.dll` or `libpickle_runtime.so` beside the library and links the library against it, so the runtime is deployed once instead of inside every library. See [Native libraries and C interop](language/interop.md), [Command line](getting-started/cli.md), and [Release verification](getting-started/installation.md#verify-a-release).
 
 Version `0.3.2` closes the defects that were listed in [Limitations](language/limitations.md): float literals accept digit separators, an explicit `-> ()` is a working unit function, `none` is accepted for a raw pointer default or initializer, and the checker proves a local is assigned before it is read. A type name in a `match` arm, a rest parameter, and a struct `constructor` or `init` block are now rejected with the real cause, and `x == none` and `some(x)` name the supported forms. It adds no language feature.
+
+Version `0.4.0` makes release compilers source-free: the runtime and standard library travel as a verified internal image rather than extracted source. `pklc doctor` and `pklc jar` report the image hash, format version, and stdlib ABI. Corrupt or incompatible images fail closed, and diagnostics for image modules show the module path, line, and column without a source snippet or caret. Set `PKL_STDLIB_SOURCE=1` to keep a source-based build for standard library work. Lockfiles record `stdlib_abi` and reject packages recorded for another compiler ABI.
 
 ## Conventions
 

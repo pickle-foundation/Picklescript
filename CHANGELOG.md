@@ -9,10 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The runtime and standard library are embedded in release compilers as a
+  verified image rather than extracted from source. The image carries parsed
+  modules and line tables, is checked against its SHA-256 before parsing, and
+  validates format version, stdlib ABI, compiler version range, module paths,
+  section bounds, and AST data before use. Corrupt or incompatible images fail
+  closed with a diagnostic.
+- `STDLIB_ABI_VERSION` is part of the compiler version metadata. Package
+  lockfiles record `stdlib_abi` per entry, and an entry recorded for another
+  ABI is rejected with an error naming the package and both ABI versions.
+- Diagnostics for modules loaded from the embedded image report the module
+  path, line, and column without a source line or caret.
+- `pklc image -o <path> [dir]` builds the internal stdlib image for release
+  tooling.
+- `PKL_STDLIB_SOURCE=1` makes a release compiler resolve `runtime.*` and
+  `std.*` from source files for standard library work.
+- `pklc doctor` and `pklc jar` report the embedded image hash, format version,
+  stdlib ABI, and module count. A source build reports no image.
 - `pklc jar` reports live diagnostics instead of a fixed banner: compiler
-  version and host, default target, bundle seal and hash, source, cache and
-  project locations, the cached test harness count and size, the pinned
-  seed, and the last recorded error. A source build reports the jar as open.
+  version and host, default target, image seal and hash, source and project
+  locations, the cached test harness count and size, the pinned seed, the
+  last recorded error, and the compiler ABI metadata.
+
+### Changed
+
+- Release builds append one stdlib image to each host compiler. The image is
+  target-independent and serves Windows x64, Linux x86-64, Linux AArch64, and
+  Linux riscv64.
+- `pklc` no longer writes runtime or standard library files to the install
+  directory or a cache at startup; release builds use the embedded image in
+  place.
+
+### Removed
+
+- The embedded `PKLSRCB1` source bundle, its `PKLSRC01` footer,
+  `SRC_BUNDLE_SHA`, first-run source extraction, and the extraction cache.
+  `tools/release/pklc_image.ps1` replaces the source bundle packer.
 
 ## [0.3.2] - 2026-12-15
 

@@ -121,10 +121,6 @@ try {
     if ($pinned -ne $seedHash) { Fail "seed pin mismatch: expected $pinned got $seedHash" }
     Add-Line "seed: $seedRel sha256 $seedHash (pinned)"
 
-    $bundleHash = (& powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" 2>&1 | Select-Object -Last 1)
-    if ($LASTEXITCODE -ne 0) { Fail "source bundle hash failed" }
-    Add-Line "bundle-sha256: $bundleHash"
-
     if (-not $Compiler) {
         if ($SkipBuild) {
             $Compiler = "dist\pklc.exe"
@@ -155,20 +151,43 @@ try {
     Add-Line "compiler: $Compiler sha256 $compilerHash size $compilerSize"
     Add-Line "compiler-version: $compilerVersion"
 
+    $imagePath = Join-Path $work "stdlib.img"
+    Invoke-Step "stdlib-image" {
+        $imageLog = & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode build -Compiler $Compiler -Out $imagePath 2>&1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $imagePath)) { throw ("image build failed: " + (($imageLog | Out-String).Trim())) }
+        $imageHash = Get-Sha256 $imagePath
+        "$((Get-Item -LiteralPath $imagePath).Length) bytes sha256 $imageHash"
+    }
+    Add-Line "stdlib-image-sha256: $(Get-Sha256 $imagePath)"
+
     if (-not $SkipFixedPoint) {
         Invoke-Step "fixed-point" {
             $gen1 = Join-Path $work "fp1\pklc.exe"
+            $raw1 = Join-Path $work "fp1\pklc-raw.exe"
             $gen2 = Join-Path $work "fp2\pklc.exe"
+            $raw2 = Join-Path $work "fp2\pklc-raw.exe"
+            $gen3 = Join-Path $work "fp3\pklc.exe"
+            $raw3 = Join-Path $work "fp3\pklc-raw.exe"
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $gen1) | Out-Null
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $gen2) | Out-Null
-            & $Compiler build "cli\pklc.pkl" -o $gen1 | Out-Null
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $gen1)) { throw "generation 1 build failed" }
-            & $gen1 build "cli\pklc.pkl" -o $gen2 | Out-Null
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $gen2)) { throw "generation 2 build failed" }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $gen3) | Out-Null
+            & $Compiler build "cli\pklc.pkl" -o $raw1 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $raw1)) { throw "generation 1 build failed" }
+            & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode append -Image $imagePath -Exe $raw1 -Out $gen1 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $gen1)) { throw "generation 1 image append failed" }
+            & $gen1 build "cli\pklc.pkl" -o $raw2 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $raw2)) { throw "generation 2 build failed" }
+            & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode append -Image $imagePath -Exe $raw2 -Out $gen2 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $gen2)) { throw "generation 2 image append failed" }
+            & $gen2 build "cli\pklc.pkl" -o $raw3 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $raw3)) { throw "generation 3 build failed" }
+            & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode append -Image $imagePath -Exe $raw3 -Out $gen3 | Out-Null
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $gen3)) { throw "generation 3 image append failed" }
             $h1 = Get-Sha256 $gen1
             $h2 = Get-Sha256 $gen2
-            if ($h1 -ne $h2) { throw "generations differ: $h1 vs $h2" }
-            "sha256 $h1 size $((Get-Item -LiteralPath $gen2).Length) both generations identical"
+            $h3 = Get-Sha256 $gen3
+            if ($h2 -ne $h3) { throw "source-free generations differ: $h2 vs $h3" }
+            "sha256 $h2 size $((Get-Item -LiteralPath $gen3).Length) source-free generations 2 and 3 identical (gen1 $h1)"
         }
     }
 
@@ -231,8 +250,8 @@ try {
             foreach ($h in $crossHosts) {
                 $bundled = $h.Path + "-bundled"
                 Remove-Item -LiteralPath $bundled -Force -ErrorAction SilentlyContinue
-                & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -Mode append -Exe $h.Path -Out $bundled | Out-Null
-                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bundled)) { throw "bundle append failed for $($h.Name)" }
+                & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode append -Image $imagePath -Exe $h.Path -Out $bundled | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bundled)) { throw "image append failed for $($h.Name)" }
                 $remoteFiles.Add($bundled)
             }
             $hello = Join-Path $work "hello.pkl"
@@ -249,8 +268,8 @@ try {
             & scp @sshBase $hello "${RemoteHost}:${remoteDir}/hello.pkl" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "scp hello failed" }
 
-            # Run each bundled host compiler in its own empty directory so the
-            # extracted source cache cannot come from the checkout.
+            # Run each image-carrying host compiler in its own empty directory
+            # so it cannot resolve runtime or stdlib from a checkout.
             $targets = @(
                 @{ runner = "$remoteDir/pklc-linux-bundled"; qemu = ""; label = "linux-x64" },
                 @{ runner = "$remoteDir/pklc-linux-arm64-bundled"; qemu = "qemu-aarch64"; label = "linux-arm64-qemu" },
@@ -286,8 +305,8 @@ try {
                 }
                 $bundled = $host.Path + "-bundled"
                 Remove-Item -LiteralPath $bundled -Force -ErrorAction SilentlyContinue
-                & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_bundle.ps1" -Mode append -Exe $host.Path -Out $bundled | Out-Null
-                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bundled)) { throw "bundle append failed for $($t.name)" }
+                & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\pklc_image.ps1" -Mode append -Image $imagePath -Exe $host.Path -Out $bundled | Out-Null
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bundled)) { throw "image append failed for $($t.name)" }
                 $empty = Join-Path $work ("run-" + $t.label)
                 Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue
                 New-Item -ItemType Directory -Force -Path $empty | Out-Null

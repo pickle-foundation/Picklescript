@@ -109,7 +109,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 
 The resulting development compiler is written to `dist/pklc.exe` and uses the repository's runtime and standard library sources.
 
-Release builds produce standalone executables.
+Release builds carry the runtime and standard library as a verified embedded image, so the executable works from any directory without a source checkout.
 
 ## Testing
 

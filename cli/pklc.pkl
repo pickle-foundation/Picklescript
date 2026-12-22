@@ -1,6 +1,6 @@
 module cli.pklc
 
-import { VERSION } from compiler.version
+import { VERSION, STDLIB_ABI_VERSION } from compiler.version
 import { Lexer } from compiler.syntax.lexer
 import { LexedToken, canonTok } from compiler.syntax.token
 import { DiagnosticSink, bareDiagnosticJson } from compiler.support.diag
@@ -16,8 +16,9 @@ import { catalogue, explainById, normalizeId } from compiler.support.error
 import { splitLines, subStr } from compiler.front
 import { renderHistory, renderBuilds, renderExplainHistory, gitRoot, historyFor } from cli.commands.history
 import { JarInventory, jarInventory, jarSizeText } from cli.commands.jardiag
+import { activeStdlibImage, activateEmbeddedImage, buildStdlibImage } from compiler.support.stdlibimage
 import { currentDir } from std.process
-import { sha256, randomBytes } from std.crypto
+import { randomBytes } from std.crypto
 import { StringBuilder } from std.text.stringbuilder
 import { checkModuleText, newObjs, lowerWindowsArtifact, linkArtifact, frontendEmit, splitSharedRuntime, sharedRuntimeName, linkRuntimeArtifact, runtimeExportsOf } from cli.commands.buildlib
 import { parseBuildOptions, defaultBuildTarget, normalizeTarget, buildPlatformForTarget, hostTag } from cli.commands.buildcmd
@@ -667,14 +668,6 @@ fn runLirCmd(argv: List<string>) {
 
 // ------------------------------------------------------- release compiler/CLI
 
-/// SHA-256 of the bundled stdlib/runtime source blob. It is appended after the
-/// compiler image as `[blob][sha256 32][length 8 LE][magic 8]`; the cache
-/// directory is keyed by this constant so a warm cache needs no image read.
-const SRC_BUNDLE_SHA: string = "9356e64d48dd9abf02aac3fb959b87c1ce602d8f597a6c94870f4cc27b48828c"
-const SRC_FOOTER_MAGIC: string = "PKLSRC01"
-const SRC_FOOTER_BYTES: int = 48
-const SRC_BUNDLE_MAGIC: string = "PKLSRCB1"
-
 /// A line on the console. `runtime.io.abi_stdio` owns whether that is
 /// `WriteConsoleW` (Windows) or a UTF-8 write to fd 1 (POSIX). On Windows the
 /// console path refuses when stdout is a pipe or a file, and the `println`
@@ -825,326 +818,6 @@ fn pklcEnv(key: string) -> string? {
     value
 }
 
-/// Create `<base>\PickleScript\runtime`, or none when the base is not
-/// writable. The caller tries the next base in turn.
-fn pklcTryCacheBase(base: string) -> string? {
-    let root = pklcJoin(base, "PickleScript")
-    let dir = pklcJoin(root, "runtime")
-    if (!abiFileExists(root)) {
-        mkdir(root)
-    }
-    if (!abiFileExists(dir)) {
-        mkdir(dir)
-    }
-    if (!abiFileExists(dir)) {
-        return none
-    }
-    dir
-}
-
-fn pklcCacheDir() -> string? {
-    if (let some(v) = pklcEnv("LOCALAPPDATA")) {
-        if (let some(d) = pklcTryCacheBase(v)) {
-            return d
-        }
-    }
-    if (let some(v) = pklcEnv("XDG_CACHE_HOME")) {
-        if (let some(d) = pklcTryCacheBase(v)) {
-            return d
-        }
-    }
-    if (let some(v) = pklcEnv("HOME")) {
-        if (let some(d) = pklcTryCacheBase(v)) {
-            return d
-        }
-    }
-    if (let some(v) = pklcEnv("TEMP")) {
-        if (let some(d) = pklcTryCacheBase(v)) {
-            return d
-        }
-    }
-    let selfPath = exePath()
-    if (selfPath != "") {
-        if (let some(d) = pklcTryCacheBase(pklcDirOf(selfPath))) {
-            return d
-        }
-    }
-    none
-}
-
-// ------------------------------------------------------- bundled source tree
-
-fn pklcU32(bs: List<byte>, off: int) -> int {
-    var v = bs[off] as int
-    v = v + (bs[off + 1] as int) * 256
-    v = v + (bs[off + 2] as int) * 65536
-    v = v + (bs[off + 3] as int) * 16777216
-    v
-}
-
-/// Create `full` and every missing ancestor. `mkdir` makes one level and fails
-/// when the directory already exists, so the caller cannot rely on a sorted
-/// entry list to have created the parents first.
-fn pklcEnsureDir(full: string) -> bool {
-    if (abiFileExists(full)) {
-        return true
-    }
-    let parent = pklcDirOf(full)
-    if (parent != "") {
-        if (!pklcEnsureDir(parent)) {
-            return false
-        }
-    }
-    let _ = mkdir(full)
-    abiFileExists(full)
-}
-
-/// A bundle path component that Win32 would reinterpret as a device or as a
-/// different name. `CON`, `con.txt`, `NUL.`, and `COM1` all reach devices, and
-/// trailing dots or spaces are stripped before the filesystem sees them.
-fn pklcReservedName(part: string) -> bool {
-    let t = lowerText(part)
-    var stem = t
-    let dot = indexOfText(t, ".")
-    if (dot >= 0) {
-        stem = t.substring(0, dot)
-    }
-    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") {
-        return true
-    }
-    if (stem == "conin$" || stem == "conout$" || stem == "clock$") {
-        return true
-    }
-    if (len(stem) == 4 && (startsWithText(stem, "com") || startsWithText(stem, "lpt"))) {
-        let d = stem[3] as int
-        if (d >= 49 && d <= 57) {
-            return true
-        }
-    }
-    endsWithText(part, ".") || endsWithText(part, " ")
-}
-
-/// A bundle-relative source path that stays beneath the extraction root. The
-/// format uses backslashes, but both separators are accepted and every
-/// component is checked: no empty, `.`, or `..` component, no drive letter,
-/// colon (NTFS stream), control byte, or reserved device name. Rejecting the
-/// separators' edge cases also rejects absolute and UNC forms.
-fn pklcSafeSourcePath(rel: string) -> bool {
-    if (rel == "") {
-        return false
-    }
-    let bs = bytes(rel)
-    var start = 0
-    var i = 0
-    while (i <= len(bs)) {
-        let atEnd = i == len(bs)
-        var c = 47
-        if (!atEnd) {
-            c = bs[i] as int
-        }
-        if (atEnd || c == 47 || c == 92) {
-            if (i == start) {
-                return false
-            }
-            let part = subStr(rel, start, i - start)
-            if (part == "." || part == ".." || pklcReservedName(part)) {
-                return false
-            }
-            start = i + 1
-        } else if (c < 32 || c == 127 || c == 58) {
-            return false
-        }
-        i = i + 1
-    }
-    true
-}
-
-/// Unpack `PKLSRCB1`: a 12-byte header (`magic`, u32 entry count) followed by
-/// `[u32 pathLen][u32 dataLen][path][data]` entries. Paths are relative and use
-/// backslashes.
-///
-/// The payload is hashed before the first write and must match the hash the
-/// executable was built with; the footer's own hash field is not trusted. Each
-/// path is then checked against `pklcSafeSourcePath`, and a repeated path is
-/// refused rather than silently overwritten, so a repacked executable cannot
-/// write outside the extraction root or smuggle in a second version of a file.
-fn pklcUnpackSources(blob: string, root: string) -> bool {
-    let bb = bytes(blob)
-    if (pklcHex(sha256(bb), 0, 32) != SRC_BUNDLE_SHA) {
-        return false
-    }
-    if (len(bb) < 12) {
-        return false
-    }
-    if (subStr(blob, 0, 8) != SRC_BUNDLE_MAGIC) {
-        return false
-    }
-    let count = pklcU32(bb, 8)
-    if (count > len(bb) / 9) {
-        return false
-    }
-    var seen = Map<string, bool>()
-    var pos = 12
-    var i = 0
-    while (i < count) {
-        if (pos + 8 > len(bb)) {
-            return false
-        }
-        let pathLen = pklcU32(bb, pos)
-        let dataLen = pklcU32(bb, pos + 4)
-        pos = pos + 8
-        if (pathLen == 0 || pos + pathLen + dataLen > len(bb)) {
-            return false
-        }
-        let rel = subStr(blob, pos, pathLen)
-        pos = pos + pathLen
-        let data = subStr(blob, pos, dataLen)
-        pos = pos + dataLen
-        if (!pklcSafeSourcePath(rel)) {
-            return false
-        }
-        let key = lowerText(replaceText(rel, "\\", "/"))
-        if (seen.has(key)) {
-            return false
-        }
-        seen[key] = true
-        let full = pklcJoin(root, rel)
-        if (!pklcEnsureDir(pklcDirOf(full))) {
-            return false
-        }
-        if (!write_file(full, data)) {
-            return false
-        }
-        i = i + 1
-    }
-    true
-}
-
-/// Create `<base>\PickleScript\sources`, or none when the base is not writable.
-fn pklcTrySourcesBase(base: string) -> string? {
-    let root = pklcJoin(base, "PickleScript")
-    let dir = pklcJoin(root, "sources")
-    if (!abiFileExists(root)) {
-        mkdir(root)
-    }
-    if (!abiFileExists(dir)) {
-        mkdir(dir)
-    }
-    if (!abiFileExists(dir)) {
-        return none
-    }
-    dir
-}
-
-fn pklcSourcesBase() -> string? {
-    if (let some(v) = pklcEnv("LOCALAPPDATA")) {
-        if (let some(d) = pklcTrySourcesBase(v)) {
-            return d
-        }
-    }
-    if (let some(v) = pklcEnv("TEMP")) {
-        if (let some(d) = pklcTrySourcesBase(v)) {
-            return d
-        }
-    }
-    let selfPath = exePath()
-    if (selfPath != "") {
-        if (let some(d) = pklcTrySourcesBase(pklcDirOf(selfPath))) {
-            return d
-        }
-    }
-    none
-}
-
-fn pklcSourceRoot() -> string? {
-    if (let some(dir) = pklcSourcesBase()) {
-        return pklcJoin(dir, "src-" + SRC_BUNDLE_SHA)
-    }
-    none
-}
-
-/// Extract the bundled stdlib/runtime sources once per bundle hash. The stamp
-/// is written last, so an interrupted extraction is redone in full next time.
-///
-/// The executable is the authority. A cache is reused only when the running
-/// image carries a matching footer, so a source-built CLI ignores a stale cache
-/// left by an older release instead of shadowing the checkout with that
-/// release's runtime.
-fn pklcExtractSources() -> string? {
-    let selfPath = exePath()
-    if (selfPath == "") {
-        return none
-    }
-    if (let some(exe) = read_file(selfPath)) {
-        let total = len(exe)
-        if (total > SRC_FOOTER_BYTES) {
-            let srcFooter = subStr(exe, total - SRC_FOOTER_BYTES, SRC_FOOTER_BYTES)
-            if (subStr(srcFooter, 40, 8) == SRC_FOOTER_MAGIC) {
-                let sb = bytes(srcFooter)
-                var srcLen = 0
-                var j = 7
-                while (j >= 0) {
-                    srcLen = srcLen * 256 + (sb[32 + j] as int)
-                    j = j - 1
-                }
-                let blobStart = total - SRC_FOOTER_BYTES - srcLen
-                if (srcLen > 0 && blobStart >= 0) {
-                    let hash = pklcHex(sb, 0, 32)
-                    if (hash != SRC_BUNDLE_SHA) {
-                        println("pklc: embedded source hash mismatch")
-                        return none
-                    }
-                    var root = ""
-                    var have = false
-                    if (let some(d) = pklcSourceRoot()) {
-                        root = d
-                        have = true
-                    }
-                    if (!have) {
-                        return none
-                    }
-                    let stamp = pklcJoin(root, ".complete")
-                    if (abiFileExists(stamp)) {
-                        // The stamp names the bundle the cache was extracted
-                        // from. A missing or different stamp means a partial,
-                        // stale, or planted tree; fall through to the
-                        // remove-and-recreate path below.
-                        if (let some(t) = read_file(stamp)) {
-                            if (t == SRC_BUNDLE_SHA) {
-                                return root
-                            }
-                        }
-                    }
-                    let blob = subStr(exe, blobStart, srcLen)
-                    // A root without `.complete` is a partial or planted tree.
-                    // Remove it first so extraction starts from a directory
-                    // this process created, never through pre-existing links.
-                    if (abiFileExists(root)) {
-                        if (!removeTree(root)) {
-                            println("pklc: cannot clear source cache " + root)
-                            return none
-                        }
-                    }
-                    if (!abiFileExists(root)) {
-                        mkdir(root)
-                    }
-                    if (!abiFileExists(root)) {
-                        println("pklc: cannot create source cache " + root)
-                        return none
-                    }
-                    if (pklcUnpackSources(blob, root)) {
-                        let _ = write_file(stamp, SRC_BUNDLE_SHA)
-                        return root
-                    }
-                    let _ = removeTree(root)
-                    println("pklc: cannot extract the bundled sources")
-                    return none
-                }
-            }
-        }
-    }
-    none
-}
 
 /// True when `dir` is a checkout root: it carries the workspace manifest and
 /// the two source trees the always-imported runtime prelude needs.
@@ -1161,9 +834,9 @@ fn pklcIsCheckoutRoot(dir: string) -> bool {
     abiFileExists(pklcJoin(dir, "stdlib"))
 }
 
-/// Point the frontend at the extracted bundle. A portable tree that still has
-/// `stdlib\` and `runtime\` next to the executable keeps working: when there is
-/// no embedded blob, the exe directory set by `main` stays in effect.
+/// Activate the embedded stdlib image when the executable carries one, then
+/// point the frontend at the checkout when there is one. `PKL_STDLIB_SOURCE=1`
+/// skips the image, so stdlib work can still build from the source tree.
 ///
 /// A source-built CLI has no footer. Its checkout is the nearest ancestor of
 /// the executable that carries the workspace manifest and both source trees,
@@ -1171,19 +844,68 @@ fn pklcIsCheckoutRoot(dir: string) -> bool {
 /// the tree the CLI was built in. Leaving `workspaceRoot` at `dist\` would
 /// point the manifest lookup at a directory with no manifest at all.
 fn pklcEnsureWorkspace() {
-    if (let some(root) = pklcExtractSources()) {
-        setWorkspaceRoot(root)
-        return
+    let exe = exePath()
+    if (exe != "" && getEnvText("PKL_STDLIB_SOURCE") != "1") {
+        let err = activateEmbeddedImage(exe)
+        if (err != "") {
+            println("pklc: embedded stdlib image error: " + err)
+            exit(1)
+        }
     }
     if (let some(root) = pklcCheckoutRoot()) {
         setWorkspaceRoot(root)
+    } else if (exe != "") {
+        setWorkspaceRoot(pklcDirOf(exe))
     }
 }
 
+/// Write the embedded stdlib image for every runtime/ and stdlib/ source
+/// module. Used by the release flow; the image format is internal and
+/// compiler-version-locked.
+fn pklcRunImage(argv: List<string>) {
+    var output = ""
+    var root = "."
+    var i = 1
+    while (i < len(argv)) {
+        let a = argv[i]
+        if (a == "-o" || a == "--out") {
+            if (i + 1 >= len(argv)) {
+                println("pklc: usage: pklc image [-o <path>] [<root>]")
+                exit(1)
+            }
+            output = argv[i + 1]
+            i = i + 2
+        } else if (a == "-h" || a == "--help") {
+            println("pklc: usage: pklc image [-o <path>] [<root>]")
+            return
+        } else if (pklcStartsWith(a, "-")) {
+            println("pklc: unexpected argument: " + a)
+            exit(1)
+        } else {
+            root = a
+            i = i + 1
+        }
+    }
+    if (output == "") {
+        println("pklc: usage: pklc image [-o <path>] [<root>]")
+        exit(1)
+    }
+    let result = buildStdlibImage(root)
+    if (result.error != "") {
+        println("pklc: image: " + result.error)
+        exit(1)
+    }
+    if (!write_file(output, str(result.data))) {
+        println("pklc: cannot write " + output)
+        exit(1)
+    }
+    println("wrote " + output + " (" + str(result.moduleCount) + " modules, " + str(len(result.data)) + " bytes, sha256 " + result.hashHex + ")")
+}
+
 /// The nearest checkout root above the executable: the directory with the
-/// workspace manifest and both source trees. A release bundle extracts to the
-/// cache instead and has no checkout, so callers that only need a source-tree
-/// value treat `none` as "not in a checkout".
+/// workspace manifest and both source trees. A release binary carries an
+/// embedded image instead and has no checkout, so callers that only need a
+/// source-tree value treat `none` as "not in a checkout".
 fn pklcCheckoutRoot() -> string? {
     let selfPath = exePath()
     if (selfPath == "") {
@@ -1670,28 +1392,28 @@ fn pklcRecordFailure(message: string) {
     }
 }
 
-/// One command a user can paste into an issue: version, targets, bundle,
+/// One command a user can paste into an issue: version, targets, image,
 /// cache and project locations, and the last recorded failure.
 fn pklcRunDoctor() {
     println("PickleScript " + VERSION + " (" + hostTag() + ")")
     println("default target  " + defaultBuildTarget())
     println("targets         win, linux, linux-arm64, linux-riscv64")
-    let embedded = pklcExtractSources()
-    if (let some(root) = embedded) {
-        println("bundle          " + SRC_BUNDLE_SHA)
-        println("sources         " + root + " (extracted)")
+    if (let some(img) = activeStdlibImage()) {
+        println("image           " + img.hashHex)
+        println("image format    " + str(img.formatVersion))
+        println("stdlib abi      " + str(img.stdlibAbi))
+        println("sources         embedded image (" + str(len(img.paths)) + " modules)")
     } else {
-        println("bundle          none (source build)")
+        if (getEnvText("PKL_STDLIB_SOURCE") == "1") {
+            println("image           disabled (PKL_STDLIB_SOURCE=1)")
+        } else {
+            println("image           none (source build)")
+        }
         if (let some(root) = pklcCheckoutRoot()) {
             println("sources         " + root + " (checkout)")
         } else {
             println("sources         not available")
         }
-    }
-    if (let some(cache) = pklcCacheDir()) {
-        println("cache           " + cache)
-    } else {
-        println("cache           unavailable")
     }
     let project = pklcProjectRoot()
     println("project         " + project)
@@ -1710,31 +1432,31 @@ fn pklcRunDoctor() {
 }
 
 /// The playful face of `doctor`: the same live state, with the embedded
-/// bundle reported as jar integrity and the test cache counted.
+/// image reported as jar integrity and the test cache counted.
 fn pklcRunJar() {
     pklcSayLine("🥒 Pickle Jar Diagnostics")
     println("")
     println("PickleScript     " + VERSION + " (" + hostTag() + ")")
     println("Default target   " + defaultBuildTarget())
     println("Targets          win, linux, linux-arm64, linux-riscv64")
-    let embedded = pklcExtractSources()
-    if (let some(root) = embedded) {
+    if (let some(img) = activeStdlibImage()) {
         println("Jar integrity    sealed")
-        println("Bundle           " + SRC_BUNDLE_SHA)
-        println("Sources          " + root + " (extracted)")
+        println("Image            " + img.hashHex)
+        println("Image format     " + str(img.formatVersion))
+        println("Stdlib ABI       " + str(img.stdlibAbi))
+        println("Sources          embedded image (" + str(len(img.paths)) + " modules)")
     } else {
-        println("Jar integrity    open (source build)")
-        println("Bundle           none")
+        if (getEnvText("PKL_STDLIB_SOURCE") == "1") {
+            println("Jar integrity    open (source override)")
+        } else {
+            println("Jar integrity    open (source build)")
+        }
+        println("Image            none")
         if (let some(root) = pklcCheckoutRoot()) {
             println("Sources          " + root + " (checkout)")
         } else {
             println("Sources          not available")
         }
-    }
-    if (let some(cache) = pklcCacheDir()) {
-        println("Cache            " + cache)
-    } else {
-        println("Cache            unavailable")
     }
     let project = pklcProjectRoot()
     println("Project          " + project)
@@ -2039,8 +1761,9 @@ fn pklcHelp() {
     println("  pklc search [query]                search the registry")
     println("  pklc publish [--repo <url>]        submit the repo to the registry")
     println("  pklc jar                           pickle diagnostics")
-    println("  pklc doctor                        print version, bundle, cache and last error")
+    println("  pklc doctor                        print version, stdlib image, cache and last error")
     println("  pklc clean [--dry-run]             remove build and test caches")
+    println("  pklc image -o <path> [dir]         build the internal stdlib image (release tooling)")
     println("  pklc --version                     print the version")
     println("  pklc help                          show this help")
     println("")
@@ -2087,10 +1810,15 @@ fn main() {
         pklcHelp()
         return
     }
+    if (cmd == "image") {
+        pklcRunImage(argv)
+        return
+    }
     if (cmd == "jar") {
         // The banner is the one place with non-ASCII output. A console needs
         // `WriteConsoleW` for the pickle; redirected output keeps the plain
         // UTF-8 path.
+        pklcEnsureWorkspace()
         pklcRunJar()
         return
     }
