@@ -2,9 +2,23 @@
 
 **A statically typed, self-hosted programming language.**
 
-PickleScript is a compiled programming language and native toolchain. Its compiler, runtime, CLI and standard library are written in PickleScript itself.
+PickleScript is a compiled programming language and native toolchain. The compiler, runtime, CLI, and standard library are written in PickleScript itself, and the compiler rebuilds itself from a committed bootstrap seed. It is still pre-1.0, so the language and toolchain are changing.
 
-It features native code generation, type inference, automatic memory management, concurrency, C interoperability and a growing package ecosystem.
+## Goals
+
+- Keep the whole toolchain in PickleScript: compiler, runtime, CLI, and standard library.
+- Build standalone native programs and native libraries without a C compiler, LLVM, or an external assembler and linker.
+- Provide a practical standard library for files, networking, HTTP, TLS, JSON, crypto, text, collections, and concurrency.
+- Support C interoperability for programs that need to call system libraries or expose a native library interface.
+- Keep the build reproducible and understandable: a pinned seed, no external build chain, and documentation in the repository.
+
+## What it solves
+
+- **Self-hosting without a separate implementation.** The compiler is written in the language it compiles and can rebuild itself.
+- **Native output with one tool.** `pklc` writes PE/COFF and ELF objects and links executables, DLLs, and shared objects directly.
+- **Fewer runtime dependencies.** Programs link the runtime and standard library modules they use; shared runtime output is available when a library needs to deploy the runtime separately.
+- **A single language across the stack.** Application code, standard library, runtime, and compiler use the same type system and tooling.
+- **Multiple targets from the same compiler code.** Builds are supported for Windows x86-64 and Linux on x86-64, AArch64, and RISC-V 64.
 
 ## Explore
 
