@@ -54,7 +54,7 @@ pklc help
 Expected version for this documentation:
 
 ```text
-pickle 0.4.0
+pickle 0.4.1
 ```
 
 ## Linux x86-64

@@ -1,6 +1,6 @@
 # Limitations
 
-This page records behavior that is missing, inconsistent, or surprising in `0.4.0`. Each entry describes the current implementation, not a planned change.
+This page records behavior that is missing, inconsistent, or surprising in `0.4.1`. Each entry describes the current implementation, not a planned change.
 
 ## Types and values
 

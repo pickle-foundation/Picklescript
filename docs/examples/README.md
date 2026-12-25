@@ -6,7 +6,7 @@ Each example is a complete program. The `modules` example has two files. Run a s
 pklc run examples/hello.pkl
 ```
 
-All examples were compiled and run with the Windows x64 compiler for version `0.4.0`. Output shown below is the output of that run. Programs that read or write files use paths relative to the working directory.
+All examples were compiled and run with the Windows x64 compiler for version `0.4.1`. Output shown below is the output of that run. Programs that read or write files use paths relative to the working directory.
 
 | Example | Shows |
 | --- | --- |

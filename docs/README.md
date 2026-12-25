@@ -2,7 +2,7 @@
 
 PickleScript is a small, statically typed programming language with classes, structs, enums, interfaces, generics, exceptions, tasks, and a batteries-included standard library. The compiler is self-hosted: it is written in PickleScript and builds itself from a committed seed. It builds self-contained executables and native DLL or shared-object libraries.
 
-This documentation describes version `0.4.0` and the behavior of the current compiler. Where a feature is incomplete, the page says so instead of describing an intended design.
+This documentation describes version `0.4.1` and the behavior of the current compiler. Where a feature is incomplete, the page says so instead of describing an intended design.
 
 ## Start here
 
