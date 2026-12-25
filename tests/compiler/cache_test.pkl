@@ -1,6 +1,7 @@
 module compiler.cache_test
 
 import { fingerprint, lookup, store, recordedDeps, hashOf, lessBytes, sortStrings, ensureDir, canonDepPath, depsKey } from compiler.support.cache
+import { toHex } from std.text.format
 
 /// A directory only this test uses. Entries are content-keyed, so a leftover
 /// file from a previous run is harmless; the tests that need a path to be absent
@@ -47,11 +48,54 @@ fn orNoDeps(v: List<string>?) -> int {
     len(v ?? List<string>())
 }
 
-test fn hash_is_stable_and_content_sensitive() {
+fn containsText(s: string, sub: string) -> bool {
+    let a = bytes(s)
+    let b = bytes(sub)
+    if (len(b) == 0) {
+        return true
+    }
+    if (len(b) > len(a)) {
+        return false
+    }
+    var i = 0
+    while (i + len(b) <= len(a)) {
+        var j = 0
+        var ok = true
+        while (j < len(b)) {
+            if (a[i + j] != b[j]) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if (ok) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// The pre-migration key scheme: FNV-1a32 as minimal lowercase hex.
+fn legacyHashOf(s: string) -> string {
+    var h = 2166136261
+    let bs = bytes(s)
+    var i = 0
+    while (i < len(bs)) {
+        h = (h ^ (bs[i] as int)) & 4294967295
+        h = (h * 16777619) & 4294967295
+        i = i + 1
+    }
+    toHex(h)
+}
+
+test fn hash_is_stable_and_versioned() {
     expect(hashOf("pickle") == hashOf("pickle")).toBe(true)
     expect(hashOf("pickle") == hashOf("picklec")).toBe(false)
-    // The digest becomes a file name, so it has to be non-empty text.
-    expect(len(hashOf("pickle")) > 0).toBe(true)
+    // Version tag plus the first 16 bytes of SHA-256 in lowercase hex.
+    expect(hashOf("pickle")).toBe("v2-6d08a4e630e4aa0d5cd873e65aea0a23")
+    expect(len(hashOf("pickle"))).toBe(35)
+    expect(legacyHashOf("pickle") != hashOf("pickle")).toBe(true)
 }
 
 test fn stamps_sort_bytewise() {
@@ -133,9 +177,10 @@ test fn recorded_deps_round_trips_and_replaces() {
     expect(orNoDeps(recordedDeps(dir, entry))).toBe(1)
 }
 
-/// The runtime has no atomic rename, so an interrupted write leaves a file whose
-/// header still matches but whose payload stops early. Serving that would hand
-/// the caller a truncated module, so the length in the header is what decides.
+/// New writes are atomic, but a file damaged by something else can still have
+/// a header that matches and a payload that stops early. Serving that would
+/// hand the caller a truncated module, so the length in the header is what
+/// decides.
 test fn lookup_rejects_a_truncated_entry() {
     let dir = scratch("torn")
     let a = write(dir + "/a.pkl", "one")
@@ -155,13 +200,69 @@ test fn lookup_rejects_a_foreign_header() {
     let a = write(dir + "/a.pkl", "one")
     let b = write(dir + "/b.pkl", "b")
     // An entry filed under this key whose header describes other inputs: the file
-    // name is only a hint, the header decides.
+    // name is only a hint, the header decides. A truncated-key collision has
+    // this shape and costs a miss, never a wrong program.
     if (let some(mine) = fingerprint("irx", one(a))) {
         if (let some(theirs) = fingerprint("irx", one(b))) {
             write_file(dir + "/" + hashOf(mine) + ".txt", str(2) + "\n" + theirs + "\n\nhi")
         }
     }
     expect(orNone(lookup(dir, "irx", one(a)))).toBe("<none>")
+}
+
+test fn legacy_fnv_entries_are_stale_misses() {
+    let dir = scratch("legacy")
+    let a = write(dir + "/a.pkl", "one")
+    let entry = dir + "/entry.pkl"
+    let deps = one(a)
+    delete(dir + "/" + depsKey(entry) + ".deps")
+    if (let some(want) = fingerprint("irx", deps)) {
+        delete(dir + "/" + hashOf(want) + ".txt")
+        // A valid-looking entry written under the old FNV name and sidecar.
+        let oldBody = str(len(bytes("old body\n"))) + "\n" + want + "\n\n" + "old body\n"
+        write_file(dir + "/" + legacyHashOf(want) + ".txt", oldBody)
+        write_file(dir + "/" + legacyHashOf(canonDepPath(entry)) + ".deps", canonDepPath(a) + "\n")
+    }
+    expect(orNone(lookup(dir, "irx", deps))).toBe("<none>")
+    expect(orNoDeps(recordedDeps(dir, entry))).toBe(0)
+    // A new store writes the versioned key and sidecar; the old files stay put
+    // until `pklc clean --cache` removes the directory.
+    store(dir, "irx", entry, deps, "new body\n")
+    expect(orNone(lookup(dir, "irx", deps))).toBe("new body\n")
+    expect(orNoDeps(recordedDeps(dir, entry))).toBe(1)
+}
+
+test fn store_replaces_atomically_and_leaves_no_temp_files() {
+    let dir = scratch("atomic")
+    let a = write(dir + "/a.pkl", "one")
+    let entry = dir + "/entry.pkl"
+    let deps = one(a)
+    store(dir, "irx", entry, deps, "first\n")
+    expect(orNone(lookup(dir, "irx", deps))).toBe("first\n")
+    // Same fingerprint, new payload: the atomic replace must swap the body and
+    // its new length header as one file.
+    store(dir, "irx", entry, deps, "second payload\n")
+    expect(orNone(lookup(dir, "irx", deps))).toBe("second payload\n")
+    match (list_dir(dir)) {
+        case some(entries) -> {
+            for (e in entries) {
+                expect(containsText(e, ".tmp-")).toBe(false)
+            }
+        }
+        case none -> expect(false).toBe(true)
+    }
+}
+
+test fn leftover_temp_files_do_not_affect_lookup() {
+    let dir = scratch("tempfile")
+    let a = write(dir + "/a.pkl", "one")
+    let deps = one(a)
+    store(dir, "irx", dir + "/entry.pkl", deps, "body\n")
+    if (let some(want) = fingerprint("irx", deps)) {
+        let key = hashOf(want)
+        write_file(dir + "/" + key + ".txt.tmp-1-1", "partial")
+        expect(orNone(lookup(dir, "irx", deps))).toBe("body\n")
+    }
 }
 
 test fn canonical_dep_paths_drop_dots_and_keep_traversal() {

@@ -58,6 +58,8 @@ Version `0.3.2` closes the defects that were listed in [Limitations](language/li
 
 Version `0.4.0` makes release compilers source-free: the runtime and standard library travel as a verified internal image rather than extracted source. `pklc doctor` and `pklc jar` report the image hash, format version, and stdlib ABI. Corrupt or incompatible images fail closed, and diagnostics for image modules show the module path, line, and column without a source snippet or caret. Set `PKL_STDLIB_SOURCE=1` to keep a source-based build for standard library work. Lockfiles record `stdlib_abi` and reject packages recorded for another compiler ABI.
 
+Version `0.4.1` hardens `std.crypto`: streaming SHA-1, SHA-256, SHA-384, and SHA-512 plus streaming HMAC classes, HKDF-SHA256/512, `secureZero` for raw buffers, bounded `randomBytes`, and documented constant-time behavior. Persisted lowering cache keys and test harness tags use a versioned truncated SHA-256 with atomic cache writes, and `pklc clean --cache` removes only the cache directories.
+
 ## Conventions
 
 - Code blocks marked `pkl` are PickleScript.

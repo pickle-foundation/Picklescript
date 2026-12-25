@@ -2,8 +2,9 @@ module compiler.support.cache
 
 import { splitLines, subStr } from compiler.front
 import { parseIntLiteral } from compiler.syntax.token
-import { toHex } from std.text.format
 import { currentDir } from std.process
+import { sha256 } from std.crypto
+import { fsReplace, fsProcessId } from runtime.io.abi_fs
 
 /// A lowering cache for the self-hosted compiler, keyed on the sources the
 /// lowering consumed.
@@ -15,42 +16,71 @@ import { currentDir } from std.process
 /// lowering read, and hashing their contents, turns a repeat run into a file
 /// read.
 ///
-/// The design mirrors the Rust CLI's cache (`cli/src/cache.rs`) deliberately, so
-/// the two are easy to reason about together:
+/// The design mirrors the former Rust CLI's cache deliberately, so the two are
+/// easy to reason about together:
 ///
-/// * The file *name* is a digest of the fingerprint and is only a hint. What
-///   makes an entry trustworthy is the full fingerprint stored in its header,
-///   compared on every read. A digest collision therefore costs a recompile,
-///   never a wrong program.
+/// * The file *name* is a versioned truncated SHA-256 digest of the
+///   fingerprint and is only a hint. What makes an entry trustworthy is the
+///   full fingerprint stored in its header, compared on every read. A digest
+///   collision therefore costs a recompile, never a wrong program. The `v2-`
+///   prefix marks the SHA-256 key scheme; old 8-hex FNV names are ignored as
+///   misses until `pklc clean --cache` removes them.
 /// * Inputs are stamped as `path`, byte length and content digest, then sorted
 ///   and deduplicated. The loader may read imports in any order, and an
 ///   order-sensitive key would miss on every run.
 /// * The payload kind is part of the key, so the `ir` and `irx` renderings of
 ///   one program can never collide.
-/// * An entry is `<length>\n<fingerprint>\n\n<payload>`. The length is what
-///   catches an interrupted write, which the runtime cannot make atomic.
+/// * An entry is `<length>\n<fingerprint>\n\n<payload>`. The length check
+///   still catches a damaged file left behind by anything other than this
+///   cache, while new writes go to a same-directory temporary file and are
+///   atomically renamed into place, so readers never observe a partial entry.
 ///
 /// There is no environment intrinsic, so the caller supplies the directory and
 /// the switch (`--cache-dir`, `--no-cache`). Nothing here is required for
 /// correctness: every way a read can fail is a miss, and the caller lowers from
 /// source instead.
-const U32: int = 0xFFFFFFFF
+const CACHE_KEY_VERSION: string = "v2-"
+const CACHE_KEY_HEX_BYTES: int = 16
 
-/// FNV-1a over the string's bytes, truncated to 32 bits.
+/// A versioned, truncated SHA-256 of the string's bytes: `v2-` plus the first
+/// 16 digest bytes as 32 lowercase hex digits.
 ///
-/// This names cache files; it never decides correctness. 32 bits keeps every
-/// intermediate inside Pickle's signed 64-bit `int` without the wrapping
-/// arithmetic Pickle does not have.
+/// This names persisted cache files and stamps input contents; it never
+/// decides correctness on its own. A 128-bit truncation keeps cache names
+/// short while making accidental collisions impractical, and the full
+/// fingerprint in each entry header remains the authority on a read.
 fn hashOf(s: string) -> string {
-    var h = 2166136261
-    let bs = bytes(s)
+    let digest = sha256(bytes(s))
+    let digits = "0123456789abcdef"
+    var out = CACHE_KEY_VERSION
     var i = 0
-    while (i < len(bs)) {
-        h = (h ^ (bs[i] as int)) & U32
-        h = (h * 16777619) & U32
+    while (i < CACHE_KEY_HEX_BYTES) {
+        let v = digest[i] as int
+        out = out + "{digits[v >> 4] as char}"
+        out = out + "{digits[v & 15] as char}"
         i = i + 1
     }
-    toHex(h)
+    out
+}
+
+var cacheTempSerial: int = 0
+
+/// Write `text` to `path` through a same-directory temporary file and an
+/// atomic rename, so a concurrent reader sees either the old file or the new
+/// one, never a partial write. Returns false when the temporary file could not
+/// be written or renamed.
+fn writeAtomic(path: string, text: string) -> bool {
+    cacheTempSerial = cacheTempSerial + 1
+    let tmp = path + ".tmp-" + str(fsProcessId()) + "-" + str(cacheTempSerial)
+    if (!write_file(tmp, text)) {
+        let _ = delete(tmp)
+        return false
+    }
+    if (!fsReplace(tmp, path)) {
+        let _ = delete(tmp)
+        return false
+    }
+    true
 }
 
 /// `path length digest` for one input file, or `none` when it cannot be read.
@@ -345,9 +375,9 @@ fn headerEnd(text: string) -> int {
 ///
 /// Every step that can fail is a miss rather than an error: no entry, a damaged
 /// file, a fingerprint that does not match, or a payload that does not have the
-/// length its header claims. The last of those is what an interrupted write looks
-/// like -- the runtime has no atomic rename -- and it is caught here because a
-/// half-written entry would otherwise be served as a hit.
+/// length its header claims. New writes are atomic, and the length check still
+/// catches a damaged file from any other source so a half-written entry is
+/// never served as a hit.
 fn lookup(dir: string, kind: string, deps: List<string>) -> string? {
     if (let some(want) = fingerprint(kind, deps)) {
         if (let some(text) = read_file(dir + "/" + hashOf(want) + ".txt")) {
@@ -406,12 +436,12 @@ fn store(dir: string, kind: string, entry: string, deps: List<string>, payload: 
     }
     if (let some(want) = fingerprint(kind, deps)) {
         let body = str(len(bytes(payload))) + "\n" + want + "\n\n" + payload
-        if (write_file(dir + "/" + hashOf(want) + ".txt", body)) {
+        if (writeAtomic(dir + "/" + hashOf(want) + ".txt", body)) {
             var list = ""
             for (d in deps) {
                 list += canonDepPath(d) + "\n"
             }
-            write_file(dir + "/" + depsKey(entry) + ".deps", list)
+            writeAtomic(dir + "/" + depsKey(entry) + ".deps", list)
         }
     }
 }

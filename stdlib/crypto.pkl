@@ -1,24 +1,47 @@
 module std.crypto
 
-// Cryptographic hashes, HMAC, constant-time comparison, and OS randomness.
+// Cryptographic hashes, HMAC, HKDF, constant-time comparison, secret wiping,
+// and OS randomness.
 //
-// Scope. This module provides protocol primitives (SHA-1 for the WebSocket
-// handshake, SHA-256/HMAC-SHA256 for tokens, fingerprints, and HTTP), not TLS
-// record cryptography. TLS is delegated to the OS provider (Schannel on
-// Windows, a native backend on POSIX); never build TLS from these functions.
+// Scope. This module provides protocol primitives (SHA-1 for compatibility,
+// SHA-256/SHA-384/SHA-512, HMAC, HKDF-SHA256/512, constant-time comparison,
+// and OS randomness), not TLS record cryptography. TLS is delegated to
+// `std.tls`; never build TLS from these functions.
 //
-// Implementation. SHA-1, SHA-256, and HMAC-SHA256 are ordinary Pickle code so
-// the API behaves identically on every target and can be tested against known
-// vectors. Only the CSPRNG is platform-backed (`runtime.net.abi_crypto`). No state
-// is shared between calls.
+// Threat model. The pure-Pickle hash, HMAC, and HKDF code is written for
+// correctness and runs with no secret-dependent branches, table lookups, or
+// memory accesses: the block count depends on input length, which is treated
+// as public, and compression rounds always execute in full.
+// Pickle's runtime does not provide hard secret-memory guarantees: managed
+// lists and strings can be copied by the garbage collector or the compiler,
+// so `secureZero` is best-effort for raw buffers only. SHA-1 is provided for
+// compatibility (for example the WebSocket handshake), not for new signatures.
+// `constantTimeEquals` treats lengths as public: it returns early when the
+// lengths differ, and only equal-length contents are compared in constant
+// time.
+//
+// Implementation. SHA-1, SHA-256, SHA-384, SHA-512, HMAC, and HKDF are ordinary
+// Pickle code so the API behaves identically on every target and can be tested
+// against known vectors. Only the CSPRNG is platform-backed
+// (`runtime.net.abi_crypto`). No state is shared between calls.
 //
 // Conventions. Hashes take and return `List<byte>`; use
-// `std.encoding.hex.encode` / `base64.encode` for textual forms.
-// `randomBytes(-1)` returns none; zero returns an empty list.
+// `std.encoding.hex.encode` / `base64.encode` for textual forms. Streaming
+// classes expose `update(data)` and `finish()`; one-shot functions are
+// equivalent to one `update` and `finish`. `randomBytes(-1)` and requests over
+// `MAX_RANDOM_BYTES` return none; zero returns an empty list.
 
 import { cryptoRandom } from runtime.net.abi_crypto
+import { rawLockAcquire, rawLockRelease } from runtime.concurrency.abi_lock
 
 const MASK32: int = 0xFFFFFFFF
+
+/// Largest single `randomBytes` request, in bytes (16 MiB).
+const MAX_RANDOM_BYTES: int = 16777216
+
+/// HKDF output limits from RFC 5869: 255 blocks of hash length.
+const HKDF_SHA256_MAX: int = 8160
+const HKDF_SHA512_MAX: int = 16320
 
 // SHA-1 round constants.
 const SHA1_K0: int = 0x5A827999
@@ -46,6 +69,65 @@ const SHA256_K: List<int> = [
     0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
 ]
 
+// SHA-384 and SHA-512 round constants and initial states (FIPS 180-4),
+// stored as signed 64-bit words.
+const SHA512_K: List<int> = [
+    4794697086780616226, 8158064640168781261,
+    -5349999486874862801, -1606136188198331460,
+    4131703408338449720, 6480981068601479193,
+    -7908458776815382629, -6116909921290321640,
+    -2880145864133508542, 1334009975649890238,
+    2608012711638119052, 6128411473006802146,
+    8268148722764581231, -9160688886553864527,
+    -7215885187991268811, -4495734319001033068,
+    -1973867731355612462, -1171420211273849373,
+    1135362057144423861, 2597628984639134821,
+    3308224258029322869, 5365058923640841347,
+    6679025012923562964, 8573033837759648693,
+    -7476448914759557205, -6327057829258317296,
+    -5763719355590565569, -4658551843659510044,
+    -4116276920077217854, -3051310485924567259,
+    489312712824947311, 1452737877330783856,
+    2861767655752347644, 3322285676063803686,
+    5560940570517711597, 5996557281743188959,
+    7280758554555802590, 8532644243296465576,
+    -9096487096722542874, -7894198246740708037,
+    -6719396339535248540, -6333637450476146687,
+    -4446306890439682159, -4076793802049405392,
+    -3345356375505022440, -2983346525034927856,
+    -860691631967231958, 1182934255886127544,
+    1847814050463011016, 2177327727835720531,
+    2830643537854262169, 3796741975233480872,
+    4115178125766777443, 5681478168544905931,
+    6601373596472566643, 7507060721942968483,
+    8399075790359081724, 8693463985226723168,
+    -8878714635349349518, -8302665154208450068,
+    -8016688836872298968, -6606660893046293015,
+    -4685533653050689259, -4147400797238176981,
+    -3880063495543823972, -3348786107499101689,
+    -1523767162380948706, -757361751448694408,
+    500013540394364858, 748580250866718886,
+    1242879168328830382, 1977374033974150939,
+    2944078676154940804, 3659926193048069267,
+    4368137639120453308, 4836135668995329356,
+    5532061633213252278, 6448918945643986474,
+    6902733635092675308, 7801388544844847127,
+]
+
+const SHA512_IV: List<int> = [
+    7640891576956012808, -4942790177534073029,
+    4354685564936845355, -6534734903238641935,
+    5840696475078001361, -7276294671716946913,
+    2270897969802886507, 6620516959819538809,
+]
+
+const SHA384_IV: List<int> = [
+    -3766243637369397544, 7105036623409894663,
+    -7973340178411365097, 1526699215303891257,
+    7436329637833083697, -8163818279084223215,
+    -2662702644619276377, 5167115440072839076,
+]
+
 fn rotl32(x: int, n: int) -> int {
     let v = x & MASK32
     ((v << n) | (v >> (32 - n))) & MASK32
@@ -56,11 +138,39 @@ fn rotr32(x: int, n: int) -> int {
     ((v >> n) | (v << (32 - n))) & MASK32
 }
 
+/// Logical right shift of a 64-bit word, 0 <= n <= 63. Pickle `>>` is
+/// arithmetic, so clear the shifted-in bits.
+fn shr64(x: int, n: int) -> int {
+    if (n == 0) {
+        return x
+    }
+    (x >> n) & ((1 << (64 - n)) - 1)
+}
+
+/// Rotate right a 64-bit word, 1 <= n <= 63.
+fn rotr64(x: int, n: int) -> int {
+    if (n == 0) {
+        return x
+    }
+    ((x >> n) & ((1 << (64 - n)) - 1)) | (x << (64 - n))
+}
+
 fn readBe32(d: List<byte>, at: int) -> int {
     ((d[at] as int) << 24) |
         ((d[at + 1] as int) << 16) |
         ((d[at + 2] as int) << 8) |
         (d[at + 3] as int)
+}
+
+fn readBe64(d: List<byte>, at: int) -> int {
+    ((d[at] as int) << 56) |
+        ((d[at + 1] as int) << 48) |
+        ((d[at + 2] as int) << 40) |
+        ((d[at + 3] as int) << 32) |
+        ((d[at + 4] as int) << 24) |
+        ((d[at + 5] as int) << 16) |
+        ((d[at + 6] as int) << 8) |
+        (d[at + 7] as int)
 }
 
 fn appendBe32(out: List<byte>, v: int) {
@@ -71,210 +181,770 @@ fn appendBe32(out: List<byte>, v: int) {
     out.push((x & 255) as byte)
 }
 
-/// Append `data` plus MD-style padding: 0x80, zeros to a 56-byte boundary,
-/// then the 64-bit big-endian bit length. Works for SHA-1 and SHA-256.
-fn pad64(data: List<byte>) -> List<byte> {
-    let out = bytes("")
-    var i = 0
-    while (i < len(data)) {
-        out.push(data[i])
-        i = i + 1
-    }
-    out.push(0x80 as byte)
-    while (len(out) % 64 != 56) {
-        out.push(0 as byte)
-    }
-    let bits = len(data) * 8
+fn appendBe64(out: List<byte>, v: int) {
     var shift = 56
     while (shift >= 0) {
-        out.push(((bits >> shift) & 255) as byte)
+        out.push(((v >> shift) & 255) as byte)
         shift = shift - 8
     }
-    out
 }
 
-/// SHA-1 digest of `data` (20 bytes).
-fn sha1(data: List<byte>) -> List<byte> {
-    let msg = pad64(data)
-    var h0 = 0x67452301
-    var h1 = 0xEFCDAB89
-    var h2 = 0x98BADCFE
-    var h3 = 0x10325476
-    var h4 = 0xC3D2E1F0
-    var w: List<int> = []
-    var wi = 0
-    while (wi < 80) {
-        w.push(0)
-        wi = wi + 1
+fn sha1Compress(h: List<int>, d: List<byte>, off: int, w: List<int>) {
+    var t = 0
+    while (t < 16) {
+        w[t] = readBe32(d, off + t * 4)
+        t = t + 1
     }
-    var off = 0
-    while (off < len(msg)) {
-        var t = 0
-        while (t < 16) {
-            w[t] = readBe32(msg, off + t * 4)
-            t = t + 1
+    t = 16
+    while (t < 80) {
+        w[t] = rotl32(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
+        t = t + 1
+    }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var dd = h[3]
+    var e = h[4]
+    t = 0
+    while (t < 80) {
+        var f = 0
+        var k = 0
+        if (t < 20) {
+            f = (b & c) | (((0 - 1) ^ b) & dd)
+            k = SHA1_K0
+        } else if (t < 40) {
+            f = b ^ c ^ dd
+            k = SHA1_K1
+        } else if (t < 60) {
+            f = (b & c) | (b & dd) | (c & dd)
+            k = SHA1_K2
+        } else {
+            f = b ^ c ^ dd
+            k = SHA1_K3
         }
-        t = 16
-        while (t < 80) {
-            w[t] = rotl32(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
-            t = t + 1
+        let temp = (rotl32(a, 5) + (f & MASK32) + e + k + w[t]) & MASK32
+        e = dd
+        dd = c
+        c = rotl32(b, 30)
+        b = a
+        a = temp
+        t = t + 1
+    }
+    h[0] = (h[0] + a) & MASK32
+    h[1] = (h[1] + b) & MASK32
+    h[2] = (h[2] + c) & MASK32
+    h[3] = (h[3] + dd) & MASK32
+    h[4] = (h[4] + e) & MASK32
+}
+
+fn sha256Compress(h: List<int>, d: List<byte>, off: int, w: List<int>) {
+    var t = 0
+    while (t < 16) {
+        w[t] = readBe32(d, off + t * 4)
+        t = t + 1
+    }
+    t = 16
+    while (t < 64) {
+        let x15 = w[t - 15]
+        let x2 = w[t - 2]
+        let s0 = rotr32(x15, 7) ^ rotr32(x15, 18) ^ (x15 >> 3)
+        let s1 = rotr32(x2, 17) ^ rotr32(x2, 19) ^ (x2 >> 10)
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & MASK32
+        t = t + 1
+    }
+    let h0 = h[0]
+    let h1 = h[1]
+    let h2 = h[2]
+    let h3 = h[3]
+    let h4 = h[4]
+    let h5 = h[5]
+    let h6 = h[6]
+    let h7 = h[7]
+    var a = h0
+    var b = h1
+    var c = h2
+    var dd = h3
+    var e = h4
+    var f = h5
+    var g = h6
+    var hh = h7
+    t = 0
+    while (t < 64) {
+        let ss0 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ (((0 - 1) ^ e) & g)
+        let temp1 = (hh + ss0 + (ch & MASK32) + SHA256_K[t] + w[t]) & MASK32
+        let ss1 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = (ss1 + (maj & MASK32)) & MASK32
+        hh = g
+        g = f
+        f = e
+        e = (dd + temp1) & MASK32
+        dd = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & MASK32
+        t = t + 1
+    }
+    h[0] = (h0 + a) & MASK32
+    h[1] = (h1 + b) & MASK32
+    h[2] = (h2 + c) & MASK32
+    h[3] = (h3 + dd) & MASK32
+    h[4] = (h4 + e) & MASK32
+    h[5] = (h5 + f) & MASK32
+    h[6] = (h6 + g) & MASK32
+    h[7] = (h7 + hh) & MASK32
+}
+
+fn sha512Compress(h: List<int>, d: List<byte>, off: int, w: List<int>) {
+    var t = 0
+    while (t < 16) {
+        w[t] = readBe64(d, off + t * 8)
+        t = t + 1
+    }
+    t = 16
+    while (t < 80) {
+        let x15 = w[t - 15]
+        let x2 = w[t - 2]
+        let s0 = rotr64(x15, 1) ^ rotr64(x15, 8) ^ shr64(x15, 7)
+        let s1 = rotr64(x2, 19) ^ rotr64(x2, 61) ^ shr64(x2, 6)
+        w[t] = w[t - 16] + s0 + w[t - 7] + s1
+        t = t + 1
+    }
+    let h0 = h[0]
+    let h1 = h[1]
+    let h2 = h[2]
+    let h3 = h[3]
+    let h4 = h[4]
+    let h5 = h[5]
+    let h6 = h[6]
+    let h7 = h[7]
+    var a = h0
+    var b = h1
+    var c = h2
+    var dd = h3
+    var e = h4
+    var f = h5
+    var g = h6
+    var hh = h7
+    t = 0
+    while (t < 80) {
+        let ss1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)
+        let ch = (e & f) ^ (((0 - 1) ^ e) & g)
+        let temp1 = hh + ss1 + ch + SHA512_K[t] + w[t]
+        let ss0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = ss0 + maj
+        hh = g
+        g = f
+        f = e
+        e = dd + temp1
+        dd = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        t = t + 1
+    }
+    h[0] = h0 + a
+    h[1] = h1 + b
+    h[2] = h2 + c
+    h[3] = h3 + dd
+    h[4] = h4 + e
+    h[5] = h5 + f
+    h[6] = h6 + g
+    h[7] = h7 + hh
+}
+
+/// Incremental SHA-1. Compatibility only; do not use for new signatures.
+class Sha1 {
+    var st: List<int>
+    var buf: List<byte>
+    var w: List<int>
+    var total: int
+
+    constructor() {
+        this.st = List<int>()
+        this.st.push(0x67452301)
+        this.st.push(0xEFCDAB89)
+        this.st.push(0x98BADCFE)
+        this.st.push(0x10325476)
+        this.st.push(0xC3D2E1F0)
+        this.buf = bytes("")
+        this.w = List<int>()
+        var i = 0
+        while (i < 80) {
+            this.w.push(0)
+            i = i + 1
         }
-        var a = h0
-        var b = h1
-        var c = h2
-        var d = h3
-        var e = h4
-        t = 0
-        while (t < 80) {
-            var f = 0
-            var k = 0
-            if (t < 20) {
-                f = (b & c) | (((0 - 1) ^ b) & d)
-                k = SHA1_K0
-            } else if (t < 40) {
-                f = b ^ c ^ d
-                k = SHA1_K1
-            } else if (t < 60) {
-                f = (b & c) | (b & d) | (c & d)
-                k = SHA1_K2
-            } else {
-                f = b ^ c ^ d
-                k = SHA1_K3
+        this.total = 0
+    }
+
+    fn update(data: List<byte>) {
+        let n = len(data)
+        var at = 0
+        if (len(this.buf) > 0) {
+            while (at < n && len(this.buf) < 64) {
+                this.buf.push(data[at])
+                at = at + 1
             }
-            let temp = (rotl32(a, 5) + (f & MASK32) + e + k + w[t]) & MASK32
-            e = d
-            d = c
-            c = rotl32(b, 30)
-            b = a
-            a = temp
-            t = t + 1
+            if (len(this.buf) == 64) {
+                sha1Compress(this.st, this.buf, 0, this.w)
+                this.buf.clear()
+            }
         }
-        h0 = (h0 + a) & MASK32
-        h1 = (h1 + b) & MASK32
-        h2 = (h2 + c) & MASK32
-        h3 = (h3 + d) & MASK32
-        h4 = (h4 + e) & MASK32
-        off = off + 64
+        while (at + 64 <= n) {
+            sha1Compress(this.st, data, at, this.w)
+            at = at + 64
+        }
+        while (at < n) {
+            this.buf.push(data[at])
+            at = at + 1
+        }
+        this.total = this.total + n
     }
-    let out = bytes("")
-    appendBe32(out, h0)
-    appendBe32(out, h1)
-    appendBe32(out, h2)
-    appendBe32(out, h3)
-    appendBe32(out, h4)
-    out
+
+    fn finish() -> List<byte> {
+        let h = List<int>()
+        var i = 0
+        while (i < 5) {
+            h.push(this.st[i])
+            i = i + 1
+        }
+        let pad = bytes("")
+        i = 0
+        while (i < len(this.buf)) {
+            pad.push(this.buf[i])
+            i = i + 1
+        }
+        pad.push(0x80 as byte)
+        while (len(pad) % 64 != 56) {
+            pad.push(0 as byte)
+        }
+        appendBe64(pad, this.total * 8)
+        var off = 0
+        while (off < len(pad)) {
+            sha1Compress(h, pad, off, this.w)
+            off = off + 64
+        }
+        let out = bytes("")
+        appendBe32(out, h[0])
+        appendBe32(out, h[1])
+        appendBe32(out, h[2])
+        appendBe32(out, h[3])
+        appendBe32(out, h[4])
+        out
+    }
+}
+
+/// SHA-1 digest of `data` (20 bytes). Compatibility only.
+fn sha1(data: List<byte>) -> List<byte> {
+    let h = Sha1()
+    h.update(data)
+    h.finish()
+}
+
+/// Incremental SHA-256.
+class Sha256 {
+    var st: List<int>
+    var buf: List<byte>
+    var w: List<int>
+    var total: int
+
+    constructor() {
+        this.st = List<int>()
+        this.st.push(0x6A09E667)
+        this.st.push(0xBB67AE85)
+        this.st.push(0x3C6EF372)
+        this.st.push(0xA54FF53A)
+        this.st.push(0x510E527F)
+        this.st.push(0x9B05688C)
+        this.st.push(0x1F83D9AB)
+        this.st.push(0x5BE0CD19)
+        this.buf = bytes("")
+        this.w = List<int>()
+        var i = 0
+        while (i < 64) {
+            this.w.push(0)
+            i = i + 1
+        }
+        this.total = 0
+    }
+
+    fn update(data: List<byte>) {
+        let n = len(data)
+        var at = 0
+        if (len(this.buf) > 0) {
+            while (at < n && len(this.buf) < 64) {
+                this.buf.push(data[at])
+                at = at + 1
+            }
+            if (len(this.buf) == 64) {
+                sha256Compress(this.st, this.buf, 0, this.w)
+                this.buf.clear()
+            }
+        }
+        while (at + 64 <= n) {
+            sha256Compress(this.st, data, at, this.w)
+            at = at + 64
+        }
+        while (at < n) {
+            this.buf.push(data[at])
+            at = at + 1
+        }
+        this.total = this.total + n
+    }
+
+    fn finish() -> List<byte> {
+        let h = List<int>()
+        var i = 0
+        while (i < 8) {
+            h.push(this.st[i])
+            i = i + 1
+        }
+        let pad = bytes("")
+        i = 0
+        while (i < len(this.buf)) {
+            pad.push(this.buf[i])
+            i = i + 1
+        }
+        pad.push(0x80 as byte)
+        while (len(pad) % 64 != 56) {
+            pad.push(0 as byte)
+        }
+        appendBe64(pad, this.total * 8)
+        var off = 0
+        while (off < len(pad)) {
+            sha256Compress(h, pad, off, this.w)
+            off = off + 64
+        }
+        let out = bytes("")
+        appendBe32(out, h[0])
+        appendBe32(out, h[1])
+        appendBe32(out, h[2])
+        appendBe32(out, h[3])
+        appendBe32(out, h[4])
+        appendBe32(out, h[5])
+        appendBe32(out, h[6])
+        appendBe32(out, h[7])
+        out
+    }
 }
 
 /// SHA-256 digest of `data` (32 bytes).
 fn sha256(data: List<byte>) -> List<byte> {
-    let msg = pad64(data)
-    var h0 = 0x6A09E667
-    var h1 = 0xBB67AE85
-    var h2 = 0x3C6EF372
-    var h3 = 0xA54FF53A
-    var h4 = 0x510E527F
-    var h5 = 0x9B05688C
-    var h6 = 0x1F83D9AB
-    var h7 = 0x5BE0CD19
-    var w: List<int> = []
-    var wi = 0
-    while (wi < 64) {
-        w.push(0)
-        wi = wi + 1
+    let h = Sha256()
+    h.update(data)
+    h.finish()
+}
+
+/// Incremental SHA-384.
+class Sha384 {
+    var st: List<int>
+    var buf: List<byte>
+    var w: List<int>
+    var total: int
+
+    constructor() {
+        this.st = List<int>()
+        var i = 0
+        while (i < 8) {
+            this.st.push(SHA384_IV[i])
+            i = i + 1
+        }
+        this.buf = bytes("")
+        this.w = List<int>()
+        i = 0
+        while (i < 80) {
+            this.w.push(0)
+            i = i + 1
+        }
+        this.total = 0
     }
-    var off = 0
-    while (off < len(msg)) {
-        var t = 0
-        while (t < 16) {
-            w[t] = readBe32(msg, off + t * 4)
-            t = t + 1
+
+    fn update(data: List<byte>) {
+        let n = len(data)
+        var at = 0
+        if (len(this.buf) > 0) {
+            while (at < n && len(this.buf) < 128) {
+                this.buf.push(data[at])
+                at = at + 1
+            }
+            if (len(this.buf) == 128) {
+                sha512Compress(this.st, this.buf, 0, this.w)
+                this.buf.clear()
+            }
         }
-        t = 16
-        while (t < 64) {
-            let x15 = w[t - 15]
-            let x2 = w[t - 2]
-            let s0 = rotr32(x15, 7) ^ rotr32(x15, 18) ^ (x15 >> 3)
-            let s1 = rotr32(x2, 17) ^ rotr32(x2, 19) ^ (x2 >> 10)
-            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & MASK32
-            t = t + 1
+        while (at + 128 <= n) {
+            sha512Compress(this.st, data, at, this.w)
+            at = at + 128
         }
-        var a = h0
-        var b = h1
-        var c = h2
-        var d = h3
-        var e = h4
-        var f = h5
-        var g = h6
-        var h = h7
-        t = 0
-        while (t < 64) {
-            let ss0 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
-            let ch = (e & f) ^ (((0 - 1) ^ e) & g)
-            let temp1 = (h + ss0 + (ch & MASK32) + SHA256_K[t] + w[t]) & MASK32
-            let ss1 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
-            let maj = (a & b) ^ (a & c) ^ (b & c)
-            let temp2 = (ss1 + (maj & MASK32)) & MASK32
-            h = g
-            g = f
-            f = e
-            e = (d + temp1) & MASK32
-            d = c
-            c = b
-            b = a
-            a = (temp1 + temp2) & MASK32
-            t = t + 1
+        while (at < n) {
+            this.buf.push(data[at])
+            at = at + 1
         }
-        h0 = (h0 + a) & MASK32
-        h1 = (h1 + b) & MASK32
-        h2 = (h2 + c) & MASK32
-        h3 = (h3 + d) & MASK32
-        h4 = (h4 + e) & MASK32
-        h5 = (h5 + f) & MASK32
-        h6 = (h6 + g) & MASK32
-        h7 = (h7 + h) & MASK32
-        off = off + 64
+        this.total = this.total + n
     }
-    let out = bytes("")
-    appendBe32(out, h0)
-    appendBe32(out, h1)
-    appendBe32(out, h2)
-    appendBe32(out, h3)
-    appendBe32(out, h4)
-    appendBe32(out, h5)
-    appendBe32(out, h6)
-    appendBe32(out, h7)
-    out
+
+    fn finish() -> List<byte> {
+        let h = List<int>()
+        var i = 0
+        while (i < 8) {
+            h.push(this.st[i])
+            i = i + 1
+        }
+        let pad = bytes("")
+        i = 0
+        while (i < len(this.buf)) {
+            pad.push(this.buf[i])
+            i = i + 1
+        }
+        pad.push(0x80 as byte)
+        while (len(pad) % 128 != 112) {
+            pad.push(0 as byte)
+        }
+        appendBe64(pad, 0)
+        appendBe64(pad, this.total * 8)
+        var off = 0
+        while (off < len(pad)) {
+            sha512Compress(h, pad, off, this.w)
+            off = off + 128
+        }
+        let out = bytes("")
+        i = 0
+        while (i < 6) {
+            appendBe64(out, h[i])
+            i = i + 1
+        }
+        out
+    }
+}
+
+/// SHA-384 digest of `data` (48 bytes).
+fn sha384(data: List<byte>) -> List<byte> {
+    let h = Sha384()
+    h.update(data)
+    h.finish()
+}
+
+/// Incremental SHA-512.
+class Sha512 {
+    var st: List<int>
+    var buf: List<byte>
+    var w: List<int>
+    var total: int
+
+    constructor() {
+        this.st = List<int>()
+        var i = 0
+        while (i < 8) {
+            this.st.push(SHA512_IV[i])
+            i = i + 1
+        }
+        this.buf = bytes("")
+        this.w = List<int>()
+        i = 0
+        while (i < 80) {
+            this.w.push(0)
+            i = i + 1
+        }
+        this.total = 0
+    }
+
+    fn update(data: List<byte>) {
+        let n = len(data)
+        var at = 0
+        if (len(this.buf) > 0) {
+            while (at < n && len(this.buf) < 128) {
+                this.buf.push(data[at])
+                at = at + 1
+            }
+            if (len(this.buf) == 128) {
+                sha512Compress(this.st, this.buf, 0, this.w)
+                this.buf.clear()
+            }
+        }
+        while (at + 128 <= n) {
+            sha512Compress(this.st, data, at, this.w)
+            at = at + 128
+        }
+        while (at < n) {
+            this.buf.push(data[at])
+            at = at + 1
+        }
+        this.total = this.total + n
+    }
+
+    fn finish() -> List<byte> {
+        let h = List<int>()
+        var i = 0
+        while (i < 8) {
+            h.push(this.st[i])
+            i = i + 1
+        }
+        let pad = bytes("")
+        i = 0
+        while (i < len(this.buf)) {
+            pad.push(this.buf[i])
+            i = i + 1
+        }
+        pad.push(0x80 as byte)
+        while (len(pad) % 128 != 112) {
+            pad.push(0 as byte)
+        }
+        appendBe64(pad, 0)
+        appendBe64(pad, this.total * 8)
+        var off = 0
+        while (off < len(pad)) {
+            sha512Compress(h, pad, off, this.w)
+            off = off + 128
+        }
+        let out = bytes("")
+        appendBe64(out, h[0])
+        appendBe64(out, h[1])
+        appendBe64(out, h[2])
+        appendBe64(out, h[3])
+        appendBe64(out, h[4])
+        appendBe64(out, h[5])
+        appendBe64(out, h[6])
+        appendBe64(out, h[7])
+        out
+    }
+}
+
+/// SHA-512 digest of `data` (64 bytes).
+fn sha512(data: List<byte>) -> List<byte> {
+    let h = Sha512()
+    h.update(data)
+    h.finish()
+}
+
+/// Incremental HMAC-SHA256 (RFC 2104).
+class HmacSha256 {
+    var inner: Sha256
+    var opad: List<byte>
+
+    constructor(key: List<byte>) {
+        var k = key
+        if (len(k) > 64) {
+            k = sha256(k)
+        }
+        this.opad = bytes("")
+        let ipad = bytes("")
+        var i = 0
+        while (i < 64) {
+            var kb = 0
+            if (i < len(k)) {
+                kb = k[i] as int
+            }
+            ipad.push((kb ^ 0x36) as byte)
+            this.opad.push((kb ^ 0x5C) as byte)
+            i = i + 1
+        }
+        this.inner = Sha256()
+        this.inner.update(ipad)
+    }
+
+    fn update(data: List<byte>) {
+        this.inner.update(data)
+    }
+
+    fn finish() -> List<byte> {
+        let innerDigest = this.inner.finish()
+        let outer = Sha256()
+        outer.update(this.opad)
+        outer.update(innerDigest)
+        outer.finish()
+    }
 }
 
 /// HMAC-SHA256 (RFC 2104). Keys longer than the 64-byte block are hashed.
 fn hmacSha256(key: List<byte>, data: List<byte>) -> List<byte> {
-    var k = key
-    if (len(k) > 64) {
-        k = sha256(k)
-    }
-    let inner = bytes("")
-    let outer = bytes("")
-    var i = 0
-    while (i < 64) {
-        var kb = 0
-        if (i < len(k)) {
-            kb = k[i] as int
-        }
-        inner.push((kb ^ 0x36) as byte)
-        outer.push((kb ^ 0x5C) as byte)
-        i = i + 1
-    }
-    for (b in data) {
-        inner.push(b)
-    }
-    for (b in sha256(inner)) {
-        outer.push(b)
-    }
-    sha256(outer)
+    let h = HmacSha256(key)
+    h.update(data)
+    h.finish()
 }
 
-/// Length-independent comparison for MACs and tokens. Leaks nothing beyond
-/// whether the lengths differ (which callers already know).
+/// Incremental HMAC-SHA384.
+class HmacSha384 {
+    var inner: Sha384
+    var opad: List<byte>
+
+    constructor(key: List<byte>) {
+        var k = key
+        if (len(k) > 128) {
+            k = sha384(k)
+        }
+        this.opad = bytes("")
+        let ipad = bytes("")
+        var i = 0
+        while (i < 128) {
+            var kb = 0
+            if (i < len(k)) {
+                kb = k[i] as int
+            }
+            ipad.push((kb ^ 0x36) as byte)
+            this.opad.push((kb ^ 0x5C) as byte)
+            i = i + 1
+        }
+        this.inner = Sha384()
+        this.inner.update(ipad)
+    }
+
+    fn update(data: List<byte>) {
+        this.inner.update(data)
+    }
+
+    fn finish() -> List<byte> {
+        let innerDigest = this.inner.finish()
+        let outer = Sha384()
+        outer.update(this.opad)
+        outer.update(innerDigest)
+        outer.finish()
+    }
+}
+
+/// HMAC-SHA384 (RFC 2104). Keys longer than the 128-byte block are hashed.
+fn hmacSha384(key: List<byte>, data: List<byte>) -> List<byte> {
+    let h = HmacSha384(key)
+    h.update(data)
+    h.finish()
+}
+
+/// Incremental HMAC-SHA512.
+class HmacSha512 {
+    var inner: Sha512
+    var opad: List<byte>
+
+    constructor(key: List<byte>) {
+        var k = key
+        if (len(k) > 128) {
+            k = sha512(k)
+        }
+        this.opad = bytes("")
+        let ipad = bytes("")
+        var i = 0
+        while (i < 128) {
+            var kb = 0
+            if (i < len(k)) {
+                kb = k[i] as int
+            }
+            ipad.push((kb ^ 0x36) as byte)
+            this.opad.push((kb ^ 0x5C) as byte)
+            i = i + 1
+        }
+        this.inner = Sha512()
+        this.inner.update(ipad)
+    }
+
+    fn update(data: List<byte>) {
+        this.inner.update(data)
+    }
+
+    fn finish() -> List<byte> {
+        let innerDigest = this.inner.finish()
+        let outer = Sha512()
+        outer.update(this.opad)
+        outer.update(innerDigest)
+        outer.finish()
+    }
+}
+
+/// HMAC-SHA512 (RFC 2104). Keys longer than the 128-byte block are hashed.
+fn hmacSha512(key: List<byte>, data: List<byte>) -> List<byte> {
+    let h = HmacSha512(key)
+    h.update(data)
+    h.finish()
+}
+
+/// HKDF-SHA256 extract step: `HMAC-SHA256(salt, ikm)`.
+fn hkdfSha256Extract(salt: List<byte>, ikm: List<byte>) -> List<byte> {
+    hmacSha256(salt, ikm)
+}
+
+/// HKDF-SHA256 expand step (RFC 5869). Returns none when `length` is negative
+/// or exceeds 255 * 32 = 8160 bytes.
+fn hkdfSha256Expand(prk: List<byte>, info: List<byte>, length: int) -> List<byte>? {
+    if (length < 0 || length > HKDF_SHA256_MAX) {
+        return none
+    }
+    let out = bytes("")
+    var t = bytes("")
+    var counter = 1
+    while (len(out) < length) {
+        let mac = HmacSha256(prk)
+        if (len(t) > 0) {
+            mac.update(t)
+        }
+        if (len(info) > 0) {
+            mac.update(info)
+        }
+        let ctr = bytes("")
+        ctr.push(counter as byte)
+        mac.update(ctr)
+        t = mac.finish()
+        var j = 0
+        while (j < len(t) && len(out) < length) {
+            out.push(t[j])
+            j = j + 1
+        }
+        counter = counter + 1
+    }
+    out
+}
+
+/// HKDF-SHA256 extract and expand (RFC 5869). Returns none when `length` is
+/// negative or exceeds 8160 bytes.
+fn hkdfSha256(salt: List<byte>, ikm: List<byte>, info: List<byte>, length: int) -> List<byte>? {
+    let prk = hkdfSha256Extract(salt, ikm)
+    hkdfSha256Expand(prk, info, length)
+}
+
+/// HKDF-SHA512 extract step: `HMAC-SHA512(salt, ikm)`.
+fn hkdfSha512Extract(salt: List<byte>, ikm: List<byte>) -> List<byte> {
+    hmacSha512(salt, ikm)
+}
+
+/// HKDF-SHA512 expand step (RFC 5869). Returns none when `length` is negative
+/// or exceeds 255 * 64 = 16320 bytes.
+fn hkdfSha512Expand(prk: List<byte>, info: List<byte>, length: int) -> List<byte>? {
+    if (length < 0 || length > HKDF_SHA512_MAX) {
+        return none
+    }
+    let out = bytes("")
+    var t = bytes("")
+    var counter = 1
+    while (len(out) < length) {
+        let mac = HmacSha512(prk)
+        if (len(t) > 0) {
+            mac.update(t)
+        }
+        if (len(info) > 0) {
+            mac.update(info)
+        }
+        let ctr = bytes("")
+        ctr.push(counter as byte)
+        mac.update(ctr)
+        t = mac.finish()
+        var j = 0
+        while (j < len(t) && len(out) < length) {
+            out.push(t[j])
+            j = j + 1
+        }
+        counter = counter + 1
+    }
+    out
+}
+
+/// HKDF-SHA512 extract and expand (RFC 5869). Returns none when `length` is
+/// negative or exceeds 16320 bytes.
+fn hkdfSha512(salt: List<byte>, ikm: List<byte>, info: List<byte>, length: int) -> List<byte>? {
+    let prk = hkdfSha512Extract(salt, ikm)
+    hkdfSha512Expand(prk, info, length)
+}
+
+/// Equal-length comparison for MACs and tokens. The lengths are public: a
+/// length mismatch returns immediately and reveals the mismatch (callers know
+/// both lengths); equal-length contents are compared in constant time.
 fn constantTimeEquals(a: List<byte>, b: List<byte>) -> bool {
     if (len(a) != len(b)) {
         return false
@@ -289,7 +959,7 @@ fn constantTimeEquals(a: List<byte>, b: List<byte>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// OS randomness
+// Raw buffers, wiping, and OS randomness
 // ---------------------------------------------------------------------------
 
 /// Allocate a zeroed raw buffer of at least `n` bytes (always >= 8).
@@ -330,10 +1000,32 @@ fn rawToBytes(p: int, n: int) -> List<byte> {
     out
 }
 
+var secureZeroBarrierCell: int = 0
+
+/// Best-effort wipe of `n` bytes of a raw buffer at address `p`.
+///
+/// Use this on memory obtained from `rawAlloc` or `alloc`. Managed byte lists
+/// and strings may be copied by the garbage collector or the compiler, so this
+/// cannot promise every copy is erased; treat those copies as out of scope and
+/// avoid placing long-lived secrets in managed values. The write is followed
+/// by a raw lock acquire/release pair so the compiler cannot elide it.
+fn secureZero(p: int, n: int) {
+    if (p == 0 || n <= 0) {
+        return
+    }
+    unsafe {
+        memset(p as *int, 0, n)
+        rawLockAcquire((&secureZeroBarrierCell) as int)
+        rawLockRelease((&secureZeroBarrierCell) as int)
+    }
+}
+
 /// `n` bytes from the OS cryptographically secure random generator.
-/// `n == 0` returns an empty list; `n < 0` returns none.
+/// `n == 0` returns an empty list; `n < 0` or `n > MAX_RANDOM_BYTES` returns
+/// none. A failed generator call returns none. The raw staging buffer is wiped
+/// before it is freed.
 fn randomBytes(n: int) -> List<byte>? {
-    if (n < 0) {
+    if (n < 0 || n > MAX_RANDOM_BYTES) {
         return none
     }
     if (n == 0) {
@@ -342,10 +1034,12 @@ fn randomBytes(n: int) -> List<byte>? {
     let p = rawAlloc(n)
     let rc = cryptoRandom(p, n)
     if (rc != 0) {
+        secureZero(p, ((n + 7) / 8) * 8)
         rawFree(p)
         return none
     }
     let out = rawToBytes(p, n)
+    secureZero(p, ((n + 7) / 8) * 8)
     rawFree(p)
     out
 }

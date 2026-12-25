@@ -116,7 +116,7 @@ Modules that only declare functions export those functions.
 | `std.net.http` | HTTP/1.1 client and server. |
 | `std.net.websocket` | RFC 6455 WebSocket client and server. |
 | `std.tls` | TLS connections. Windows uses the OS provider (Schannel); Linux uses the system `openssl` command line tool. |
-| `std.crypto` | SHA-1, SHA-256, HMAC-SHA256, constant-time comparison, and OS randomness. |
+| `std.crypto` | SHA-1, SHA-256, SHA-384, SHA-512, HMAC, HKDF, constant-time comparison, raw-buffer wiping, and OS randomness. |
 
 ## Tooling
 
