@@ -154,11 +154,11 @@ See [Packages](../packages/README.md) for the manifest and registry workflow.
 | `pklc help`, `pklc --help`, `pklc -h` | Usage summary |
 | `pklc jar` | Live diagnostics with a pickle theme: version, image seal and hash, paths, test cache inventory and last failure |
 | `pklc doctor` | Version, targets, image hash and format, stdlib ABI, sources, project and last failure |
-| `pklc clean [--dry-run]` | Remove build and test caches and default executables |
+| `pklc clean [--dry-run] [--cache]` | Remove build and test caches and default executables |
 
 `pklc jar` reports the same live state as `pklc doctor` with a pickle theme. It prints the compiler version and host, the default target, whether the embedded stdlib image is sealed or the build is a source build, the image hash and format version, the stdlib ABI, the source and project locations, the number and total size of cached test harnesses, the pinned seed when there is one, and the last recorded error. It is safe to paste into a bug report, and it does not change any state.
 
-`pklc doctor` prints stable key/value lines for a bug report: the binary target, the supported build targets, the embedded image hash and format version (or `none (source build)`), the stdlib ABI, whether sources come from the embedded image or the checkout the binary was built in, the project directory, the checkout's pinned seed when there is one, and the last build or check failure. A failure is recorded only inside a project with a `picklescript.toml`, so a failed check in a scratch directory leaves nothing behind. `pklc clean` removes `.pickle/test`, `target/pickle-cache/pkl`, the recorded failure and the `.exe` a plain build leaves beside each source; `--dry-run` lists them instead.
+`pklc doctor` prints stable key/value lines for a bug report: the binary target, the supported build targets, the embedded image hash and format version (or `none (source build)`), the stdlib ABI, whether sources come from the embedded image or the checkout the binary was built in, the project directory, the checkout's pinned seed when there is one, and the last build or check failure. A failure is recorded only inside a project with a `picklescript.toml`, so a failed check in a scratch directory leaves nothing behind. `pklc clean` removes `.pickle/test`, `target/pickle-cache/pkl`, the recorded failure and the `.exe` a plain build leaves beside each source; `--dry-run` lists them instead, and `--cache` removes only `.pickle/test` and `target/pickle-cache/pkl`, leaving recorded failures and built executables alone.
 
 ## Diagnostics
 
@@ -177,6 +177,8 @@ These commands are for compiler development. They accept source files and print 
 | `pklc image -o <path> [dir]` | Build the internal stdlib image from `runtime/` and `stdlib/` (release tooling) |
 
 The exact output of these commands is not a stable public interface. `pklc image` writes an internal, compiler-version-locked image; it is not a public package or module format.
+
+`pklc irx` keeps a disk cache under `target/pickle-cache/pkl`. Entries are keyed by a versioned truncated SHA-256 of the lowering fingerprint, written through a same-directory temporary file and atomic rename, and checked against the full fingerprint in the entry header on every read. `--no-cache` disables the cache for that run and `--cache-dir <dir>` moves it. Cache entries written by older versions use a different key scheme and are ignored as misses; `pklc clean --cache` removes them without touching build outputs or the recorded failure.
 
 `pklc lir` prints the plan the x64 selector compiles: frame shape, call clobbers, register pins, shadow-root cells, and the allocator's placement of every virtual value. The text is deterministic, so two runs or two compiler revisions can be diffed line by line. `--target win` and `--target linux` select the ABI the matching build uses; the default is the build target of the platform the compiler runs on. The dump covers the x64 selector only, so `linux-arm64` and `linux-riscv64` are rejected.
 

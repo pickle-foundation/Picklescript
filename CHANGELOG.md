@@ -5,6 +5,43 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `std.crypto` streaming hash classes `Sha1`, `Sha256`, `Sha384`, `Sha512`
+  and streaming HMAC classes `HmacSha256`, `HmacSha384`, `HmacSha512`, each
+  with `update` and a repeatable `finish`, alongside the one-shot functions.
+- SHA-384 and SHA-512 digests and HMAC-SHA384 and HMAC-SHA512. SHA-1 remains
+  available for compatibility protocols such as the WebSocket handshake.
+- HKDF-SHA256 and HKDF-SHA512 extract, expand, and combined functions with
+  RFC 5869 output length caps.
+- `secureZero` for best-effort wiping of raw buffers with a barrier, and
+  `constantTimeEquals` for equal-length MAC and token comparison.
+- `randomBytes` caps a single request at 16 MiB (`MAX_RANDOM_BYTES`), returns
+  none for negative or oversized requests, and wipes its raw staging buffer
+  before freeing it.
+- `tools/parity/crypto_diff.py`, a differential and fuzz validation harness
+  that compares `std.crypto` against Python hashlib, hmac, and an RFC 5869
+  HKDF reference across official vectors, empty, one-byte, block-boundary and
+  multi-megabyte inputs, every chunk split of small inputs, randomized lengths
+  and chunk sequences, and robustness checks.
+- `pklc clean --cache` removes only the test harness cache and lowering cache,
+  leaving recorded failures and built executables alone.
+
+### Changed
+
+- Persisted lowering cache keys and test harness tags use a versioned
+  truncated SHA-256 (`v2-` plus 128 bits) instead of 32-bit FNV-1a. The full
+  fingerprint in each lowering cache entry header remains authoritative, and
+  legacy entries are treated as misses until cleaned. In-memory runtime map
+  tables keep FNV.
+- Lowering cache writes go through a same-directory temporary file and atomic
+  rename, so concurrent readers see either the old entry or the new one, never
+  a partial write.
+- `pklc clean` accepts `--dry-run` to list paths before removing them and
+  `--cache` to remove only cache directories.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
