@@ -10,8 +10,9 @@ Modules on this page:
 ## `std.crypto`
 
 Portable cryptographic primitives: SHA-1 (compatibility only), SHA-256,
-SHA-384, SHA-512, HMAC, HKDF-SHA256/512, constant-time comparison, best-effort
-raw-buffer wiping, and OS-backed randomness.
+SHA-384, SHA-512, HMAC, HKDF-SHA256/512, Ed25519 signature verification,
+constant-time comparison, best-effort raw-buffer wiping, and OS-backed
+randomness.
 
 ```pkl
 import * from std.crypto
@@ -39,6 +40,12 @@ the whole input. Only the random generator is platform-backed: it uses
   immediately, while equal-length inputs scan every byte without an early exit,
   so the position of a mismatch does not change the loop. `secureZero` and
   `randomBytes` take time proportional to the requested byte count.
+- **Ed25519 verification.** `ed25519Verify` checks a 32-byte public key, a
+  64-byte RFC 8032 signature, and an arbitrary message. It rejects malformed
+  lengths, non-canonical point encodings, an out-of-range `S` scalar, and a
+  failed verification equation. Verification inputs are public, so the scalar
+  multiplication loop is not required to hide the scalar bits. Signing is not
+  provided here; release and package tooling keeps the private key.
 - **Secret memory.** Managed lists and strings can be copied by the garbage
   collector or the compiler. `secureZero` is a best-effort wipe for raw buffers
   allocated with `rawAlloc` or `alloc`; it cannot promise that every managed
@@ -56,12 +63,13 @@ the whole input. Only the random generator is platform-backed: it uses
 ### Validation
 
 Known-answer tests in `tests/stdlib/crypto_test.pkl` cover FIPS 180-4,
-RFC 4231, and RFC 5869 vectors; empty, one-byte, block-boundary, and
-multi-megabyte inputs; every chunk composition of small inputs; and randomized
-chunk sequences. `tools/parity/crypto_diff.py` compares the implementation in
-both directions against Python `hashlib`, `hmac`, and an RFC 5869 HKDF
-reference, and emits a standalone probe that runs the same vectors on every
-target.
+RFC 4231, RFC 5869, and RFC 8032 vectors; empty, one-byte, block-boundary, and
+multi-megabyte inputs; every chunk composition of small inputs; randomized
+chunk sequences; and malformed Ed25519 inputs. `tools/parity/crypto_diff.py`
+compares the implementation in both directions against Python `hashlib`,
+`hmac`, and an RFC 5869 HKDF reference, and emits a standalone probe that runs
+the same vectors on every target. `tools/parity/ed25519_diff.py` checks valid,
+tampered, structurally malformed, and fuzzed signatures against OpenSSL.
 
 ### Example
 
@@ -163,6 +171,12 @@ extracts then expands.
 | `fn hkdfSha512Extract(salt: List<byte>, ikm: List<byte>) -> List<byte>` | HKDF-SHA512 extract step (64-byte PRK). |
 | `fn hkdfSha512Expand(prk: List<byte>, info: List<byte>, length: int) -> List<byte>?` | HKDF-SHA512 expand step, 0 to 16320 bytes. |
 | `fn hkdfSha512(salt: List<byte>, ikm: List<byte>, info: List<byte>, length: int) -> List<byte>?` | HKDF-SHA512 extract and expand, 0 to 16320 bytes. |
+
+### Ed25519 verification
+
+| Function | Description |
+| --- | --- |
+| `fn ed25519Verify(publicKey: List<byte>, message: List<byte>, signature: List<byte>) -> bool` | Verify an RFC 8032 Ed25519 signature over `message` with a 32-byte `publicKey` and a 64-byte `signature`. Returns `false` for malformed lengths, non-canonical encodings, an out-of-range `S` scalar, or a failed verification equation. |
 
 ### Comparison, raw buffers, and randomness
 

@@ -24,21 +24,26 @@ import { currentDir, Proc } from std.process
 import { pathJoin, pathNormalize, pathName, pathDir } from std.fs
 import { parse as jsonParse, field, asStr, asNum, asBool, typeOf, Json } from std.json
 import { encode as urlEncode } from std.encoding.url
-import { sha256 } from std.crypto
+import { sha256, ed25519Verify } from std.crypto
+import { encode as hexEncode, decode as hexDecode } from std.encoding.hex
 import { Conn, NetError, TcpStream } from std.net
 import { TlsStream } from std.tls
 import { HttpConn, HttpRequest, HttpResponse, hostHeader } from std.net.http
 import { abiIsDirLink } from runtime.io.abi_fs
 import { zipExtract, zipMembersSafe, zipNormalizeName, zipSafeMember } from cli.pkg.zip
+import { verifyDirectoryOrFile, verifyPackageDir, verifyWithKeys, verifyWithKeysHex, verifyPublicKeyHex, verifyKeyId, verifyHexBytes, verifyParsePackageManifest } from cli.pkg.verify
 import { getEnvText } from cli.host.env
 
 const DEFAULT_REGISTRY: string = "https://picklescript.xyz/api"
 const DEFAULT_PACKAGES: string = ".pickle/packages"
 const DEFAULT_CACHE: string = ".pickle/cache"
 const DEFAULT_REGISTRY_PATH: string = ".pickle/registry"
-const LOCK_VERSION: int = 1
+const LOCK_VERSION: int = 2
 const MAX_REDIRECTS: int = 8
 const MAX_DOWNLOAD_BYTES: int = 268435456
+const PACKAGE_MANIFEST_FILE: string = "pickle-manifest.json"
+const PACKAGE_SIGNATURE_FILE: string = "pickle-manifest.sig"
+const RELEASE_PUBLIC_KEY_HEX: string = "5b7dcda2e70ee8b5b3d9f1afd847818c3ddcd08820d0b08e7b3fb038c1b02c20"
 
 // ---------------------------------------------------------------------------
 // Small text helpers
@@ -618,6 +623,7 @@ class Manifest {
     var cache_path: string
     var registry_path: string
     var registry_url: string
+    var registry_keys: List<string>
     var deps: Map<string, string>
     var workspace_names: List<string>
     var text: string
@@ -631,6 +637,7 @@ class Manifest {
         this.cache_path = DEFAULT_CACHE
         this.registry_path = DEFAULT_REGISTRY_PATH
         this.registry_url = DEFAULT_REGISTRY
+        this.registry_keys = List<string>()
         this.deps = Map<string, string>()
         this.workspace_names = List<string>()
     }
@@ -725,6 +732,11 @@ fn parseManifest(text: string) -> Manifest {
         } else if (section == "registry") {
             if (key == "default") {
                 m.registry_url = parseTextValue(rawValue)
+            } else if (key == "public_keys" || key == "keys") {
+                match (parseStringArray(rawValue)) {
+                    case some(parts) -> m.registry_keys = parts
+                    case none -> {}
+                }
             }
         } else if (section == "dependencies") {
             if (startsWithText(rawValue, "[")) {
@@ -1199,6 +1211,9 @@ class LockEntry {
     var crate: string
     var download: string
     var integrity: string
+    var manifestHash: string
+    var signature: string
+    var signatureKey: string
     var constraints: List<string>
     var deps: List<string>
 
@@ -1211,6 +1226,9 @@ class LockEntry {
         this.crate = ""
         this.download = ""
         this.integrity = ""
+        this.manifestHash = ""
+        this.signature = ""
+        this.signatureKey = ""
         this.constraints = List<string>()
         this.deps = List<string>()
     }
@@ -1282,6 +1300,9 @@ fn lockText(entries: List<LockEntry>) -> string {
         out = out + "crate = " + quoteToml(e.crate) + "\n"
         out = out + "download = " + quoteToml(e.download) + "\n"
         out = out + "integrity = " + quoteToml(e.integrity) + "\n"
+        out = out + "manifest_sha256 = " + quoteToml(e.manifestHash) + "\n"
+        out = out + "signature = " + quoteToml(e.signature) + "\n"
+        out = out + "signature_key = " + quoteToml(e.signatureKey) + "\n"
         out = out + "constraints = " + quoteArray(e.constraints) + "\n"
         out = out + "dependencies = " + quoteArray(e.deps) + "\n"
     }
@@ -1632,6 +1653,17 @@ fn lockEntryOk(e: LockEntry) -> bool {
     if (e.download == "" || !validIntegrity(e.integrity)) {
         return false
     }
+    if (e.manifestHash != "" || e.signature != "" || e.signatureKey != "") {
+        if (e.manifestHash == "" || !validIntegrity(e.manifestHash)) {
+            return false
+        }
+        if (e.signature == "" || !validLowerHex(e.signature, 128)) {
+            return false
+        }
+        if (e.signatureKey == "" || !validLowerHex(e.signatureKey, 16)) {
+            return false
+        }
+    }
     match (parseUrl(e.download)) {
         case some(u) -> {
             if (!secureUrl(u)) {
@@ -1692,6 +1724,18 @@ fn applyLockKey(e: LockEntry, key: string, rawValue: string) -> bool {
     }
     if (key == "integrity") {
         e.integrity = parseTextValue(rawValue)
+        return true
+    }
+    if (key == "manifest_sha256") {
+        e.manifestHash = parseTextValue(rawValue)
+        return true
+    }
+    if (key == "signature") {
+        e.signature = parseTextValue(rawValue)
+        return true
+    }
+    if (key == "signature_key") {
+        e.signatureKey = parseTextValue(rawValue)
         return true
     }
     if (key == "constraints") {
@@ -1765,7 +1809,8 @@ fn parseLock(text: string) -> List<LockEntry>? {
                     lockInvalid = true
                     return none
                 }
-                if (parseTextValue(rawValue) != str(LOCK_VERSION)) {
+                let lockVer = parseTextValue(rawValue)
+                if (lockVer != str(LOCK_VERSION) && lockVer != "1") {
                     lockInvalid = true
                     return none
                 }
@@ -2144,6 +2189,19 @@ fn validIntegrity(text: string) -> bool {
     true
 }
 
+fn validLowerHex(text: string, n: int) -> bool {
+    if (len(text) != n) {
+        return false
+    }
+    for (b in bytes(text)) {
+        let c = b as int
+        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) {
+            return false
+        }
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -2155,6 +2213,10 @@ class VersionInfo {
     var integrity: string
     var prerelease: bool
     var deps: Map<string, string>
+    var manifest: string
+    var signature: string
+    var keyId: string
+    var manifestHash: string
 
     constructor() {
         this.version = ""
@@ -2163,6 +2225,10 @@ class VersionInfo {
         this.integrity = ""
         this.prerelease = false
         this.deps = Map<string, string>()
+        this.manifest = ""
+        this.signature = ""
+        this.keyId = ""
+        this.manifestHash = ""
     }
 }
 
@@ -2170,11 +2236,13 @@ class Registry {
     var base: Url
     var timeout_ms: int
     var last_error: string
+    var pinned_keys: List<string>
 
     constructor(base: Url, timeoutMs: int) {
         this.base = base
         this.timeout_ms = timeoutMs
         this.last_error = ""
+        this.pinned_keys = List<string>()
     }
 
     fn apiPath(suffix: string) -> string {
@@ -2210,7 +2278,11 @@ class Registry {
                     this.fail("registry returned HTTP " + str(res.status) + " for " + vendor + "/" + packageName)
                     return none
                 }
-                let text = str(res.body)
+                let bodyBytes = res.body
+                if (!verifyRegistryMetadata(this, res.headers, bodyBytes, "versions for " + vendor + "/" + packageName)) {
+                    return none
+                }
+                let text = str(bodyBytes)
                 match (jsonParse(text)) {
                     case some(root) -> {
                         match (field(root, "versions")) {
@@ -2220,8 +2292,37 @@ class Registry {
                                     case Json.JArr(items) -> {
                                         for (item in items) {
                                             let v = parseVersionInfo(item)
-                                            if (v.version != "") {
-                                                out.push(v)
+                                            if (len(this.pinned_keys) > 0) {
+                                                if (v.manifest == "" || v.signature == "") {
+                                                    this.fail("registry manifest signature missing for " + vendor + "/" + packageName)
+                                                    return none
+                                                }
+                                                if (!verifyWithKeysHex(this.pinned_keys, v.keyId, bytes(v.manifest), v.signature)) {
+                                                    this.fail("registry manifest signature is invalid for " + vendor + "/" + packageName)
+                                                    return none
+                                                }
+                                                match (jsonParse(v.manifest)) {
+                                                    case some(mroot) -> {
+                                                        let mv = parseVersionInfo(mroot)
+                                                        if (mv.version == "") {
+                                                            this.fail("registry manifest is invalid for " + vendor + "/" + packageName)
+                                                            return none
+                                                        }
+                                                        mv.manifest = v.manifest
+                                                        mv.signature = v.signature
+                                                        mv.keyId = v.keyId
+                                                        mv.manifestHash = "sha256=" + sha256Text(bytes(v.manifest))
+                                                        out.push(mv)
+                                                    }
+                                                    case none -> {
+                                                        this.fail("registry manifest is not valid JSON for " + vendor + "/" + packageName)
+                                                        return none
+                                                    }
+                                                }
+                                            } else {
+                                                if (v.version != "") {
+                                                    out.push(v)
+                                                }
                                             }
                                         }
                                     }
@@ -2307,6 +2408,9 @@ class Registry {
                     this.fail("registry returned HTTP " + str(res.status))
                     return none
                 }
+                if (!verifyRegistryMetadata(this, res.headers, res.body, "package metadata for " + vendor + "/" + packageName)) {
+                    return none
+                }
                 match (jsonParse(str(res.body))) {
                     case some(v) -> v
                     case none -> {
@@ -2335,6 +2439,9 @@ class Registry {
             case some(res) -> {
                 if (res.status < 200 || res.status >= 300) {
                     this.fail("registry returned HTTP " + str(res.status))
+                    return none
+                }
+                if (!verifyRegistryMetadata(this, res.headers, res.body, "search index")) {
                     return none
                 }
                 match (jsonParse(str(res.body))) {
@@ -2438,6 +2545,28 @@ fn jsonErrorMessage(text: string) -> string {
     }
 }
 
+fn verifyRegistryMetadata(reg: Registry, headers: Map<string, string>, body: List<byte>, what: string) -> bool {
+    if (len(reg.pinned_keys) == 0) {
+        return true
+    }
+    let sigHex = match (headers.get("x-pickle-signature")) {
+        case some(s) -> trimText(s)
+        case none -> {
+            reg.fail("registry metadata signature missing for " + what)
+            return false
+        }
+    }
+    let keyId = match (headers.get("x-pickle-key-id")) {
+        case some(s) -> trimText(s)
+        case none -> ""
+    }
+    if (!verifyWithKeysHex(reg.pinned_keys, keyId, body, sigHex)) {
+        reg.fail("registry metadata signature is invalid for " + what)
+        return false
+    }
+    true
+}
+
 fn parseVersionInfo(v: Json) -> VersionInfo {
     let out = VersionInfo()
     match (field(v, "version")) {
@@ -2489,6 +2618,33 @@ fn parseVersionInfo(v: Json) -> VersionInfo {
                         case none -> {}
                     }
                 }
+                case none -> {}
+            }
+        }
+        case none -> {}
+    }
+    match (field(v, "manifest")) {
+        case some(x) -> {
+            match (asStr(x)) {
+                case some(s) -> out.manifest = s
+                case none -> {}
+            }
+        }
+        case none -> {}
+    }
+    match (field(v, "signature")) {
+        case some(x) -> {
+            match (asStr(x)) {
+                case some(s) -> out.signature = s
+                case none -> {}
+            }
+        }
+        case none -> {}
+    }
+    match (field(v, "key_id")) {
+        case some(x) -> {
+            match (asStr(x)) {
+                case some(s) -> out.keyId = s
                 case none -> {}
             }
         }
@@ -2950,6 +3106,64 @@ fn installedCrate(project: Project, entry: LockEntry) -> string? {
     }
 }
 
+fn verifyInstalledPackage(dir: string, entry: LockEntry, keys: List<string>) -> string? {
+    let manifestPath = dir + "/" + PACKAGE_MANIFEST_FILE
+    let sigPath = dir + "/" + PACKAGE_SIGNATURE_FILE
+    let hasManifest = file_exists(manifestPath)
+    if (len(keys) == 0) {
+        if (hasManifest) {
+            return "package manifest present but no public key is pinned"
+        }
+        return none
+    }
+    if (!hasManifest) {
+        return "signed package is missing " + PACKAGE_MANIFEST_FILE
+    }
+    let manifestText = match (read_file(manifestPath)) {
+        case some(t) -> t
+        case none -> { return "missing package manifest" }
+    }
+    let sigText = match (read_file(sigPath)) {
+        case some(t) -> t
+        case none -> { return "missing package signature" }
+    }
+    if (entry.manifestHash != "") {
+        if (normalizeIntegrity(entry.manifestHash) != sha256Text(bytes(manifestText))) {
+            return "package manifest hash does not match the lockfile"
+        }
+        if (entry.signature != "" && hexBytes(bytes(sigText)) != entry.signature) {
+            return "package manifest signature does not match the lockfile"
+        }
+    }
+    if (let some(err) = verifyPackageDir(dir, keys, entry.signatureKey)) {
+        return err
+    }
+    let info = match (verifyParsePackageManifest(manifestText)) {
+        case some(v) -> v
+        case none -> { return "invalid package manifest" }
+    }
+    if (info.name != entry.name || info.version != entry.version || info.modName != entry.modName) {
+        return "package manifest identity does not match the lockfile"
+    }
+    none
+}
+
+fn findKeyIdForDir(dir: string, keys: List<string>) -> string? {
+    for (keyText in keys) {
+        match (verifyPublicKeyHex(keyText)) {
+            case some(rawHex) -> {
+                let id = verifyKeyId(rawHex)
+                if (verifyPackageDir(dir, [rawHex], id).isNone()) {
+                    let found: string? = id
+                    return found
+                }
+            }
+            case none -> {}
+        }
+    }
+    none
+}
+
 fn installEntry(reg: Registry, project: Project, entry: LockEntry, force: bool) -> bool {
     if (!lockEntryOk(entry)) {
         reg.fail("invalid lock entry for `" + entry.name + "`")
@@ -2969,6 +3183,10 @@ fn installEntry(reg: Registry, project: Project, entry: LockEntry, force: bool) 
                 match (read_file(marker)) {
                     case some(text) -> {
                         if (trimText(text) == entry.version) {
+                            if (let some(err) = verifyInstalledPackage(dir, entry, reg.pinned_keys)) {
+                                reg.fail("installed package verification failed: " + err)
+                                return false
+                            }
                             return true
                         }
                     }
@@ -3024,6 +3242,21 @@ fn installEntry(reg: Registry, project: Project, entry: LockEntry, force: bool) 
                                 case none -> {
                                     reg.fail("package " + entry.name + " does not contain " + entry.modName + ".pkl, lib.pkl, main.pkl, or src/lib.pkl")
                                     return false
+                                }
+                            }
+                            if (let some(err) = verifyInstalledPackage(dir, entry, reg.pinned_keys)) {
+                                reg.fail("package verification failed: " + err)
+                                return false
+                            }
+                            if (file_exists(joinPath(dir, PACKAGE_MANIFEST_FILE))) {
+                                if (let some(t) = read_file(joinPath(dir, PACKAGE_MANIFEST_FILE))) {
+                                    entry.manifestHash = "sha256=" + sha256Text(bytes(t))
+                                }
+                                if (let some(t) = read_file(joinPath(dir, PACKAGE_SIGNATURE_FILE))) {
+                                    entry.signature = hexBytes(bytes(t))
+                                }
+                                if (let some(id) = findKeyIdForDir(dir, reg.pinned_keys)) {
+                                    entry.signatureKey = id
                                 }
                             }
                             if (!write_file(marker, entry.version + "\n")) {
@@ -3184,7 +3417,9 @@ fn registryFor(project: Project) -> Registry? {
                 println("error: registry must use https: " + project.manifest.registry_url)
                 return none
             }
-            Registry(u, 30000)
+            let reg = Registry(u, 30000)
+            reg.pinned_keys = project.manifest.registry_keys
+            reg
         }
         case none -> {
             println("error: invalid registry URL in picklescript.toml: " + project.manifest.registry_url)
@@ -3860,6 +4095,123 @@ fn runPublish(argv: List<string>) -> int {
         println("url: " + url)
     }
     0
+}
+
+fn runVerifyCommand(argv: List<string>) -> int {
+    var target = ""
+    var installed = ""
+    var keyFiles = List<string>()
+    var i = 1
+    while (i < len(argv)) {
+        let a = argv[i]
+        if (a == "--key" && i + 1 < len(argv)) {
+            keyFiles.push(argv[i + 1])
+            i = i + 2
+        } else if (a == "--installed" && i + 1 < len(argv)) {
+            installed = argv[i + 1]
+            i = i + 2
+        } else if (startsWithText(a, "-")) {
+            println("pklc: usage: pklc verify <path> [--key <file>] | pklc verify --installed <vendor/package> [--key <file>]")
+            return 1
+        } else if (target == "") {
+            target = a
+            i = i + 1
+        } else {
+            println("pklc: usage: pklc verify <path> [--key <file>] | pklc verify --installed <vendor/package> [--key <file>]")
+            return 1
+        }
+    }
+    if (installed != "" && target != "") {
+        println("pklc: usage: pklc verify <path> [--key <file>] | pklc verify --installed <vendor/package> [--key <file>]")
+        return 1
+    }
+    if (installed == "" && target == "") {
+        println("pklc: usage: pklc verify <path> [--key <file>] | pklc verify --installed <vendor/package> [--key <file>]")
+        return 1
+    }
+    var keys = List<string>()
+    for (file in keyFiles) {
+        match (read_file(file)) {
+            case some(text) -> {
+                match (verifyPublicKeyHex(text)) {
+                    case some(rawHex) -> keys.push(rawHex)
+                    case none -> {
+                        println("error: invalid public key in " + file)
+                        return 1
+                    }
+                }
+            }
+            case none -> {
+                println("error: cannot read key file " + file)
+                return 1
+            }
+        }
+    }
+    let project = openProjectHere()
+    if (len(keys) == 0) {
+        match (project) {
+            case some(p) -> {
+                if (len(p.manifest.registry_keys) > 0) {
+                    for (k in p.manifest.registry_keys) {
+                        match (verifyPublicKeyHex(k)) {
+                            case some(rawHex) -> keys.push(rawHex)
+                            case none -> {
+                                println("error: invalid registry public key in picklescript.toml")
+                                return 1
+                            }
+                        }
+                    }
+                } else {
+                    keys.push(RELEASE_PUBLIC_KEY_HEX)
+                }
+            }
+            case none -> keys.push(RELEASE_PUBLIC_KEY_HEX)
+        }
+    }
+    if (installed != "") {
+        let p = match (project) {
+            case some(v) -> v
+            case none -> {
+                println("error: no picklescript.toml found in this directory or any parent")
+                return 1
+            }
+        }
+        let entries = match (readLock(p)) {
+            case some(es) -> es
+            case none -> {
+                println("error: picklescript.lock is missing or invalid; run `pklc update` to regenerate it")
+                return 1
+            }
+        }
+        let entry = match (findLockEntry(entries, installed)) {
+            case some(e) -> e
+            case none -> {
+                println("error: package " + installed + " is not in picklescript.lock")
+                return 1
+            }
+        }
+        let dir = joinPath(p.root, entry.install)
+        match (verifyInstalledPackage(dir, entry, keys)) {
+            case some(err) -> {
+                println("FAIL verify: " + installed + ": " + err)
+                return 1
+            }
+            case none -> {
+                println("verified: " + installed + " " + entry.version)
+                return 0
+            }
+        }
+    }
+    match (verifyDirectoryOrFile(target, keys)) {
+        case some(err) -> {
+            println("FAIL verify: " + err)
+            return 1
+        }
+        case none -> {
+            println("verified: " + target)
+            return 0
+        }
+    }
 }
 
 fn runPackageCommand(argv: List<string>) -> int {

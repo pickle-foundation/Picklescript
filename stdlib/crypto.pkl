@@ -942,6 +942,372 @@ fn hkdfSha512(salt: List<byte>, ikm: List<byte>, info: List<byte>, length: int) 
     hkdfSha512Expand(prk, info, length)
 }
 
+// ---------------------------------------------------------------------------
+// Ed25519 verification (RFC 8032)
+// ---------------------------------------------------------------------------
+//
+// Pure Pickle field arithmetic in 16 little-endian 16-bit limbs. All limbs
+// stay non-negative and below 2^16 after every field operation; products use
+// 64-bit signed intermediates that cannot overflow for 16-bit limbs. Ed25519
+// verification inputs are public, so the scalar multiplication loop is not
+// required to be secret-independent; SHA-512 is constant-time in the message
+// length model documented above.
+
+const ED_P: List<int> = [65517, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 32767]
+const ED_ZERO: List<int> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+const ED_ONE: List<int> = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+const ED_D: List<int> = [30883, 4953, 19914, 30187, 55467, 16705, 2637, 112, 59544, 30585, 16505, 36039, 65139, 11119, 27886, 20995]
+const ED_D2: List<int> = [61785, 9906, 39828, 60374, 45398, 33411, 5274, 224, 53552, 61171, 33010, 6542, 64743, 22239, 55772, 9222]
+const ED_I: List<int> = [41136, 18958, 6951, 50414, 58488, 44335, 6150, 12099, 55207, 15867, 153, 11085, 57099, 20417, 9344, 11139]
+const ED_BX: List<int> = [54554, 36645, 11616, 51542, 42930, 38181, 51040, 26924, 56412, 64982, 57905, 49316, 21502, 52590, 14035, 8553]
+const ED_BY: List<int> = [26200, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214]
+const ED_BXY: List<int> = [56739, 42423, 35507, 28126, 21237, 30545, 40832, 8432, 58237, 25771, 20110, 26346, 30309, 55179, 24335, 26503]
+const ED_L: List<int> = [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16]
+const ED_SQRT_EXP: List<int> = [253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15]
+
+class EdPoint {
+    var x: List<int>
+    var y: List<int>
+    var z: List<int>
+    var t: List<int>
+
+    constructor(x: List<int>, y: List<int>, z: List<int>, t: List<int>) {
+        this.x = x
+        this.y = y
+        this.z = z
+        this.t = t
+    }
+}
+
+fn edFeLessP(w: List<int>) -> bool {
+    var i = 15
+    while (i >= 0) {
+        if (w[i] != ED_P[i]) {
+            return w[i] < ED_P[i]
+        }
+        i = i - 1
+    }
+    false
+}
+
+fn edFeIsZero(w: List<int>) -> bool {
+    var i = 0
+    while (i < 16) {
+        if (w[i] != 0) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn edFeEquals(a: List<int>, b: List<int>) -> bool {
+    var i = 0
+    while (i < 16) {
+        if (a[i] != b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn edFeReduce(w: List<int>) -> List<int> {
+    while (len(w) > 16) {
+        let c = w.pop()
+        w[len(w) - 16] = w[len(w) - 16] + c * 38
+    }
+    var guard = 0
+    while (guard < 16) {
+        var carry = 0
+        var i = 0
+        while (i < 16) {
+            let v = w[i] + carry
+            w[i] = v & 0xffff
+            carry = v >> 16
+            i = i + 1
+        }
+        if (carry == 0) {
+            break
+        }
+        w[0] = w[0] + carry * 38
+        guard = guard + 1
+    }
+    while (!edFeLessP(w)) {
+        var borrow = 0
+        var i = 0
+        while (i < 16) {
+            var v = w[i] - ED_P[i] - borrow
+            if (v < 0) {
+                v = v + 65536
+                borrow = 1
+            } else {
+                borrow = 0
+            }
+            w[i] = v
+            i = i + 1
+        }
+    }
+    w
+}
+
+fn edFeAdd(a: List<int>, b: List<int>) -> List<int> {
+    var w = List<int>()
+    var i = 0
+    while (i < 16) {
+        w.push(a[i] + b[i])
+        i = i + 1
+    }
+    edFeReduce(w)
+}
+
+fn edFeSub(a: List<int>, b: List<int>) -> List<int> {
+    var w = List<int>()
+    var borrow = 0
+    var i = 0
+    while (i < 16) {
+        var v = a[i] + ED_P[i] - b[i] - borrow
+        if (v < 0) {
+            v = v + 65536
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        w.push(v)
+        i = i + 1
+    }
+    edFeReduce(w)
+}
+
+fn edFeMul(a: List<int>, b: List<int>) -> List<int> {
+    var w = List<int>()
+    var k = 0
+    while (k < 31) {
+        w.push(0)
+        k = k + 1
+    }
+    var i = 0
+    while (i < 16) {
+        let ai = a[i]
+        if (ai != 0) {
+            var j = 0
+            while (j < 16) {
+                w[i + j] = w[i + j] + ai * b[j]
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    edFeReduce(w)
+}
+
+fn edFeSq(a: List<int>) -> List<int> {
+    edFeMul(a, a)
+}
+
+fn edFePow(a: List<int>, expBytes: List<int>) -> List<int> {
+    var result = ED_ONE
+    var base = a
+    var bit = 255
+    while (bit >= 0) {
+        result = edFeSq(result)
+        if (((expBytes[bit >> 3] >> (bit & 7)) & 1) != 0) {
+            result = edFeMul(result, base)
+        }
+        bit = bit - 1
+    }
+    result
+}
+
+fn edFeFromPointY(data: List<byte>) -> List<int> {
+    var y = List<int>()
+    var i = 0
+    while (i < 16) {
+        let lo = data[2 * i] as int
+        var hi = data[2 * i + 1] as int
+        if (i == 15) {
+            hi = hi & 0x7f
+        }
+        y.push(lo | (hi << 8))
+        i = i + 1
+    }
+    y
+}
+
+fn edPointDecode(data: List<byte>) -> EdPoint? {
+    if (len(data) != 32) {
+        return none
+    }
+    let sign = ((data[31] as int) >> 7) & 1
+    let y = edFeFromPointY(data)
+    if (!edFeLessP(y)) {
+        return none
+    }
+    let y2 = edFeSq(y)
+    let u = edFeSub(y2, ED_ONE)
+    let v = edFeAdd(edFeMul(ED_D, y2), ED_ONE)
+    let v2 = edFeSq(v)
+    let v3 = edFeMul(v2, v)
+    let v7 = edFeMul(edFeSq(v2), v3)
+    let t = edFePow(edFeMul(u, v7), ED_SQRT_EXP)
+    var x = edFeMul(edFeMul(u, v3), t)
+    if (!edFeEquals(edFeMul(v, edFeSq(x)), u)) {
+        x = edFeMul(x, ED_I)
+        if (!edFeEquals(edFeMul(v, edFeSq(x)), u)) {
+            return none
+        }
+    }
+    if ((x[0] & 1) != sign) {
+        x = edFeSub(ED_ZERO, x)
+    }
+    if (sign == 1 && edFeIsZero(x)) {
+        return none
+    }
+    EdPoint(x, y, ED_ONE, edFeMul(x, y))
+}
+
+fn edPointAdd(p: EdPoint, q: EdPoint) -> EdPoint {
+    let a = edFeMul(edFeSub(p.y, p.x), edFeSub(q.y, q.x))
+    let b = edFeMul(edFeAdd(p.y, p.x), edFeAdd(q.y, q.x))
+    let c = edFeMul(edFeMul(p.t, ED_D2), q.t)
+    let d = edFeMul(edFeAdd(p.z, p.z), q.z)
+    let e = edFeSub(b, a)
+    let f = edFeSub(d, c)
+    let g = edFeAdd(d, c)
+    let h = edFeAdd(b, a)
+    EdPoint(edFeMul(e, f), edFeMul(g, h), edFeMul(f, g), edFeMul(e, h))
+}
+
+fn edPointNeg(p: EdPoint) -> EdPoint {
+    EdPoint(edFeSub(ED_ZERO, p.x), p.y, p.z, edFeSub(ED_ZERO, p.t))
+}
+
+fn edPointEquals(p: EdPoint, q: EdPoint) -> bool {
+    edFeEquals(edFeMul(p.x, q.z), edFeMul(q.x, p.z)) &&
+        edFeEquals(edFeMul(p.y, q.z), edFeMul(q.y, p.z))
+}
+
+fn edPointIdentity() -> EdPoint {
+    EdPoint(ED_ZERO, ED_ONE, ED_ONE, ED_ZERO)
+}
+
+fn edPointBase() -> EdPoint {
+    EdPoint(ED_BX, ED_BY, ED_ONE, ED_BXY)
+}
+
+fn edScalarMult(point: EdPoint, scalar: List<byte>) -> EdPoint {
+    var result = edPointIdentity()
+    var bit = 255
+    while (bit >= 0) {
+        result = edPointAdd(result, result)
+        if ((((scalar[bit >> 3] as int) >> (bit & 7)) & 1) != 0) {
+            result = edPointAdd(result, point)
+        }
+        bit = bit - 1
+    }
+    result
+}
+
+fn edScalarCanonical(s: List<byte>) -> bool {
+    if (len(s) != 32) {
+        return false
+    }
+    var i = 31
+    while (i >= 0) {
+        let sb = s[i] as int
+        let lb = ED_L[i]
+        if (sb < lb) {
+            return true
+        }
+        if (sb > lb) {
+            return false
+        }
+        i = i - 1
+    }
+    false
+}
+
+/// Reduce a 64-byte little-endian integer modulo the Ed25519 subgroup order L.
+fn edScalarReduce(h: List<byte>) -> List<byte> {
+    var x = List<int>()
+    var i = 0
+    while (i < 64) {
+        x.push(h[i] as int)
+        i = i + 1
+    }
+    i = 63
+    while (i >= 32) {
+        var carry = 0
+        var j = i - 32
+        while (j < i - 12) {
+            x[j] = x[j] + carry - 16 * x[i] * ED_L[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] = x[j] - (carry << 8)
+            j = j + 1
+        }
+        x[j] = x[j] + carry
+        x[i] = 0
+        i = i - 1
+    }
+    var carry = 0
+    var j = 0
+    while (j < 32) {
+        x[j] = x[j] + carry - (x[31] >> 4) * ED_L[j]
+        carry = x[j] >> 8
+        x[j] = x[j] & 255
+        j = j + 1
+    }
+    j = 0
+    while (j < 32) {
+        x[j] = x[j] - carry * ED_L[j]
+        j = j + 1
+    }
+    let out = List<byte>()
+    j = 0
+    while (j < 32) {
+        x[j + 1] = x[j + 1] + (x[j] >> 8)
+        out.push((x[j] & 255) as byte)
+        j = j + 1
+    }
+    out
+}
+
+/// Verify an Ed25519 signature (RFC 8032) over `message` with a 32-byte
+/// `publicKey` and a 64-byte `signature`. Returns false for malformed lengths,
+/// non-canonical encodings, an out-of-range S scalar, or a failed equation.
+fn ed25519Verify(publicKey: List<byte>, message: List<byte>, signature: List<byte>) -> bool {
+    if (len(publicKey) != 32 || len(signature) != 64) {
+        return false
+    }
+    let r = List<byte>()
+    let s = List<byte>()
+    var i = 0
+    while (i < 32) {
+        r.push(signature[i])
+        s.push(signature[32 + i])
+        i = i + 1
+    }
+    if (!edScalarCanonical(s)) {
+        return false
+    }
+    let a = match (edPointDecode(publicKey)) {
+        case some(p) -> p
+        case none -> { return false }
+    }
+    let rPoint = match (edPointDecode(r)) {
+        case some(p) -> p
+        case none -> { return false }
+    }
+    let hasher = Sha512()
+    hasher.update(r)
+    hasher.update(publicKey)
+    hasher.update(message)
+    let k = edScalarReduce(hasher.finish())
+    let sb = edScalarMult(edPointBase(), s)
+    let ka = edScalarMult(edPointNeg(a), k)
+    edPointEquals(edPointAdd(sb, ka), rPoint)
+}
+
 /// Equal-length comparison for MACs and tokens. The lengths are public: a
 /// length mismatch returns immediately and reveals the mismatch (callers know
 /// both lengths); equal-length contents are compared in constant time.

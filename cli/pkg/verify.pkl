@@ -1,0 +1,714 @@
+module cli.pkg.verify
+
+// Offline verification helpers for release manifests, package manifests, and
+// archives. Every signature is Ed25519 over the exact manifest bytes; a pinned
+// public key list may hold more than one key during a rotation window. The
+// caller decides whether a missing signature is allowed; these helpers never
+// treat an unsigned file as verified.
+
+import { sha256, ed25519Verify } from std.crypto
+import { decode as base64Decode } from std.encoding.base64
+import { encode as hexEncode, decode as hexDecode } from std.encoding.hex
+import { parse as jsonParse, field, asStr, Json } from std.json
+import { ZipEntry, zipEntries, entryBytes, zipMembersSafe, hasSharedTop, stripFirst, isDirName } from cli.pkg.zip
+import { abiIsDirLink } from runtime.io.abi_fs
+
+const PACKAGE_MANIFEST_FILE: string = "pickle-manifest.json"
+const PACKAGE_SIGNATURE_FILE: string = "pickle-manifest.sig"
+const RELEASE_MANIFEST_FILE: string = "SHA256SUMS.txt"
+const RELEASE_SIGNATURE_FILE: string = "SHA256SUMS.txt.sig"
+
+fn verifyTrim(s: string) -> string {
+    s.trim()
+}
+
+fn verifySplitLines(s: string) -> List<string> {
+    var out = List<string>()
+    var line = ""
+    var i = 0
+    let bs = bytes(s)
+    while (i < len(bs)) {
+        let c = bs[i] as int
+        if (c == 10) {
+            if (len(line) > 0 && line[len(line) - 1] as int == 13) {
+                line = line.substring(0, len(line) - 1)
+            }
+            out.push(line)
+            line = ""
+        } else {
+            line = line + "{bs[i] as char}"
+        }
+        i = i + 1
+    }
+    if (len(line) > 0 && line[len(line) - 1] as int == 13) {
+        line = line.substring(0, len(line) - 1)
+    }
+    if (len(line) > 0) {
+        out.push(line)
+    }
+    out
+}
+
+fn verifyStartsWith(s: string, prefix: string) -> bool {
+    len(s) >= len(prefix) && s.substring(0, len(prefix)) == prefix
+}
+
+fn verifyIndexOf(s: string, needle: string) -> int {
+    match (s.indexOf(needle)) {
+        case some(i) -> i
+        case none -> -1
+    }
+}
+
+fn verifyHexLower(text: string) -> string? {
+    let t = verifyTrim(text)
+    if (len(t) != 64) {
+        return none
+    }
+    match (hexDecode(t)) {
+        case some(b) -> {
+            if (len(b) == 32) {
+                return hexEncode(b)
+            }
+            none
+        }
+        case none -> none
+    }
+}
+
+fn verifyHexBytes(text: string) -> List<byte>? {
+    let t = verifyTrim(text)
+    if (len(t) == 0 || len(t) % 2 != 0) {
+        return none
+    }
+    hexDecode(t)
+}
+
+/// Parse a public key from PEM SubjectPublicKeyInfo or raw 64-hex text.
+fn verifyPublicKey(text: string) -> List<byte>? {
+    let t = verifyTrim(text)
+    if (verifyStartsWith(t, "-----BEGIN PUBLIC KEY-----")) {
+        var body = ""
+        for (line in verifySplitLines(t)) {
+            let l = verifyTrim(line)
+            if (l == "-----BEGIN PUBLIC KEY-----" || l == "-----END PUBLIC KEY-----" || l == "") {
+                continue
+            }
+            body = body + l
+        }
+        match (base64Decode(body)) {
+            case some(der) -> {
+                let prefix = hexDecode("302a300506032b6570032100")
+                match (prefix) {
+                    case some(p) -> {
+                        if (len(der) != 44) {
+                            return none
+                        }
+                        var i = 0
+                        while (i < len(p)) {
+                            if (der[i] != p[i]) {
+                                return none
+                            }
+                            i = i + 1
+                        }
+                        let raw = List<byte>()
+                        i = 12
+                        while (i < 44) {
+                            raw.push(der[i])
+                            i = i + 1
+                        }
+                        return raw
+                    }
+                    case none -> { return none }
+                }
+            }
+            case none -> { return none }
+        }
+    }
+    var h = t
+    if (verifyStartsWith(h, "ed25519:")) {
+        h = h.substring(8, len(h))
+    }
+    match (verifyHexBytes(h)) {
+        case some(raw) -> {
+            if (len(raw) == 32) {
+                return raw
+            }
+            none
+        }
+        case none -> none
+    }
+}
+
+fn verifyPublicKeyHex(text: string) -> string? {
+    match (verifyPublicKey(text)) {
+        case some(raw) -> hexEncode(raw)
+        case none -> none
+    }
+}
+
+/// The short key id stored in lockfiles and package metadata: the first 16
+/// lowercase hex digits of SHA-256 over the raw 32-byte public key.
+fn verifyKeyId(rawKeyHex: string) -> string {
+    match (verifyHexBytes(rawKeyHex)) {
+        case some(raw) -> {
+            let digest = hexEncode(sha256(raw))
+            digest.substring(0, 16)
+        }
+        case none -> ""
+    }
+}
+
+fn verifyWithKeys(keys: List<string>, keyId: string, message: List<byte>, signature: List<byte>) -> bool {
+    if (len(signature) != 64) {
+        return false
+    }
+    if (len(keys) == 0) {
+        return false
+    }
+    for (keyText in keys) {
+        match (verifyPublicKey(keyText)) {
+            case some(raw) -> {
+                let rawHex = hexEncode(raw)
+                if (keyId == "" || verifyKeyId(rawHex) == keyId) {
+                    if (ed25519Verify(raw, message, signature)) {
+                        return true
+                    }
+                }
+            }
+            case none -> {}
+        }
+    }
+    false
+}
+
+fn verifyWithKeysHex(keys: List<string>, keyId: string, message: List<byte>, signatureHex: string) -> bool {
+    match (verifyHexBytes(signatureHex)) {
+        case some(sig) -> verifyWithKeys(keys, keyId, message, sig)
+        case none -> false
+    }
+}
+
+class PackageManifestInfo {
+    var name: string
+    var version: string
+    var modName: string
+    var files: Map<string, string>
+
+    constructor() {
+        this.name = ""
+        this.version = ""
+        this.modName = ""
+        this.files = Map<string, string>()
+    }
+}
+
+fn verifySafeRelative(path: string) -> bool {
+    if (path == "" || verifyStartsWith(path, "/") || verifyStartsWith(path, "\\")) {
+        return false
+    }
+    let bs = bytes(path)
+    if (len(bs) >= 2 && bs[1] as int == 58) {
+        return false
+    }
+    var start = 0
+    var i = 0
+    while (i <= len(bs)) {
+        if (i == len(bs) || bs[i] as int == 47 || bs[i] as int == 92) {
+            let seg = path.substring(start, i)
+            if (seg == ".." || seg == "") {
+                if (seg == "..") {
+                    return false
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn verifyParsePackageManifest(text: string) -> PackageManifestInfo? {
+    match (jsonParse(text)) {
+        case some(root) -> {
+            let info = PackageManifestInfo()
+            match (field(root, "name")) {
+                case some(v) -> {
+                    match (asStr(v)) {
+                        case some(s) -> info.name = s
+                        case none -> {}
+                    }
+                }
+                case none -> {}
+            }
+            match (field(root, "version")) {
+                case some(v) -> {
+                    match (asStr(v)) {
+                        case some(s) -> info.version = s
+                        case none -> {}
+                    }
+                }
+                case none -> {}
+            }
+            match (field(root, "module")) {
+                case some(v) -> {
+                    match (asStr(v)) {
+                        case some(s) -> info.modName = s
+                        case none -> {}
+                    }
+                }
+                case none -> {}
+            }
+            if (info.name == "" || info.version == "" || info.modName == "") {
+                return none
+            }
+            match (field(root, "files")) {
+                case some(v) -> {
+                    match (v) {
+                        case Json.JObj(fields) -> {
+                            for (k in fields.keys()) {
+                                match (fields.get(k)) {
+                                    case some(hv) -> {
+                                        match (asStr(hv)) {
+                                            case some(h) -> {
+                                                var norm = verifyTrim(h)
+                                                if (verifyStartsWith(norm, "sha256=")) {
+                                                    norm = norm.substring(7, len(norm))
+                                                }
+                                                match (verifyHexLower(norm)) {
+                                                    case some(_) -> {
+                                                        if (!verifySafeRelative(k)) {
+                                                            return none
+                                                        }
+                                                        info.files[k] = norm
+                                                    }
+                                                    case none -> { return none }
+                                                }
+                                            }
+                                            case none -> { return none }
+                                        }
+                                    }
+                                    case none -> { return none }
+                                }
+                            }
+                        }
+                        case _ -> { return none }
+                    }
+                }
+                case none -> { return none }
+            }
+            info
+        }
+        case none -> none
+    }
+}
+
+fn verifyPackageManifestSignature(manifestText: string, sigBytes: List<byte>, keys: List<string>, keyId: string) -> string? {
+    if (!verifyWithKeys(keys, keyId, bytes(manifestText), sigBytes)) {
+        return "package manifest signature is missing or invalid"
+    }
+    none
+}
+
+fn verifyFileHash(path: string, wantHex: string) -> string? {
+    match (read_file(path)) {
+        case some(text) -> {
+            let got = hexEncode(sha256(bytes(text)))
+            if (got != wantHex) {
+                return "hash mismatch for " + path
+            }
+            none
+        }
+        case none -> "missing file " + path
+    }
+}
+
+fn verifyPackageDir(dir: string, keys: List<string>, keyId: string = "") -> string? {
+    let manifestPath = dir + "/" + PACKAGE_MANIFEST_FILE
+    let sigPath = dir + "/" + PACKAGE_SIGNATURE_FILE
+    let manifestText = match (read_file(manifestPath)) {
+        case some(t) -> t
+        case none -> { return "missing " + PACKAGE_MANIFEST_FILE }
+    }
+    let sigBytes = match (read_file(sigPath)) {
+        case some(t) -> bytes(t)
+        case none -> { return "missing " + PACKAGE_SIGNATURE_FILE }
+    }
+    if (let some(err) = verifyPackageManifestSignature(manifestText, sigBytes, keys, keyId)) {
+        return err
+    }
+    let info = match (verifyParsePackageManifest(manifestText)) {
+        case some(v) -> v
+        case none -> { return "invalid " + PACKAGE_MANIFEST_FILE }
+    }
+    let listed = Map<string, bool>()
+    for (rel in info.files.keys()) {
+        listed[rel] = true
+        match (info.files.get(rel)) {
+            case some(h) -> {
+                if (let some(err) = verifyFileHash(dir + "/" + rel, h)) {
+                    return err
+                }
+            }
+            case none -> {}
+        }
+    }
+    // Every regular file in the tree except the manifest and its signature
+    // must be covered by the manifest.
+    var files = List<string>()
+    verifyWalkFiles(dir, "", files)
+    for (rel in files) {
+        if (rel == PACKAGE_MANIFEST_FILE || rel == PACKAGE_SIGNATURE_FILE || rel == ".pickle-ok") {
+            continue
+        }
+        if (!listed.has(rel)) {
+            return "unlisted file in package: " + rel
+        }
+    }
+    none
+}
+
+fn verifyWalkFiles(root: string, rel: string, out: List<string>) {
+    var dir = root
+    if (rel != "") {
+        dir = root + "/" + rel
+    }
+    match (list_dir(dir)) {
+        case some(entries) -> {
+            for (e in entries) {
+                let name = verifyBaseName(e)
+                var childRel = name
+                if (rel != "") {
+                    childRel = rel + "/" + name
+                }
+                if (abiIsDirLink(e)) {
+                    out.push(childRel)
+                } else {
+                    match (list_dir(e)) {
+                        case some(_) -> verifyWalkFiles(root, childRel, out)
+                        case none -> out.push(childRel)
+                    }
+                }
+            }
+        }
+        case none -> {}
+    }
+}
+
+fn verifyBaseName(path: string) -> string {
+    let bs = bytes(path)
+    var k = len(bs) - 1
+    while (k >= 0) {
+        let c = bs[k] as int
+        if (c == 47 || c == 92) {
+            break
+        }
+        k = k - 1
+    }
+    path.substring(k + 1, len(path))
+}
+
+fn verifyChecksumText(manifestText: string, baseDir: string) -> string? {
+    let listed = Map<string, bool>()
+    for (line in verifySplitLines(manifestText)) {
+        let l = verifyTrim(line)
+        if (l == "") {
+            continue
+        }
+        let lb = bytes(l)
+        if (len(lb) < 66 || (lb[64] as int) != 32 || (lb[65] as int) != 32) {
+            return "malformed checksum line"
+        }
+        let hashText = l.substring(0, 64)
+        let rel = l.substring(66, len(l))
+        if (!verifySafeRelative(rel)) {
+            return "unsafe manifest path: " + rel
+        }
+        match (verifyHexLower(hashText)) {
+            case some(norm) -> {
+                if (listed.has(rel)) {
+                    return "duplicate manifest entry: " + rel
+                }
+                listed[rel] = true
+                if (let some(err) = verifyFileHash(baseDir + "/" + rel, norm)) {
+                    return err
+                }
+            }
+            case none -> { return "malformed checksum digest" }
+        }
+    }
+    if (len(listed) == 0) {
+        return "empty checksum manifest"
+    }
+    var files = List<string>()
+    verifyWalkFiles(baseDir, "", files)
+    for (rel in files) {
+        if (rel == RELEASE_MANIFEST_FILE || rel == RELEASE_SIGNATURE_FILE) {
+            continue
+        }
+        if (!listed.has(rel)) {
+            return "unlisted file in manifest: " + rel
+        }
+    }
+    none
+}
+
+fn verifyReleaseDir(dir: string, keys: List<string>) -> string? {
+    let manifestPath = dir + "/" + RELEASE_MANIFEST_FILE
+    let sigPath = dir + "/" + RELEASE_SIGNATURE_FILE
+    let manifestText = match (read_file(manifestPath)) {
+        case some(t) -> t
+        case none -> { return "missing " + RELEASE_MANIFEST_FILE }
+    }
+    let sigBytes = match (read_file(sigPath)) {
+        case some(t) -> bytes(t)
+        case none -> { return "missing " + RELEASE_SIGNATURE_FILE }
+    }
+    if (!verifyWithKeys(keys, "", bytes(manifestText), sigBytes)) {
+        return "release manifest signature is missing or invalid"
+    }
+    verifyChecksumText(manifestText, dir)
+}
+
+fn verifyArchiveEntries(data: List<byte>, keys: List<string>) -> string? {
+    if (!zipMembersSafe(data)) {
+        return "archive is not a safe zip"
+    }
+    let entries = match (zipEntries(data)) {
+        case some(es) -> es
+        case none -> { return "archive is not a zip" }
+    }
+    let strip = hasSharedTop(entries)
+    let files = Map<string, List<byte>>()
+    for (e in entries) {
+        if (isDirName(e.name)) {
+            continue
+        }
+        var name = e.name
+        if (strip) {
+            name = stripFirst(name)
+        }
+        if (name == "" || name == PACKAGE_MANIFEST_FILE || name == PACKAGE_SIGNATURE_FILE || name == RELEASE_MANIFEST_FILE || name == RELEASE_SIGNATURE_FILE) {
+            continue
+        }
+        match (entryBytes(data, e)) {
+            case some(body) -> files[name] = body
+            case none -> { return "cannot read archive member " + name }
+        }
+    }
+    let hasRelease = verifyArchiveMember(data, entries, strip, RELEASE_MANIFEST_FILE).isSome()
+    let hasPackage = verifyArchiveMember(data, entries, strip, PACKAGE_MANIFEST_FILE).isSome()
+    if (!hasRelease && !hasPackage) {
+        return "archive has no signed manifest"
+    }
+    if (hasRelease) {
+        let manifestBytes = match (verifyArchiveMember(data, entries, strip, RELEASE_MANIFEST_FILE)) {
+            case some(b) -> b
+            case none -> bytes("")
+        }
+        let sigBytes = match (verifyArchiveMember(data, entries, strip, RELEASE_SIGNATURE_FILE)) {
+            case some(b) -> b
+            case none -> bytes("")
+        }
+        if (!verifyWithKeys(keys, "", manifestBytes, sigBytes)) {
+            return "release manifest signature is missing or invalid"
+        }
+        let manifestText = str(manifestBytes)
+        let listed = Map<string, bool>()
+        for (line in verifySplitLines(manifestText)) {
+            let l = verifyTrim(line)
+            if (l == "") {
+                continue
+            }
+            let lb = bytes(l)
+            if (len(lb) < 66 || (lb[64] as int) != 32 || (lb[65] as int) != 32) {
+                return "malformed checksum line"
+            }
+            let hashText = l.substring(0, 64)
+            let rel = l.substring(66, len(l))
+            if (!verifySafeRelative(rel)) {
+                return "unsafe manifest path: " + rel
+            }
+            match (verifyHexLower(hashText)) {
+                case some(norm) -> {
+                    listed[rel] = true
+                    match (files.get(rel)) {
+                        case some(body) -> {
+                            let got = hexEncode(sha256(body))
+                            if (got != norm) {
+                                return "hash mismatch for " + rel
+                            }
+                        }
+                        case none -> { return "missing archive member " + rel }
+                    }
+                }
+                case none -> { return "malformed checksum digest" }
+            }
+        }
+        for (name in files.keys()) {
+            if (!listed.has(name)) {
+                return "unlisted archive member: " + name
+            }
+        }
+    }
+    if (hasPackage) {
+        let manifestBytes = match (verifyArchiveMember(data, entries, strip, PACKAGE_MANIFEST_FILE)) {
+            case some(b) -> b
+            case none -> bytes("")
+        }
+        let sigBytes = match (verifyArchiveMember(data, entries, strip, PACKAGE_SIGNATURE_FILE)) {
+            case some(b) -> b
+            case none -> bytes("")
+        }
+        if (!verifyWithKeys(keys, "", manifestBytes, sigBytes)) {
+            return "package manifest signature is missing or invalid"
+        }
+        let manifestText = str(manifestBytes)
+        let info = match (verifyParsePackageManifest(manifestText)) {
+            case some(v) -> v
+            case none -> { return "invalid " + PACKAGE_MANIFEST_FILE }
+        }
+        let listed = Map<string, bool>()
+        for (rel in info.files.keys()) {
+            listed[rel] = true
+            match (info.files.get(rel)) {
+                case some(h) -> {
+                    match (files.get(rel)) {
+                        case some(body) -> {
+                            let got = hexEncode(sha256(body))
+                            if (got != h) {
+                                return "hash mismatch for " + rel
+                            }
+                        }
+                        case none -> { return "missing archive member " + rel }
+                    }
+                }
+                case none -> {}
+            }
+        }
+        for (name in files.keys()) {
+            if (!listed.has(name)) {
+                return "unlisted archive member: " + name
+            }
+        }
+    }
+    none
+}
+
+fn verifyArchiveMember(data: List<byte>, entries: List<ZipEntry>, strip: bool, wanted: string) -> List<byte>? {
+    for (e in entries) {
+        if (isDirName(e.name)) {
+            continue
+        }
+        var name = e.name
+        if (strip) {
+            name = stripFirst(name)
+        }
+        if (name == wanted) {
+            return entryBytes(data, e)
+        }
+    }
+    none
+}
+
+fn verifyArchiveFile(path: string, keys: List<string>) -> string? {
+    let text = match (read_file(path)) {
+        case some(t) -> t
+        case none -> { return "cannot read " + path }
+    }
+    verifyArchiveEntries(bytes(text), keys)
+}
+
+fn verifyDirectoryOrFile(path: string, keys: List<string>) -> string? {
+    if (verifyIsDir(path)) {
+        if (file_exists(path + "/" + RELEASE_MANIFEST_FILE)) {
+            return verifyReleaseDir(path, keys)
+        }
+        if (file_exists(path + "/" + PACKAGE_MANIFEST_FILE)) {
+            return verifyPackageDir(path, keys)
+        }
+        return "directory has no signed manifest"
+    }
+    if (file_exists(path)) {
+        let base = verifyBaseName(path)
+        if (base == RELEASE_MANIFEST_FILE) {
+            let dir = verifyParent(path)
+            let manifestText = match (read_file(path)) {
+                case some(t) -> t
+                case none -> ""
+            }
+            let sigPath = path + ".sig"
+            let sigText = match (read_file(sigPath)) {
+                case some(t) -> t
+                case none -> { return "missing " + sigPath }
+            }
+            if (!verifyWithKeys(keys, "", bytes(manifestText), bytes(sigText))) {
+                return "release manifest signature is missing or invalid"
+            }
+            return verifyChecksumText(manifestText, dir)
+        }
+        if (base == PACKAGE_MANIFEST_FILE) {
+            let dir = verifyParent(path)
+            let manifestText = match (read_file(path)) {
+                case some(t) -> t
+                case none -> ""
+            }
+            let sigPath = path + ".sig"
+            let sigText = match (read_file(sigPath)) {
+                case some(t) -> t
+                case none -> { return "missing " + sigPath }
+            }
+            if (let some(err) = verifyPackageManifestSignature(manifestText, bytes(sigText), keys, "")) {
+                return err
+            }
+            let info = match (verifyParsePackageManifest(manifestText)) {
+                case some(v) -> v
+                case none -> { return "invalid " + PACKAGE_MANIFEST_FILE }
+            }
+            for (rel in info.files.keys()) {
+                match (info.files.get(rel)) {
+                    case some(h) -> {
+                        if (let some(err) = verifyFileHash(dir + "/" + rel, h)) {
+                            return err
+                        }
+                    }
+                    case none -> {}
+                }
+            }
+            return none
+        }
+        // A zip archive is binary; detect it before treating it as a manifest.
+        let raw = match (read_file(path)) {
+            case some(t) -> bytes(t)
+            case none -> { return "cannot read " + path }
+        }
+        if (len(raw) >= 4 && raw[0] as int == 80 && raw[1] as int == 75) {
+            return verifyArchiveEntries(raw, keys)
+        }
+        return "unrecognized file: " + path
+    }
+    "path not found: " + path
+}
+
+fn verifyIsDir(path: string) -> bool {
+    match (list_dir(path)) {
+        case some(_) -> true
+        case none -> false
+    }
+}
+
+fn verifyParent(path: string) -> string {
+    let bs = bytes(path)
+    var k = len(bs) - 1
+    while (k >= 0) {
+        let c = bs[k] as int
+        if (c == 47 || c == 92) {
+            break
+        }
+        k = k - 1
+    }
+    if (k <= 0) {
+        return "."
+    }
+    path.substring(0, k)
+}

@@ -48,8 +48,35 @@ A version object has these fields:
 | `dependencies` | object | no | Map of `vendor/package` to constraint |
 | `is_prerelease` | bool | no | Marks a prerelease |
 | `tag` | string | no | Informational tag |
+| `manifest` | string | when keys are pinned | JSON version manifest covered by `signature` |
+| `signature` | string | when keys are pinned | 128 lowercase hex characters, Ed25519 over the exact `manifest` bytes |
+| `key_id` | string | when keys are pinned | First 16 hex characters of SHA-256 over the raw 32-byte public key |
 
 The client rejects a version without a valid SHA-256 pin, with a plaintext download URL, or with an invalid package identity. Integrity is verified against the downloaded bytes. A digest supplied in a response header is not used as a fallback.
+
+## Signed metadata
+
+When the project manifest pins keys in `[registry] public_keys`, every registry metadata response (`GET /packages`, package metadata, and versions) must carry:
+
+| Header | Meaning |
+| --- | --- |
+| `X-Pickle-Signature` | 128 hex characters, Ed25519 over the exact response body bytes |
+| `X-Pickle-Key-Id` | Key id selecting one of the pinned keys |
+
+Each version object must also carry `manifest`, `signature`, and `key_id`; the manifest is a JSON string with the version fields (`version`, `download_url`, `integrity`, `dependencies`, `is_prerelease`, `tag`), and `signature` is Ed25519 over the exact manifest string bytes. Missing or invalid signatures fail closed with `registry metadata signature missing`, `registry metadata signature is invalid`, `registry manifest signature missing`, or `registry manifest signature is invalid`. Pin both keys during a rotation overlap window; a response signed by any pinned key verifies, and a retired key fails as soon as it leaves the list.
+
+Package archives from a signed registry also contain `pickle-manifest.json` and a raw 64-byte `pickle-manifest.sig` at the archive root. The manifest names the package, version, module, and every file with its SHA-256:
+
+```json
+{
+  "name": "acme/json",
+  "version": "1.2.0",
+  "module": "json",
+  "files": { "json.pkl": "sha256=..." }
+}
+```
+
+Install verifies the manifest signature with the pinned key, checks every listed file hash, and refuses unlisted files, a mismatched manifest identity, or a bad lockfile reference. `pklc verify <archive>` and `pklc verify --installed <vendor/package>` perform the same checks offline. Private-key signing stays in release tooling; `tools/release/sign_package.py` writes package manifests and prints registry response signature headers.
 
 ## Search and info
 
@@ -111,6 +138,13 @@ The compiler sees the package through `.pickle/workspace.toml`, which maps the d
 | `registry returned HTTP <status>` | Any other non-2xx response |
 | `archive integrity mismatch` | Downloaded bytes do not match the pinned digest |
 | `refusing to download ... without a pinned sha256` | Missing or malformed integrity |
+| `registry metadata signature missing` | A pinned key is configured but the response has no signature header |
+| `registry metadata signature is invalid` | The response signature does not verify with any pinned key |
+| `registry manifest signature missing` | A pinned key is configured but a version object has no manifest signature |
+| `registry manifest signature is invalid` | The version manifest signature does not verify with any pinned key |
+| `package manifest signature is missing or invalid` | A package archive manifest signature does not verify |
+| `hash mismatch for <file>` | A manifest-listed file does not match its pinned hash |
+| `unlisted file in package` | The package directory or archive contains a file the manifest does not list |
 
 The client follows up to 8 redirects. A redirect from HTTPS to HTTP is refused, and credentials are stripped when a redirect changes origin. Downloads are capped at 256 MiB.
 

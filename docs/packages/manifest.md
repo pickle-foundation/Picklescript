@@ -17,6 +17,7 @@ registry = ".pickle/registry"
 
 [registry]
 default = "https://picklescript.xyz/api"
+public_keys = ["<64 lowercase hex characters>"]
 
 [dependencies]
 "acme/json" = "^1.2.0"
@@ -80,6 +81,7 @@ error: package paths in picklescript.toml must stay inside the project
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `default` | `https://picklescript.xyz/api` | Registry API base URL |
+| `public_keys` | none | Pinned Ed25519 public keys for signed registry metadata and package manifests |
 
 The URL must parse and must use HTTPS. Plain HTTP is accepted only for a loopback host (`127.0.0.1`, `localhost`, or `::1`), which is useful for a local registry during development. Any other plaintext registry is rejected:
 
@@ -88,6 +90,8 @@ error: registry must use https: http://example.test/api
 ```
 
 A trailing slash is accepted. Requests use a 30 second timeout.
+
+`public_keys` is an array of raw 32-byte Ed25519 public keys as 64 lowercase hexadecimal characters. When the list is non-empty, registry metadata responses must carry a valid `X-Pickle-Signature` and `X-Pickle-Key-Id`, and each version must carry a signed manifest. Pin both the old and new key during a rotation window; once the overlap ends, remove the retired key. `pklc verify` uses the same pinned key list unless `--key` supplies one explicitly. A key id is the first 16 hex characters of SHA-256 over the raw 32-byte public key.
 
 ## `[dependencies]`
 

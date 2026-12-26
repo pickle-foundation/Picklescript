@@ -1,0 +1,709 @@
+module compiler.package_verify_test
+
+// Signed registry metadata, lockfile v2, package manifests, offline install
+// verification, tamper checks, and the pklc verify command.
+
+import {
+    Sha512, sha512, sha256, ed25519Verify, edPointBase, edScalarMult,
+    EdPoint, edFeMul, edFePow, edScalarReduce
+} from std.crypto
+import { encode as hexEncode, decode as hexDecode } from std.encoding.hex
+import {
+    ConstraintSet, LockEntry, Project, Registry, Selection, Url, VersionInfo,
+    entryFor, ensureDir, findLockEntry, installEntry, joinPath, lockText,
+    parseLock, parseManifest, readLock, removeTree, resolveDependencies,
+    runVerifyCommand, sha256Text, verifyInstalledPackage, writeLock,
+    parseUrl
+} from cli.pkg.package
+import { verifyDirectoryOrFile, verifyKeyId, verifyPackageDir } from cli.pkg.verify
+import { zipStore } from cli.pkg.zip
+import { TcpListener } from std.net
+import { HttpRequest, HttpResponse, HttpServer } from std.net.http
+import { Task, spawn } from std.thread
+
+const TEST_SEED_HEX: string = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+const TEST_INV_EXP: List<int> = [235, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127]
+
+fn fromHex(text: string) -> List<byte> {
+    match (hexDecode(text)) {
+        case some(b) -> b
+        case none -> {
+            assert(false, "bad hex")
+            bytes("")
+        }
+    }
+}
+
+fn zeroDigest() -> string {
+    var s = ""
+    var i = 0
+    while (i < 64) {
+        s = s + "0"
+        i = i + 1
+    }
+    s
+}
+
+fn jsonQuote(s: string) -> string {
+    var out = "\""
+    for (b in bytes(s)) {
+        let c = b as int
+        if (c == 34) {
+            out = out + "\\\""
+        } else if (c == 92) {
+            out = out + "\\\\"
+        } else if (c == 10) {
+            out = out + "\\n"
+        } else if (c == 13) {
+            out = out + "\\r"
+        } else {
+            out = out + "{b as char}"
+        }
+    }
+    out + "\""
+}
+
+class TestKey {
+    var scalar: List<byte>
+    var prefix: List<byte>
+    var publicKey: List<byte>
+    var publicHex: string
+    var keyId: string
+
+    constructor(scalar: List<byte>, prefix: List<byte>, publicKey: List<byte>) {
+        this.scalar = scalar
+        this.prefix = prefix
+        this.publicKey = publicKey
+        this.publicHex = hexEncode(publicKey)
+        this.keyId = hexEncode(sha256(publicKey)).substring(0, 16)
+    }
+}
+
+fn testKey(seed: List<byte>) -> TestKey {
+    let h = sha512(seed)
+    var scalar = List<byte>()
+    var i = 0
+    while (i < 32) {
+        scalar.push(h[i])
+        i = i + 1
+    }
+    scalar[0] = (((scalar[0] as int) & 248) as byte)
+    scalar[31] = ((((scalar[31] as int) & 63) | 64) as byte)
+    let prefix = List<byte>()
+    i = 32
+    while (i < 64) {
+        prefix.push(h[i])
+        i = i + 1
+    }
+    let pk = testPointEncode(edScalarMult(edPointBase(), scalar))
+    TestKey(scalar, prefix, pk)
+}
+
+fn testFeToBytes(a: List<int>) -> List<byte> {
+    let out = List<byte>()
+    var i = 0
+    while (i < 16) {
+        out.push((a[i] & 255) as byte)
+        out.push(((a[i] >> 8) & 255) as byte)
+        i = i + 1
+    }
+    out
+}
+
+fn testPointEncode(p: EdPoint) -> List<byte> {
+    let zinv = edFePow(p.z, TEST_INV_EXP)
+    let x = edFeMul(p.x, zinv)
+    let y = edFeMul(p.y, zinv)
+    let out = testFeToBytes(y)
+    if ((x[0] & 1) != 0) {
+        out[31] = (((out[31] as int) | 0x80) as byte)
+    }
+    out
+}
+
+fn testScalarMul(a: List<byte>, b: List<byte>) -> List<byte> {
+    var acc = List<int>()
+    var k = 0
+    while (k < 64) {
+        acc.push(0)
+        k = k + 1
+    }
+    var i = 0
+    while (i < 32) {
+        var j = 0
+        while (j < 32) {
+            acc[i + j] = acc[i + j] + (a[i] as int) * (b[j] as int)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let raw = List<byte>()
+    var carry = 0
+    i = 0
+    while (i < 64) {
+        let v = acc[i] + carry
+        raw.push((v & 255) as byte)
+        carry = v >> 8
+        i = i + 1
+    }
+    edScalarReduce(raw)
+}
+
+fn testScalarAdd(a: List<byte>, b: List<byte>) -> List<byte> {
+    let raw = List<byte>()
+    var carry = 0
+    var i = 0
+    while (i < 32) {
+        let v = (a[i] as int) + (b[i] as int) + carry
+        raw.push((v & 255) as byte)
+        carry = v >> 8
+        i = i + 1
+    }
+    raw.push((carry & 255) as byte)
+    while (len(raw) < 64) {
+        raw.push(0 as byte)
+    }
+    edScalarReduce(raw)
+}
+
+fn testSign(key: TestKey, message: List<byte>) -> List<byte> {
+    let hr = Sha512()
+    hr.update(key.prefix)
+    hr.update(message)
+    let r = edScalarReduce(hr.finish())
+    let rPoint = testPointEncode(edScalarMult(edPointBase(), r))
+    let hk = Sha512()
+    hk.update(rPoint)
+    hk.update(key.publicKey)
+    hk.update(message)
+    let k = edScalarReduce(hk.finish())
+    let s = testScalarAdd(r, testScalarMul(k, key.scalar))
+    let sig = List<byte>()
+    for (b in rPoint) {
+        sig.push(b)
+    }
+    for (b in s) {
+        sig.push(b)
+    }
+    sig
+}
+
+fn scratch(name: string) -> string {
+    let dir = "target/pickle-test-package-verify/" + name
+    let _ = removeTree(dir)
+    let _ = ensureDir(dir)
+    dir
+}
+
+fn serveSome(srv: HttpServer, count: int) {
+    var i = 0
+    while (i < count) {
+        let _ = srv.serveOnceTimeout(5000)
+        i = i + 1
+    }
+}
+
+fn serveAsyncN(srv: HttpServer, count: int) -> Task {
+    spawn(fn () {
+        serveSome(srv, count)
+    })
+}
+
+test fn signing_helper_matches_rfc8032() {
+    let key = testKey(fromHex(TEST_SEED_HEX))
+    expect(key.publicHex).toBe("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let sig = testSign(key, bytes(""))
+    expect(hexEncode(sig)).toBe("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    expect(ed25519Verify(key.publicKey, bytes(""), sig)).toBe(true)
+}
+
+fn signedVersionsBody(key: TestKey, download: string, digest: string) -> string {
+    let manifest = "\{\"version\":\"1.0.0\",\"download_url\":" + jsonQuote(download) + ",\"integrity\":\{\"sha256\":\"" + digest + "\"\},\"dependencies\":[]\}"
+    let msig = hexEncode(testSign(key, bytes(manifest)))
+    let item = "\{\"version\":\"1.0.0\",\"manifest\":" + jsonQuote(manifest) + ",\"signature\":\"" + msig + "\",\"key_id\":\"" + key.keyId + "\"\}"
+    "\{\"package\":\"acme\",\"versions\":[" + item + "]\}"
+}
+
+test fn signed_registry_metadata_and_key_rotation() {
+    let key1 = testKey(fromHex(TEST_SEED_HEX))
+    let key2 = testKey(fromHex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+    let body1 = signedVersionsBody(key1, "https://registry.example/pkg.zip", zeroDigest())
+    let body2 = signedVersionsBody(key2, "https://registry.example/pkg.zip", zeroDigest())
+
+    // A signed response is accepted when its key is pinned.
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                let res = HttpResponse(200)
+                res.setHeader("Content-Type", "application/json")
+                res.setHeader("X-Pickle-Signature", hexEncode(testSign(key1, bytes(body1))))
+                res.setHeader("X-Pickle-Key-Id", key1.keyId)
+                res.setBodyText(body1)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 1)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key1.publicHex]
+            match (reg.versions("acme", "base", "*")) {
+                case some(vs) -> {
+                    expect(len(vs)).toBe(1)
+                    let v = vs[0]
+                    expect(v.version).toBe("1.0.0")
+                    expect(v.download).toBe("https://registry.example/pkg.zip")
+                    expect(v.keyId).toBe(key1.keyId)
+                    expect(v.manifestHash).toBe("sha256=" + sha256Text(bytes(v.manifest)))
+                    expect(v.signature != "").toBe(true)
+                }
+                case none -> assert(false, "signed metadata failed: " + reg.last_error)
+            }
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+
+    // Rotation: both keys pinned accepts both; removing the old key rejects it.
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                let body = body1
+                let res = HttpResponse(200)
+                res.setHeader("X-Pickle-Signature", hexEncode(testSign(key1, bytes(body))))
+                res.setHeader("X-Pickle-Key-Id", key1.keyId)
+                res.setBodyText(body)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 1)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key1.publicHex, key2.publicHex]
+            match (reg.versions("acme", "base", "*")) {
+                case some(vs) -> expect(len(vs)).toBe(1)
+                case none -> assert(false, "old key failed while both were pinned: " + reg.last_error)
+            }
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                let body = body2
+                let res = HttpResponse(200)
+                res.setHeader("X-Pickle-Signature", hexEncode(testSign(key2, bytes(body))))
+                res.setHeader("X-Pickle-Key-Id", key2.keyId)
+                res.setBodyText(body)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 1)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key1.publicHex, key2.publicHex]
+            match (reg.versions("acme", "base", "*")) {
+                case some(vs) -> expect(len(vs)).toBe(1)
+                case none -> assert(false, "rotated key failed while both were pinned: " + reg.last_error)
+            }
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+
+    // A valid response signature does not excuse an invalid per-version manifest signature.
+    let badBody = body1.replace("\"signature\":\"", "\"signature\":\"00")
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                let body = badBody
+                let res = HttpResponse(200)
+                res.setHeader("X-Pickle-Signature", hexEncode(testSign(key1, bytes(body))))
+                res.setHeader("X-Pickle-Key-Id", key1.keyId)
+                res.setBodyText(body)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 1)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key1.publicHex]
+            match (reg.versions("acme", "base", "*")) {
+                case some(_) -> assert(false, "tampered manifest signature accepted")
+                case none -> expect(reg.last_error).toContain("manifest signature is invalid")
+            }
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                let body = body2
+                let res = HttpResponse(200)
+                res.setHeader("X-Pickle-Signature", hexEncode(testSign(key2, bytes(body))))
+                res.setHeader("X-Pickle-Key-Id", key2.keyId)
+                res.setBodyText(body)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 1)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key1.publicHex]
+            match (reg.versions("acme", "base", "*")) {
+                case some(_) -> assert(false, "unpinned key accepted")
+                case none -> expect(reg.last_error).toContain("signature is invalid")
+            }
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+
+    // Missing signature headers are rejected when a key is pinned.
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                let res = HttpResponse(200)
+                res.setBodyText(body1)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 1)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key1.publicHex]
+            match (reg.versions("acme", "base", "*")) {
+                case some(_) -> assert(false, "unsigned metadata accepted")
+                case none -> expect(reg.last_error).toContain("signature missing")
+            }
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+}
+
+test fn signed_package_installs_and_verifies_offline() {
+    let key = testKey(fromHex(TEST_SEED_HEX))
+    let other = testKey(fromHex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+    let source = bytes("fn answer() -> int \{ 42 \}\n")
+    let sourceHash = sha256Text(source)
+    let manifestJson = "\{\"name\":\"acme/base\",\"version\":\"1.0.0\",\"module\":\"base\",\"files\":\{\"base.pkl\":\"sha256=" + sourceHash + "\"\}\}"
+    let manifestSig = testSign(key, bytes(manifestJson))
+    var entries = List<(string, List<byte>)>()
+    entries.push(("root/base.pkl", source))
+    entries.push(("root/pickle-manifest.json", bytes(manifestJson)))
+    entries.push(("root/pickle-manifest.sig", manifestSig))
+    let blob = zipStore(entries)
+    let digest = sha256Text(blob)
+
+    let root = scratch("signed-install")
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let port = l.localPort()
+            let regUrl = "http://127.0.0.1:" + str(port)
+            let downloadUrl = regUrl + "/pkg.zip"
+            let manifestText = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[paths]\npackages = \".pickle/packages\"\ncache = \".pickle/cache\"\nregistry = \".pickle/registry\"\n\n[registry]\ndefault = \"" + regUrl + "/api\"\npublic_keys = [\"" + key.publicHex + "\"]\n\n[dependencies]\nacme/base = \"^1.0.0\"\n"
+            let _ = write_file(joinPath(root, "picklescript.toml"), manifestText)
+            let project = Project(root, parseManifest(manifestText))
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                if (req.target.indexOf("/pkg.zip").isSome()) {
+                    let res = HttpResponse(200)
+                    res.setBodyBytes(blob)
+                    res
+                } else {
+                    let body = signedVersionsBody(key, downloadUrl, digest)
+                    let res = HttpResponse(200)
+                    res.setHeader("Content-Type", "application/json")
+                    res.setHeader("X-Pickle-Signature", hexEncode(testSign(key, bytes(body))))
+                    res.setHeader("X-Pickle-Key-Id", key.keyId)
+                    res.setBodyText(body)
+                    res
+                }
+            })
+            let t = serveAsyncN(srv, 2)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key.publicHex]
+
+            var deps = Map<string, string>()
+            deps["acme/base"] = "^1.0.0"
+            let sel = match (resolveDependencies(reg, deps, false)) {
+                case some(s) -> s
+                case none -> {
+                    assert(false, "resolution failed: " + reg.last_error)
+                    Selection()
+                }
+            }
+            let v = match (sel.versions.get("acme/base")) {
+                case some(x) -> x
+                case none -> {
+                    assert(false, "selected version missing")
+                    VersionInfo()
+                }
+            }
+            let cs = ConstraintSet()
+            cs.add("acme/base", "^1.0.0")
+            let installRel = ".pickle/packages/acme/base/1.0.0"
+            let entry = entryFor("acme/base", v, cs, project, "base", installRel, installRel)
+            expect(entry.manifestHash).toBe("")
+            expect(entry.signature).toBe("")
+            expect(entry.signatureKey).toBe("")
+
+            assert(installEntry(reg, project, entry, false), "install failed: " + reg.last_error)
+            expect(t.join()).toBe(true)
+            srv.close()
+
+            expect(entry.manifestHash).toBe("sha256=" + sha256Text(bytes(manifestJson)))
+            expect(entry.signature).toBe(hexEncode(manifestSig))
+            expect(entry.signatureKey).toBe(key.keyId)
+            let lockFile = joinPath(root, "picklescript.lock")
+            let _ = write_file(lockFile, lockText([entry]))
+            let lockRead = match (read_file(lockFile)) {
+                case some(t) -> t
+                case none -> ""
+            }
+            expect(lockRead).toContain("version = 2")
+            expect(lockRead).toContain("manifest_sha256 = ")
+            match (parseLock(lockRead)) {
+                case some(parsed) -> {
+                    expect(len(parsed)).toBe(1)
+                    expect(parsed[0].manifestHash).toBe(entry.manifestHash)
+                    expect(parsed[0].signature).toBe(entry.signature)
+                    expect(parsed[0].signatureKey).toBe(entry.signatureKey)
+                }
+                case none -> assert(false, "lockfile v2 did not parse")
+            }
+
+            let dir = joinPath(root, installRel)
+            expect(read_file(joinPath(dir, "base.pkl")) ?? "").toBe(str(source))
+            expect(verifyInstalledPackage(dir, entry, [key.publicHex]).isNone()).toBe(true)
+            expect(verifyPackageDir(dir, [key.publicHex], key.keyId).isNone()).toBe(true)
+            expect(verifyDirectoryOrFile(dir, [key.publicHex]).isNone()).toBe(true)
+            // Offline verification works with the server already closed.
+            expect(verifyInstalledPackage(dir, entry, [other.publicHex]).isSome()).toBe(true)
+
+            // Tamper with the installed file, manifest, and signature.
+            let sourcePath = joinPath(dir, "base.pkl")
+            let manifestPath = joinPath(dir, "pickle-manifest.json")
+            let sigPath = joinPath(dir, "pickle-manifest.sig")
+            let originalSource = read_file(sourcePath) ?? ""
+            let _ = write_file(sourcePath, "fn answer() -> int \{ 0 \}\n")
+            expect(verifyInstalledPackage(dir, entry, [key.publicHex]).isSome()).toBe(true)
+            let _ = write_file(sourcePath, originalSource)
+            let originalManifest = read_file(manifestPath) ?? ""
+            let _ = write_file(manifestPath, originalManifest + " ")
+            expect(verifyInstalledPackage(dir, entry, [key.publicHex]).isSome()).toBe(true)
+            let _ = write_file(manifestPath, originalManifest)
+            let originalSig = read_file(sigPath) ?? ""
+            let _ = write_file(sigPath, "bad")
+            expect(verifyInstalledPackage(dir, entry, [key.publicHex]).isSome()).toBe(true)
+            let _ = write_file(sigPath, originalSig)
+            let extraPath = joinPath(dir, "extra.txt")
+            let _ = write_file(extraPath, "extra")
+            expect(verifyInstalledPackage(dir, entry, [key.publicHex]).isSome()).toBe(true)
+            let _ = delete(extraPath)
+
+            // Tamper with the lockfile references.
+            var badHash = LockEntry()
+            badHash.name = entry.name
+            badHash.version = entry.version
+            badHash.modName = entry.modName
+            badHash.install = entry.install
+            badHash.crate = entry.crate
+            badHash.download = entry.download
+            badHash.integrity = entry.integrity
+            badHash.manifestHash = "sha256=" + zeroDigest()
+            badHash.signature = entry.signature
+            badHash.signatureKey = entry.signatureKey
+            expect(verifyInstalledPackage(dir, badHash, [key.publicHex]).isSome()).toBe(true)
+            var badSig = LockEntry()
+            badSig.name = entry.name
+            badSig.version = entry.version
+            badSig.modName = entry.modName
+            badSig.install = entry.install
+            badSig.crate = entry.crate
+            badSig.download = entry.download
+            badSig.integrity = entry.integrity
+            badSig.manifestHash = entry.manifestHash
+            badSig.signature = zeroDigest() + zeroDigest()
+            badSig.signatureKey = entry.signatureKey
+            expect(verifyInstalledPackage(dir, badSig, [key.publicHex]).isSome()).toBe(true)
+            var badKey = LockEntry()
+            badKey.name = entry.name
+            badKey.version = entry.version
+            badKey.modName = entry.modName
+            badKey.install = entry.install
+            badKey.crate = entry.crate
+            badKey.download = entry.download
+            badKey.integrity = entry.integrity
+            badKey.manifestHash = entry.manifestHash
+            badKey.signature = entry.signature
+            badKey.signatureKey = "0000000000000000"
+            expect(verifyInstalledPackage(dir, badKey, [key.publicHex]).isSome()).toBe(true)
+
+            // pklc verify CLI path mode on the installed directory and archive.
+            let keyPath = joinPath(root, "key.hex")
+            let _ = write_file(keyPath, key.publicHex + "\n")
+            expect(runVerifyCommand(["verify", dir, "--key", keyPath])).toBe(0)
+            let archivePath = joinPath(root, "pkg.zip")
+            let _ = write_file(archivePath, str(blob))
+            expect(runVerifyCommand(["verify", archivePath, "--key", keyPath])).toBe(0)
+            var tampered = List<(string, List<byte>)>()
+            tampered.push(("root/base.pkl", bytes("fn answer() -> int \{ 99 \}\n")))
+            tampered.push(("root/pickle-manifest.json", bytes(manifestJson)))
+            tampered.push(("root/pickle-manifest.sig", manifestSig))
+            let tamperedPath = joinPath(root, "tampered.zip")
+            let _ = write_file(tamperedPath, str(zipStore(tampered)))
+            expect(runVerifyCommand(["verify", tamperedPath, "--key", keyPath])).toBe(1)
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+}
+
+test fn signed_registry_index_and_package_metadata() {
+    let key = testKey(fromHex(TEST_SEED_HEX))
+    let indexBody = "\{\"packages\":[]\}"
+    let metaBody = "\{\"name\":\"acme/base\"\}"
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                var body = indexBody
+                if (req.target.indexOf("/acme/base").isSome()) {
+                    body = metaBody
+                }
+                let res = HttpResponse(200)
+                res.setHeader("X-Pickle-Signature", hexEncode(testSign(key, bytes(body))))
+                res.setHeader("X-Pickle-Key-Id", key.keyId)
+                res.setBodyText(body)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 2)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key.publicHex]
+            expect(reg.search("", 20).isSome()).toBe(true)
+            expect(reg.show("acme", "base").isSome()).toBe(true)
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+    match (TcpListener.bind("127.0.0.1", 0)) {
+        case some(l) -> {
+            let srv = HttpServer(l, fn (req: HttpRequest) {
+                let res = HttpResponse(200)
+                res.setHeader("X-Pickle-Signature", "00")
+                res.setHeader("X-Pickle-Key-Id", key.keyId)
+                res.setBodyText(metaBody)
+                res
+            })
+            let port = srv.localPort()
+            let t = serveAsyncN(srv, 1)
+            let reg = Registry(Url("http", "127.0.0.1", port, "/api"), 5000)
+            reg.pinned_keys = [key.publicHex]
+            expect(reg.show("acme", "base").isNone()).toBe(true)
+            expect(reg.last_error).toContain("signature is invalid")
+            expect(t.join()).toBe(true)
+            srv.close()
+        }
+        case none -> assert(false, "loopback listener could not bind")
+    }
+}
+
+test fn release_manifest_verify_rejects_tampering() {
+    let key = testKey(fromHex(TEST_SEED_HEX))
+    let dir = scratch("release-manifest")
+    let a = bytes("alpha\n")
+    let b = bytes("beta\n")
+    let _ = write_file(joinPath(dir, "a.txt"), str(a))
+    let _ = write_file(joinPath(dir, "b.bin"), str(b))
+    let manifest = sha256Text(a) + "  a.txt\n" + sha256Text(b) + "  b.bin\n"
+    let sig = testSign(key, bytes(manifest))
+    let manifestPath = joinPath(dir, "SHA256SUMS.txt")
+    let sigPath = joinPath(dir, "SHA256SUMS.txt.sig")
+    let _ = write_file(manifestPath, manifest)
+    let _ = write_file(sigPath, str(sig))
+
+    expect(verifyDirectoryOrFile(dir, [key.publicHex]).isNone()).toBe(true)
+    expect(verifyDirectoryOrFile(manifestPath, [key.publicHex]).isNone()).toBe(true)
+    expect(verifyDirectoryOrFile(dir, [key.keyId]).isSome()).toBe(true)
+
+    let keyPath = dir + ".key"
+    let _ = write_file(keyPath, key.publicHex + "\n")
+    expect(runVerifyCommand(["verify", dir, "--key", keyPath])).toBe(0)
+    expect(runVerifyCommand(["verify", manifestPath, "--key", keyPath])).toBe(0)
+
+    // Tamper with a listed file, the manifest, and the signature.
+    let _ = write_file(joinPath(dir, "a.txt"), "tampered\n")
+    expect(verifyDirectoryOrFile(dir, [key.publicHex]).isSome()).toBe(true)
+    let _ = write_file(joinPath(dir, "a.txt"), str(a))
+    let _ = write_file(manifestPath, manifest + "\n")
+    expect(verifyDirectoryOrFile(dir, [key.publicHex]).isSome()).toBe(true)
+    let _ = write_file(manifestPath, manifest)
+    let _ = write_file(sigPath, "short")
+    expect(verifyDirectoryOrFile(dir, [key.publicHex]).isSome()).toBe(true)
+    let _ = write_file(sigPath, str(sig))
+
+    // An extra unlisted file is rejected too.
+    let _ = write_file(joinPath(dir, "extra.txt"), "extra\n")
+    expect(verifyDirectoryOrFile(dir, [key.publicHex]).isSome()).toBe(true)
+    let _ = delete(joinPath(dir, "extra.txt"))
+    expect(verifyDirectoryOrFile(dir, [key.publicHex]).isNone()).toBe(true)
+}
+
+test fn lockfile_v2_rejects_malformed_signature_fields() {
+    let e = LockEntry()
+    e.name = "acme/base"
+    e.version = "1.0.0"
+    e.modName = "base"
+    e.install = ".pickle/packages/acme/base/1.0.0"
+    e.crate = e.install
+    e.download = "https://registry.example/pkg.zip"
+    e.integrity = "sha256=" + zeroDigest()
+    e.manifestHash = "sha256=" + zeroDigest()
+    e.signature = zeroDigest() + zeroDigest()
+    e.signatureKey = "0123456789abcdef"
+    let text = lockText([e])
+    expect(parseLock(text).isSome()).toBe(true)
+
+    var bad = LockEntry()
+    bad.name = e.name
+    bad.version = e.version
+    bad.modName = e.modName
+    bad.install = e.install
+    bad.crate = e.crate
+    bad.download = e.download
+    bad.integrity = e.integrity
+    bad.manifestHash = "sha256=deadbeef"
+    bad.signature = e.signature
+    bad.signatureKey = e.signatureKey
+    expect(parseLock(lockText([bad])).isNone()).toBe(true)
+
+    var badSig = LockEntry()
+    badSig.name = e.name
+    badSig.version = e.version
+    badSig.modName = e.modName
+    badSig.install = e.install
+    badSig.crate = e.crate
+    badSig.download = e.download
+    badSig.integrity = e.integrity
+    badSig.manifestHash = e.manifestHash
+    badSig.signature = "not-hex"
+    badSig.signatureKey = e.signatureKey
+    expect(parseLock(lockText([badSig])).isNone()).toBe(true)
+
+    var badKey = LockEntry()
+    badKey.name = e.name
+    badKey.version = e.version
+    badKey.modName = e.modName
+    badKey.install = e.install
+    badKey.crate = e.crate
+    badKey.download = e.download
+    badKey.integrity = e.integrity
+    badKey.manifestHash = e.manifestHash
+    badKey.signature = e.signature
+    badKey.signatureKey = "short"
+    expect(parseLock(lockText([badKey])).isNone()).toBe(true)
+}
