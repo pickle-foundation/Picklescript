@@ -160,6 +160,30 @@ try {
     }
     Add-Line "stdlib-image-sha256: $(Get-Sha256 $imagePath)"
 
+    Invoke-Step "reproducible-package" {
+        $stageA = Join-Path $work "repro\a"
+        $stageB = Join-Path $work "repro\b"
+        foreach ($dir in @($stageA, $stageB)) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $dir "sub") | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $dir "pklc.exe"), "binary-placeholder`n", (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText((Join-Path $dir "README.md"), "reproducible tree`n", (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText((Join-Path $dir "sub\data.txt"), "same bytes`n", (New-Object System.Text.UTF8Encoding($false)))
+        }
+        (Get-Item (Join-Path $stageA "pklc.exe")).LastWriteTimeUtc = [DateTime]::new(2020, 1, 2, 3, 4, 5, [DateTimeKind]::Utc)
+        (Get-Item (Join-Path $stageB "pklc.exe")).LastWriteTimeUtc = [DateTime]::new(2025, 6, 7, 8, 9, 10, [DateTimeKind]::Utc)
+        (Get-Item (Join-Path $stageB "README.md")).LastWriteTimeUtc = [DateTime]::new(2021, 2, 3, 4, 5, 6, [DateTimeKind]::Utc)
+        $zipA = Join-Path $work "repro\a.zip"
+        $zipB = Join-Path $work "repro\b.zip"
+        $logA = & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\release_package.ps1" -Dir $stageA -Out $zipA -Executable "pklc.exe" -Timestamp "2026-01-01T00:00:00Z" 2>&1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipA)) { throw "package A failed: $($logA -join ' ')" }
+        $logB = & powershell -NoProfile -ExecutionPolicy Bypass -File "tools\release\release_package.ps1" -Dir $stageB -Out $zipB -Executable "pklc.exe" -Timestamp "2026-01-01T00:00:00Z" 2>&1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipB)) { throw "package B failed: $($logB -join ' ')" }
+        $hA = Get-Sha256 $zipA
+        $hB = Get-Sha256 $zipB
+        if ($hA -ne $hB) { throw "archive hashes differ across clean trees: $hA vs $hB" }
+        "sha256 $hA, identical across different mtimes"
+    }
+
     if (-not $SkipFixedPoint) {
         Invoke-Step "fixed-point" {
             $gen1 = Join-Path $work "fp1\pklc.exe"

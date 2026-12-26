@@ -139,8 +139,12 @@ Package commands operate on the nearest directory with a `picklescript.toml`.
 | `pklc info <vendor/package>` | Show registry metadata for one package |
 | `pklc search [query]` | Search the registry |
 | `pklc publish [--repo <url>]` | Submit the repository to the registry |
+| `pklc verify <path>` | Verify a signed manifest, archive, or installed package offline |
+| `pklc verify --installed <vendor/package>` | Verify an installed package against the lockfile and pinned keys |
 
 `--pre` allows prerelease versions. `--force` reinstalls even when the package is already present.
+
+`pklc verify` checks Ed25519 signatures and SHA-256 file hashes without network access. With a directory, archive, `SHA256SUMS.txt`, or `pickle-manifest.json`, it verifies the release or package manifest and every listed file, and rejects unlisted files. `--key <file>` supplies a PEM or raw 64-hex public key; otherwise the project's `[registry] public_keys` or the built-in release public key is used. `--installed <vendor/package>` verifies an installed package against `picklescript.lock` and the pinned keys. The command prints `verified: ...` and exits 0, or prints `FAIL verify: ...` and exits 1.
 
 Package commands work on Windows x64, Linux x86-64, and Linux AArch64. Archive extraction runs in-process, so no external `tar` is needed, and registry traffic uses TLS on every supported platform.
 

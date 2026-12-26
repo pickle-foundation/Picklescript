@@ -127,8 +127,18 @@ sha256sum -c SHA256SUMS.txt
 ```
 
 On Windows, compare the entries with `Get-FileHash -Algorithm SHA256`.
-`PROVENANCE.txt` records the version, full commit, build host, the seed pin, and the stdlib image hash (`stdlib-image-sha256`).
+`PROVENANCE.txt` records the version, full commit, build host, build flags, the seed pin, the stdlib image hash (`stdlib-image-sha256`), and any `.pki` or `.h` sidecar hashes.
 A failed signature or a hash mismatch means do not run the binary.
+
+The compiler can perform the same check offline without OpenSSL:
+
+```text
+pklc verify .
+pklc verify release.zip
+pklc verify --installed acme/json
+```
+
+`pklc verify` uses the built-in release public key unless the project pins `[registry] public_keys` or `--key <file>` supplies a PEM or raw 64-hex key. It verifies signed release manifests, signed package manifests, archives, and installed packages, and rejects tampered or unlisted files.
 
 ## Verify the checkout
 

@@ -60,6 +60,8 @@ Version `0.4.0` makes release compilers source-free: the runtime and standard li
 
 Version `0.4.1` hardens `std.crypto`: streaming SHA-1, SHA-256, SHA-384, and SHA-512 plus streaming HMAC classes, HKDF-SHA256/512, `secureZero` for raw buffers, bounded `randomBytes`, and documented constant-time behavior. Persisted lowering cache keys and test harness tags use a versioned truncated SHA-256 with atomic cache writes, and `pklc clean --cache` removes only the cache directories.
 
+Version `0.4.2` adds pure-Pickle Ed25519 verification, signed registry metadata with pinned keys and rotation overlap, signed package manifests, lockfile version 2 signature references, and offline `pklc verify` for manifests, archives, and installed packages. Release provenance records compiler version, build flags, and sidecar hashes, and reproducible archive packing is checked on every evidence run.
+
 ## Conventions
 
 - Code blocks marked `pkl` are PickleScript.

@@ -206,15 +206,26 @@ if (Get-Command openssl -ErrorAction SilentlyContinue) {
     if ($opensslLine.Count -gt 1) { $toolParts += "openssl $($opensslLine[1])" }
 }
 
+$buildFlags = @()
+foreach ($flag in @("PKL_NO_AUTO_GC", "PKL_STDLIB_SOURCE", "PKL_GC_THRESHOLD", "PKL_X64_REGALLOC", "PKL_A64_REGALLOC", "PKL_RANGE", "PKL_GVN", "PKL_INTRINSIC_RAW_FAST")) {
+    $val = [Environment]::GetEnvironmentVariable($flag)
+    if ($null -ne $val -and $val -ne "") {
+        $buildFlags += "$flag=$val"
+    }
+}
+$buildFlagsText = if ($buildFlags.Count -eq 0) { "none" } else { $buildFlags -join " " }
+
 $prov = @(
     "PickleScript release provenance",
     "version: $version",
+    "compiler-version: $version",
     "commit: $commit",
     "dirty: $($dirty.ToString().ToLowerInvariant())",
     "platform: $(Get-Platform)",
     "host: $hostLine",
     "generated-utc: $now",
     "provider: $provider",
+    "build-flags: $buildFlagsText",
     "seed: $seedRel",
     "seed-sha256: $seedHash",
     "seed-pinned: $($seedPinned.ToString().ToLowerInvariant())",
@@ -223,6 +234,10 @@ $prov = @(
     "manifest: $manifestName",
     "signature: $signatureName (ed25519, openssl)"
 )
+$sidecars = @(Get-ReleaseFiles | Where-Object { $_.Extension -eq ".pki" -or $_.Extension -eq ".h" } | Sort-Object FullName)
+foreach ($s in $sidecars) {
+    $prov += "sidecar-sha256: $(Get-Sha256 $s.FullName)  $(Get-Relative $s.FullName)"
+}
 [System.IO.File]::WriteAllLines($provenancePath, [string[]]$prov, (New-Object System.Text.UTF8Encoding($false)))
 
 $lines = @()

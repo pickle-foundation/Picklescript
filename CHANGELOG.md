@@ -5,6 +5,17 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `std.crypto.ed25519Verify` performs pure-Pickle RFC 8032 Ed25519 signature verification with strict length, canonical encoding, and scalar range checks. `tools/parity/ed25519_diff.py` validates valid, tampered, malformed, and fuzzed signatures against OpenSSL, and `tools/release/sign_package.py` keeps private-key signing in release tooling.
+- Signed registry metadata: `[registry] public_keys` pins Ed25519 keys, metadata responses must carry valid `X-Pickle-Signature` and `X-Pickle-Key-Id` headers, and version objects carry signed manifests. Multiple pinned keys provide a rotation overlap window.
+- Package archives carry a signed `pickle-manifest.json` and raw `pickle-manifest.sig`. Install verifies the signature, every listed file hash, and rejects unlisted files, manifest identity mismatches, and invalid lockfile references.
+- `pklc verify <path>` verifies release manifests, package manifests, archives, and directories offline, and `pklc verify --installed <vendor/package>` verifies an installed package against the lockfile and pinned keys.
+- Lockfile version 2 records `manifest_sha256`, `signature`, and `signature_key` alongside archive integrity and `stdlib_abi`. Version 1 lockfiles still parse and are rewritten by `pklc update`.
+- Release provenance records the compiler version, build flags, and any `.pki` or `.h` sidecar hashes. The release evidence run packs two clean trees with different timestamps and requires identical archive hashes.
+
 ## [0.4.1] - 2026-12-26
 
 ### Added
