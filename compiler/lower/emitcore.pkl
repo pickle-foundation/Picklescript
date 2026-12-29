@@ -4125,28 +4125,86 @@ fn call(em: Emitter, e: Expr, callee: Expr, args: List<CallArg>) -> int? {
 /// declaration order. A default is evaluated at the call site, so a default
 /// may not refer to another parameter. The checker has already exercised every
 /// argument and default.
-fn fillDefaultArgs(em: Emitter, span: Span, fid: int, args: List<CallArg>) -> List<CallArg>? {
-    for (a in args) {
-        if (a.spread) {
-            return args
+/// The synthetic `List<element>` argument that carries the collected values of
+/// a rest parameter at the call site. The elements are the source arguments
+/// beyond the fixed parameters; spread arguments stay spreads inside the list
+/// literal. A private negative span keys the synthesized expression's list
+/// type, away from every real source span.
+fn restListArg(em: Emitter, span: Span, fid: int, restArgs: List<CallArg>) -> CallArg {
+    var elemTy = Ty.Unknown
+    if (let some(info) = em.finfo.get(fid)) {
+        for (p in info.params) {
+            if (p.rest) {
+                elemTy = substTy(em, p.ty)
+            }
         }
     }
-    var params = List<Param>()
     if (let some(src) = em.fsource.get(fid)) {
         match (src) {
-            case FnSource.TopLevel(f) -> params = f.params
-            case FnSource.Method(table, md) -> params = md.params
-            case FnSource.NamedCtor(table, ctor) -> params = ctor.params
             case FnSource.Ctor(table, inits, blocks, ctor) -> {
-                if (let some(cd) = ctor) {
-                    params = cd.params
+                if (let some(c) = table.ctor) {
+                    for (p in c.params) {
+                        if (p.rest) {
+                            elemTy = substTy(em, p.ty)
+                        }
+                    }
+                }
+            }
+            case FnSource.NamedCtor(table, ctor) -> {
+                if (let some(nm) = ctor.name) {
+                    for (nc in table.namedCtors) {
+                        if (nc.name == nm) {
+                            for (p in nc.ctor.params) {
+                                if (p.rest) {
+                                    elemTy = substTy(em, p.ty)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             case _ -> {}
         }
     }
+    let seq = em.synthSeq
+    em.synthSeq = seq + 1
+    let sp = Span(0 - 2 - seq * 2, 0 - 1 - seq * 2)
+    em.types[spanKey(sp)] = Ty.List(elemTy)
+    var items = List<Expr>()
+    for (a in restArgs) {
+        if (a.spread) {
+            items.push(Expr(a.span, ExprKind.Spread(a.value)))
+        } else {
+            items.push(a.value)
+        }
+    }
+    CallArg(none, Expr(sp, ExprKind.Array(items)), false, span)
+}
+
+fn fillDefaultArgs(em: Emitter, span: Span, fid: int, args: List<CallArg>) -> List<CallArg>? {
+    var params = srcParamsFor(em, fid)
     if (len(params) == 0) {
+        for (a in args) {
+            if (a.spread) {
+                return args
+            }
+        }
         return args
+    }
+    var restIdx = -1
+    var ri = 0
+    while (ri < len(params)) {
+        if (params[ri].rest) {
+            restIdx = ri
+        }
+        ri = ri + 1
+    }
+    if (restIdx < 0) {
+        for (a in args) {
+            if (a.spread) {
+                return args
+            }
+        }
     }
     if (argsHaveNamed(args)) {
         var names = List<string>()
@@ -4178,26 +4236,69 @@ fn fillDefaultArgs(em: Emitter, span: Span, fid: int, args: List<CallArg>) -> Li
                 slot = slot + 1
             }
         }
+        if (restIdx >= 0) {
+            out.push(restListArg(em, span, fid, plan.tail))
+        }
         return out
     }
-    if (len(args) >= len(params)) {
-        return args
+    if (restIdx < 0) {
+        if (len(args) >= len(params)) {
+            return args
+        }
+        var out = List<CallArg>()
+        var i = 0
+        while (i < len(params)) {
+            if (i < len(args)) {
+                out.push(args[i])
+            } else {
+                if (let some(d) = params[i].default) {
+                    out.push(CallArg(none, d, false, d.span))
+                } else {
+                    bad(em, span, "expected " + str(len(params)) + " argument(s), found " + str(len(args)))
+                    return none
+                }
+            }
+            i = i + 1
+        }
+        return out
+    }
+    let fixed = restIdx
+    var fixedSlots = List<CallArg?>()
+    var fi = 0
+    while (fi < fixed) {
+        fixedSlots.push(none)
+        fi = fi + 1
+    }
+    var restArgs = List<CallArg>()
+    var pos = 0
+    for (a in args) {
+        if (a.spread) {
+            if (pos < fixed) {
+                bad(em, a.span, "a spread argument cannot fill the fixed parameters of a rest function")
+                return none
+            }
+            restArgs.push(a)
+        } else if (pos < fixed) {
+            fixedSlots[pos] = a
+            pos = pos + 1
+        } else {
+            restArgs.push(a)
+        }
     }
     var out = List<CallArg>()
     var i = 0
-    while (i < len(params)) {
-        if (i < len(args)) {
-            out.push(args[i])
+    while (i < fixed) {
+        if (let some(a) = fixedSlots[i]) {
+            out.push(a)
+        } else if (let some(d) = params[i].default) {
+            out.push(CallArg(none, d, false, d.span))
         } else {
-            if (let some(d) = params[i].default) {
-                out.push(CallArg(none, d, false, d.span))
-            } else {
-                bad(em, span, "expected " + str(len(params)) + " argument(s), found " + str(len(args)))
-                return none
-            }
+            bad(em, span, "missing argument for parameter `" + params[i].name + "`")
+            return none
         }
         i = i + 1
     }
+    out.push(restListArg(em, span, fid, restArgs))
     out
 }
 
@@ -4601,6 +4702,24 @@ fn call1(em: Emitter, e: Expr, callee: Expr, args: List<CallArg>) -> int? {
         }
         bad(em, e.span, "`" + name + "` has no constructor")
         return none
+    }
+    if (argsHaveNamed(args)) {
+        var bnames: List<string>? = builtinParamNames(name)
+        if (let none = bnames) {
+            if (let some(fb) = flatBuiltin(name)) {
+                match (fb) {
+                    case (sym, params, returns, ret, pnames) -> bnames = pnames
+                }
+            }
+        }
+        if (let some(ns) = bnames) {
+            let bplan = planBuiltinNamedArgs(name, ns, builtinVariadic(name), args, e.span)
+            if (bplan.problem != "") {
+                bad(em, bplan.problemSpan, bplan.problem)
+                return none
+            }
+            args = bplan.args
+        }
     }
     match (name) {
         case "assert" -> {
@@ -10262,6 +10381,12 @@ fn genericFnCall(em: Emitter, e: Expr, info: CallableInfo, argTys: List<Ty>, arg
             return none
         }
     }
+    let filled = fillDefaultArgs(em, e.span, fid, args)
+    if (let some(fa) = filled) {
+        args = fa
+    } else {
+        return none
+    }
     // Mirror the plain user-function call: borrow `&T` reference params,
     // wrap optional params, and store the result.
     if (anySpread(args)) {
@@ -10463,6 +10588,57 @@ fn genericClassCall(em: Emitter, e: Expr, name: string, cls: ClassTable, typeArg
 
 /// A closure-valued callee: evaluate it, check its `fn` signature, then
 /// dispatch indirectly. Mirrors `fn_value_call` in emit.rs.
+/// Reorder and fill arguments for a call through a function value whose
+/// declaration metadata (parameter names and defaults) is known.
+fn fillFnValueArgs(em: Emitter, span: Span, meta: List<Param>, args: List<CallArg>) -> List<CallArg>? {
+    var names = List<string>()
+    for (p in meta) {
+        names.push(p.name)
+    }
+    if (argsHaveNamed(args)) {
+        if (len(names) != len(meta)) {
+            bad(em, span, "function value signature mismatch")
+            return none
+        }
+        let plan = planCallArgs(names, none, args, span)
+        if (plan.problem != "") {
+            bad(em, plan.problemSpan, plan.problem)
+            return none
+        }
+        var out = List<CallArg>()
+        var i = 0
+        while (i < len(meta)) {
+            if (let some(a) = plan.slots[i]) {
+                out.push(a)
+            } else if (let some(d) = meta[i].default) {
+                out.push(CallArg(none, d, false, d.span))
+            } else {
+                bad(em, span, "missing argument for parameter `" + names[i] + "`")
+                return none
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if (len(args) >= len(meta)) {
+        return args
+    }
+    var out = List<CallArg>()
+    var i = 0
+    while (i < len(meta)) {
+        if (i < len(args)) {
+            out.push(args[i])
+        } else if (let some(d) = meta[i].default) {
+            out.push(CallArg(none, d, false, d.span))
+        } else {
+            bad(em, span, "expected " + str(len(meta)) + " argument(s), found " + str(len(args)))
+            return none
+        }
+        i = i + 1
+    }
+    out
+}
+
 fn fnValueCall(em: Emitter, e: Expr, callee: Expr, args: List<CallArg>) -> int? {
     var fnty = Ty.Unknown
     if (let some(t) = tyOf(em, callee.span)) {
@@ -10476,6 +10652,14 @@ fn fnValueCall(em: Emitter, e: Expr, callee: Expr, args: List<CallArg>) -> int? 
     if (!isFn) {
         bad(em, callee.span, "function-valued call has no signature")
         return none
+    }
+    if (let some(meta) = em.fnSigs.get(spanKey(callee.span))) {
+        let filled = fillFnValueArgs(em, e.span, meta, args)
+        if (let some(fa) = filled) {
+            args = fa
+        } else {
+            return none
+        }
     }
     var obj = 0
     if (let some(o) = expr(em, callee)) {

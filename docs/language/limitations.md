@@ -19,11 +19,8 @@ This page records behavior that is missing, inconsistent, or surprising in `0.4.
 
 | Limitation | Observed behavior | Workaround |
 | --- | --- | --- |
-| Named arguments on builtins and function values | Rejected with E0410 | Use names on user-defined declarations; pass positionally elsewhere |
-| Rest parameters | Rejected at parse time with `rest parameters (...) are not supported yet` | Take a `List<T>` |
 | Operator overloading | The declaration is rejected by the checker; the builtin operator remains in effect | Use a named method |
 | Nested named functions | A `fn` declaration inside a function is a parse error | Use a module-level helper or a lambda |
-| Default arguments on function values | A function value does not carry defaults; a call through it requires every argument | Pass all arguments explicitly |
 
 ## Control flow and matching
 

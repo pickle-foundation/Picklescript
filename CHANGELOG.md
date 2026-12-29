@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Match patterns support integer ranges such as `case 0..=3` and `case 4..9`, including negative bounds.
 - `try` works as an expression: a `try`/`catch` body and handler produce a value in a `let`, argument, or return position, and a `try`/`finally` expression keeps the body value.
 - Closure mutation is documented as a permanent limitation in the functions guide; captured locals stay by-value and mutation goes through a captured object.
+- Rest parameters (`...name: T`) collect trailing arguments into a `List<T>`. They work on functions, methods, constructors and generic functions, cannot be exported across the C ABI, and reject invalid placements and lambdas.
+- Named arguments work on builtins using their documented parameter names, and on function values whose origin is known (lambdas and named declarations); default arguments work on those function values too.
+- `#[deprecated]` on functions, methods, constructors, types, constants and fields prints `warning[W0400]` with an optional message and `since:` note; a deprecated declaration does not warn about its own deprecated calls, and `--deny-deprecated` promotes these warnings to errors on every compile command.
+- The public registry at `https://picklescript.xyz/api` now signs metadata responses and serves signed package archives with `pickle-manifest.json`, and publishes its current key at `/api/registry/key`, so pinned registry keys and rotation work end to end.
 
 ## [0.4.2] - 2026-12-26
 

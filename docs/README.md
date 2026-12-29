@@ -15,6 +15,7 @@ This documentation describes version `0.4.2` and the behavior of the current com
 | [Language overview](language/README.md) | Language reference and topic index |
 | [Native libraries and C interop](language/interop.md) | Export functions to DLL and shared-object hosts, and call C functions |
 | [Ownership and manual allocation](language/ownership.md) | `#[manualAlloc]`, moves, `free()`, and owned fields |
+| [Deprecations](language/deprecations.md) | `#[deprecated]`, warnings, and `--deny-deprecated` |
 | [Environment variables](reference/environment.md) | Runtime collection controls, compiler bisect switches, and `PICKLE_TOKEN` |
 | [Standard library](stdlib/README.md) | Module reference with signatures |
 | [Packages](packages/README.md) | Manifests, dependencies, and the registry |

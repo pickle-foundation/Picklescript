@@ -1,6 +1,6 @@
 # Builtins
 
-Builtins are functions and methods available without an import. This page lists the user-facing builtins and their current signatures. Low-level platform primitives are excluded; they are not part of the public language surface.
+Builtins are functions and methods available without an import. This page lists the user-facing builtins and their current signatures. Parameter names in the signatures can be used as named arguments. Low-level platform primitives are excluded; they are not part of the public language surface.
 
 ## Output and conversion
 

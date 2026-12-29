@@ -66,7 +66,7 @@ hello, ada
 hi, ada
 ```
 
-Defaults must come after required parameters. A default is evaluated at the call site. A function value loses the default, so a call through a function variable must pass every argument.
+Defaults must come after required parameters. A default is evaluated at the call site. A function value created from a lambda, or from a named top-level function, keeps its parameter names and defaults; a value typed only as a plain `fn (...)` type keeps the types and callers must pass every argument.
 
 ## Named arguments
 
@@ -133,9 +133,36 @@ Output:
 
 A positional argument cannot follow a named one, a name cannot be repeated, and an unknown name is an error that lists the parameters. A call cannot combine named arguments with a spread.
 
-Named arguments work on user-defined declarations. A builtin, a function value and an enum variant still take positional arguments only; a named argument there is rejected with E0410.
+Named arguments work on user-defined declarations, builtins, and function values whose origin is known (a lambda or a named declaration). An enum variant still takes positional arguments only; a named argument there is rejected with E0410.
 
-Rest parameters are not implemented yet. A declaration with `...name` is rejected at parse time with a clear message; take a `List<T>` instead.
+## Rest parameters
+
+A final parameter written `...name: T` collects every extra argument into a `List<T>` bound to `name`:
+
+```pkl
+fn total(label: string, ...values: int) -> int {
+    var sum = 0
+    for (v in values) {
+        sum = sum + v
+    }
+    sum
+}
+
+fn main() {
+    println(str(total("a", 1, 2, 3)))
+    let xs = [4, 5]
+    println(str(total("b", ...xs)))
+}
+```
+
+Output:
+
+```text
+6
+9
+```
+
+The declared type is the element type. The rest parameter must be last, may appear once, and needs an explicit element type; it cannot have a default. Named arguments fill the fixed parameters before it, and positional extras collect into the list. Rest parameters are not allowed in lambdas, `#[export]` functions, or `#[extern]` declarations.
 
 ## Recursion and order
 
