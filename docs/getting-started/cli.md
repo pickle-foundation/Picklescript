@@ -124,7 +124,7 @@ pklc test: 1 file(s) passed; 0 failed
 pklc new <name>
 ```
 
-Create `<name>/main.pkl` with a `module <name>` declaration and a `main` function, plus a `picklescript.toml` naming the package and version `0.1.0`. The directory must not already exist. The manifest is what the package commands look for, so `pklc list` and `pklc add` work in the new project right away.
+Create `<name>/main.pkl` with a `module <name>` declaration and a `main` function, plus a `picklescript.toml` naming the package `your-vendor/<name>` at version `0.1.0`. The manifest also pins the default registry public key, so signed package installs work immediately. The directory must not already exist. The manifest is what the package commands look for, so `pklc list` and `pklc add` work in the new project right away.
 
 ## Package commands
 

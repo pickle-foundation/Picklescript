@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pklc new` writes a valid two-segment `your-vendor/<name>` placeholder package name and pins the default registry public key, so a fresh project can install signed packages without editing the manifest first.
+- Signed package installs without a pinned registry key fail with an actionable message naming the package, version, and key endpoint instead of a bare verification error.
+- A failed package archive download reports the package name, version, HTTP status, and URL instead of a bare HTTP status.
 - Registry admins can mark and unmark packages as verified from the package list and details page, so the public Verified only filter has packages to show. Approving a package manually clears an open Suspicious or Manual Review verdict by marking the package reviewed until a rescan, and the public package page no longer describes a manually reviewed package as suspended.
 
 ## [0.4.2] - 2026-12-26

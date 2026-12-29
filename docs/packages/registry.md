@@ -74,7 +74,7 @@ key_id: 9a0a8210992c7ba2
 public_key: 3f75b907a8c0d524c1f6f4d07a71633a624c1b332e5234724984e4c06cc0edd3
 ```
 
-Paste the `public_key` value into `[registry] public_keys` to require signed metadata and package archives. During a key rotation, pin both the old and new public keys; each response's `X-Pickle-Key-Id` and each version manifest's `key_id` select which key signed it. Retire the old key once every response and archive has moved to the new one.
+Paste the `public_key` value into `[registry] public_keys` to require signed metadata and package archives. `pklc new` writes the current default registry key into a new project manifest. During a key rotation, pin both the old and new public keys; each response's `X-Pickle-Key-Id` and each version manifest's `key_id` select which key signed it. Retire the old key once every response and archive has moved to the new one.
 
 Package archives from a signed registry also contain `pickle-manifest.json` and a raw 64-byte `pickle-manifest.sig` at the archive root. The manifest names the package, version, module, and every file with its SHA-256:
 

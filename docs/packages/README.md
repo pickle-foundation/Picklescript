@@ -4,7 +4,7 @@ A package project is any directory tree with a `picklescript.toml` at its root. 
 
 Package commands are verified on Windows x64, Linux x86-64, and Linux AArch64 (locally under `qemu-aarch64`, natively in GitHub Actions). Archive extraction runs in-process, so no external `tar` is needed, and registry traffic uses TLS on every supported platform.
 
-`pklc new` creates a source directory with a `main.pkl` and a minimal `picklescript.toml` naming the package and version `0.1.0`. Add dependencies to that manifest when the project needs them.
+`pklc new` creates a source directory with a `main.pkl` and a `picklescript.toml` naming the package `your-vendor/<name>` at version `0.1.0`, with the default registry public key pinned. Replace the placeholder vendor before publishing, and add dependencies to that manifest when the project needs them.
 
 ## Project root
 

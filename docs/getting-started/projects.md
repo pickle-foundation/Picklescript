@@ -18,15 +18,20 @@ fn main() {
 }
 ```
 
-It also writes a minimal `hello/picklescript.toml`, so the package commands work in the new folder right away:
+It also writes a `hello/picklescript.toml`, so the package commands work in the new folder right away:
 
 ```toml
 [package]
-name = "hello"
+name = "your-vendor/hello"
 version = "0.1.0"
+# Replace your-vendor with your registry vendor before publishing.
+
+[registry]
+default = "https://picklescript.xyz/api"
+public_keys = ["3f75b907a8c0d524c1f6f4d07a71633a624c1b332e5234724984e4c06cc0edd3"]
 ```
 
-The folder can be run and built immediately:
+The package name is a clearly marked placeholder with the required `vendor/package` shape, and the default registry public key is pinned so signed package installs work immediately. The folder can be run and built immediately:
 
 ```text
 pklc run hello/main.pkl
