@@ -23,7 +23,6 @@ This page records behavior that is missing, inconsistent, or surprising in `0.4.
 | Rest parameters | Rejected at parse time with `rest parameters (...) are not supported yet` | Take a `List<T>` |
 | Operator overloading | The declaration is rejected by the checker; the builtin operator remains in effect | Use a named method |
 | Nested named functions | A `fn` declaration inside a function is a parse error | Use a module-level helper or a lambda |
-| Closure mutation | Assigning to a captured local is rejected by codegen | Capture an object and mutate its field |
 | Default arguments on function values | A function value does not carry defaults; a call through it requires every argument | Pass all arguments explicitly |
 
 ## Control flow and matching
@@ -31,12 +30,9 @@ This page records behavior that is missing, inconsistent, or surprising in `0.4.
 | Limitation | Observed behavior | Workaround |
 | --- | --- | --- |
 | Match exhaustiveness | Checked at runtime, not compile time; a missing arm aborts | Include `_` or every variant |
-| Range patterns | `case 0..=3` is a parse error | Use guards: `case v if v >= 0 && v <= 3` |
 | Union narrowing with `match` | A type-name arm such as `case Dog ->` is rejected with E0364 because it would otherwise bind every value; `match` does not narrow a union by type | Use `is` and `as`/`as?` |
 | `some(x)` as an expression | Rejected with E0351 and a note naming the supported forms | Construct an option with a typed `let`, for example `let v: int? = 3` |
 | `x == none` | Rejected with E0308 and a note naming the supported forms | Use `isNone()`, `if (let none = value)`, or `if (let some(v) = value)` |
-| `try` as an expression | `let x = try { ... }` is a parse error | Assign inside the blocks |
-| `in` with a range | The right side must be a list, map, or string | Test the bounds directly |
 
 ## Object model
 

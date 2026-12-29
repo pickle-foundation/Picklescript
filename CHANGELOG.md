@@ -5,6 +5,15 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `in` accepts ranges on the right: `x in 0..10` and `x in 0..=9` test integer membership, with range construction binding tighter than `in`.
+- Match patterns support integer ranges such as `case 0..=3` and `case 4..9`, including negative bounds.
+- `try` works as an expression: a `try`/`catch` body and handler produce a value in a `let`, argument, or return position, and a `try`/`finally` expression keeps the body value.
+- Closure mutation is documented as a permanent limitation in the functions guide; captured locals stay by-value and mutation goes through a captured object.
+
 ## [0.4.2] - 2026-12-26
 
 ### Added

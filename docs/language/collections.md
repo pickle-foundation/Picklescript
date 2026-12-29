@@ -220,7 +220,7 @@ Output:
 3
 ```
 
-A range is iterable, has a length, and supports index access. It is not a list. `in` does not test range membership; write the bounds explicitly.
+A range is iterable, has a length, and supports index access. It is not a list, but `in` tests whether an integer lies in a range.
 
 ## Next
 

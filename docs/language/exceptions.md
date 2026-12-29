@@ -17,7 +17,9 @@ The operand must be a `string`. There are no exception classes or typed payloads
 
 ## `try` and `catch`
 
-`try` is a statement, not an expression. A `try` block must be followed by `catch`, `finally`, or both.
+`try` can be used as a statement or as an expression whose value is the body's
+value on success or the handler's value when a throw is caught. A `try` block
+must be followed by `catch`, `finally`, or both.
 
 ```pkl
 try {
@@ -101,7 +103,9 @@ and exits with status 1. The message goes to standard error. The process does no
 
 ## Scope
 
-`try` cannot be used as an expression, so `let x = try { ... } catch ...` is a parse error. Assign inside the blocks instead.
+In expression position the body and `catch` handler tail values must be
+compatible; a `try` with only `finally` takes the body's type. For example,
+`let x = try { risky() } catch (e) { -1 }` assigns the returned value or `-1`.
 
 Runtime aborts are not exceptions. A failed `as` cast, a failed `unwrap` on `none`, an out-of-bounds index, a nonexhaustive `match`, a failed `assert`, or a channel/pickled-handle misuse terminates the process immediately. `catch` never sees one, `finally` does not run, and the exit status is 1. The message goes to standard error:
 

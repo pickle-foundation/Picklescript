@@ -255,7 +255,7 @@ Output:
 7
 ```
 
-Assigning to a captured local inside the lambda is rejected by codegen. To mutate shared state, capture an object and change its field:
+Closure mutation is a permanent limitation: assigning to a captured local inside the lambda is rejected by codegen because captures are copied by value. To mutate shared state, capture an object and change its field:
 
 ```pkl
 class Box {
