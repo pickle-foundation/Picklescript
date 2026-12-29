@@ -197,6 +197,7 @@ From lowest to highest precedence:
 | 4 | `^` | Bitwise xor |
 | 5 | `&` | Bitwise and |
 | 6 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | Comparison and membership |
+| 7 | `..`, `..=` | Range construction (binds tighter than `in`) |
 | 7 | `<<`, `>>` | Shifts |
 | 8 | `+`, `-` | Addition, subtraction, string concatenation |
 | 9 | `*`, `/`, `%` | Multiplication, division, remainder |
@@ -264,7 +265,8 @@ Output:
 3
 ```
 
-A range is not a list, and membership with `in` does not accept a range. Test the bounds directly:
+A range is not a list, but `in` tests range membership directly. Inclusive and
+exclusive ranges both work:
 
 ```pkl
 let x = 5

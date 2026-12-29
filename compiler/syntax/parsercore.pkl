@@ -363,7 +363,22 @@ fn parseAttributes(pa: Parser) -> List<Attribute> {
         if (eat(pa, Tok.LParen)) {
             if (!at(pa, Tok.RParen)) {
                 while (true) {
-                    args.push(parseExpr(pa))
+                    let argStart = span(pa)
+                    if (isIdentTok(kind(pa)) && peekAt(pa, 1) == Tok.Colon) {
+                        let argName = expectIdent(pa, "attribute argument name")
+                        if (pa.failed) {
+                            return List<Attribute>()
+                        }
+                        bump(pa) // `:`
+                        let argValue = parseExpr(pa)
+                        if (pa.failed) {
+                            return List<Attribute>()
+                        }
+                        let argSpan = argStart.to(prevSpan(pa))
+                        args.push(Expr(argSpan, ExprKind.Call(Expr(argSpan, ExprKind.Ident(argName)), [CallArg(none, argValue, false, argSpan)])))
+                    } else {
+                        args.push(parseExpr(pa))
+                    }
                     if (pa.failed) {
                         return List<Attribute>()
                     }
@@ -699,11 +714,7 @@ fn parseParamList(pa: Parser) -> List<Param> {
         if (pa.failed) {
             return List<Param>()
         }
-        let restSpan = span(pa)
         let rest = eat(pa, Tok.Ellipsis)
-        if (rest) {
-            errAt(pa, restSpan, "rest parameters (`...name`) are not supported yet; pass a list instead")
-        }
         let name = expectIdent(pa, "parameter")
         if (pa.failed) {
             return List<Param>()
@@ -1461,6 +1472,24 @@ fn parsePattern(pa: Parser) -> Pattern {
     p
 }
 
+fn parsePatternRangeEnd(pa: Parser) -> int {
+    var sign = 1
+    if (eat(pa, Tok.Minus)) {
+        sign = -1
+    }
+    if (!at(pa, Tok.Number)) {
+        errAt(pa, span(pa), "range pattern bounds must be integer literals")
+        return 0
+    }
+    let t = advance(pa)
+    if (t.data.isf) {
+        errAt(pa, t.token.span, "range pattern bounds must be integer literals")
+        return 0
+    }
+    let v = intLitValue(pa, t.data.ival, t.data.text, t.token.span)
+    sign * v
+}
+
 fn parsePatternInner(pa: Parser) -> Pattern {
     let k = kind(pa)
     match (k) {
@@ -1473,7 +1502,15 @@ fn parsePatternInner(pa: Parser) -> Pattern {
             if (t.data.isf) {
                 Pattern.Literal(Lit.Float(t.data.text))
             } else {
-                Pattern.Literal(Lit.Int(intLitValue(pa, t.data.ival, t.data.text, t.token.span)))
+                let v = intLitValue(pa, t.data.ival, t.data.text, t.token.span)
+                if (at(pa, Tok.Range) || at(pa, Tok.RangeIncl)) {
+                    let incl = at(pa, Tok.RangeIncl)
+                    bump(pa)
+                    let hi = parsePatternRangeEnd(pa)
+                    Pattern.Range(v, hi, incl)
+                } else {
+                    Pattern.Literal(Lit.Int(v))
+                }
             }
         }
         case Tok.Str(_) -> {
@@ -1508,7 +1545,15 @@ fn parsePatternInner(pa: Parser) -> Pattern {
             if (t.data.isf) {
                 Pattern.Literal(Lit.Float("-" + t.data.text))
             } else {
-                Pattern.Literal(Lit.Int(-(intLitValue(pa, t.data.ival, "-" + t.data.text, t.token.span))))
+                let v = -(intLitValue(pa, t.data.ival, "-" + t.data.text, t.token.span))
+                if (at(pa, Tok.Range) || at(pa, Tok.RangeIncl)) {
+                    let incl = at(pa, Tok.RangeIncl)
+                    bump(pa)
+                    let hi = parsePatternRangeEnd(pa)
+                    Pattern.Range(v, hi, incl)
+                } else {
+                    Pattern.Literal(Lit.Int(v))
+                }
             }
         }
         case Tok.LParen -> {
@@ -1979,6 +2024,16 @@ fn parsePrimary(pa: Parser) -> Expr {
         }
         case Tok.If -> parseIf(pa)
         case Tok.Match -> parseMatch(pa)
+        case Tok.Try -> {
+            let st = parseTryStmt(pa)
+            if (pa.failed) {
+                return dummyExpr()
+            }
+            match (st) {
+                case Stmt.Try(body, binder, handler, fin, sp) -> Expr(sp, ExprKind.Try(body, binder, handler, fin))
+                case _ -> dummyExpr()
+            }
+        }
         case Tok.Unsafe -> {
             bump(pa)
             let body = parseBlock(pa)
@@ -2245,9 +2300,6 @@ fn tryParseLambdaParens(pa: Parser, start: Span) -> Expr? {
         while (true) {
             let ps = span(pa)
             let rest = eat(pa, Tok.Ellipsis)
-            if (rest) {
-                errAt(pa, ps, "rest parameters (`...name`) are not supported yet; pass a list instead")
-            }
             let name = expectIdent(pa, "lambda parameter")
             if (pa.failed) {
                 return none
@@ -2259,7 +2311,15 @@ fn tryParseLambdaParens(pa: Parser, start: Span) -> Expr? {
                     return none
                 }
             }
-            params.push(Param(name, ty, none, rest, List<Attribute>(), ps.to(prevSpan(pa))))
+            var default: Expr? = none
+            if (eat(pa, Tok.Assign)) {
+                let d = parseExpr(pa)
+                if (pa.failed) {
+                    return none
+                }
+                default = d
+            }
+            params.push(Param(name, ty, default, rest, List<Attribute>(), ps.to(prevSpan(pa))))
             if (eat(pa, Tok.Comma)) {
                 continuationAfter(pa, Tok.Comma)
                 if (at(pa, Tok.RParen)) {
@@ -2969,12 +3029,6 @@ fn parseClassMember(pa: Parser) -> ClassMember {
     }
 
     let k = kind(pa)
-    var fieldSyntax = isFieldSyntax(!isConst, k)
-    if (!fieldSyntax && len(attrs) > 0) {
-        for (a in attrs) {
-            errAt(pa, a.span, "attribute `#[...]` is only supported on class/struct fields")
-        }
-    }
 
     if (isConst) {
         let name = expectIdent(pa, "constant name")
@@ -3002,7 +3056,7 @@ fn parseClassMember(pa: Parser) -> ClassMember {
         if (pa.failed) {
             return dummyClassMember()
         }
-        return ClassMember.Const(name, visibility, ty, value, span)
+        return ClassMember.Const(name, visibility, ty, value, attrs, span)
     }
 
     if (k == Tok.Constructor && (peekAt(pa, 1) == Tok.LParen || peekAt(pa, 1) == Tok.Dot)) {
@@ -3024,10 +3078,13 @@ fn parseClassMember(pa: Parser) -> ClassMember {
             return dummyClassMember()
         }
         let span = start.to(prevSpan(pa))
-        return ClassMember.Constructor(ConstructorDecl(name, span, visibility, params, body))
+        return ClassMember.Constructor(ConstructorDecl(name, span, visibility, params, body, attrs))
     }
 
     if (k == Tok.Property) {
+        for (a in attrs) {
+            errAt(pa, a.span, "attribute `#[...]` is not supported on properties")
+        }
         let p = parsePropertyWith(pa, start, visibility, isStatic)
         if (pa.failed) {
             return dummyClassMember()
@@ -3043,6 +3100,7 @@ fn parseClassMember(pa: Parser) -> ClassMember {
         m.isStatic = isStatic
         m.isAsync = isAsync
         m.visibility = visibility
+        m.attrs = attrs
         return ClassMember.Method(m)
     }
 
@@ -3051,10 +3109,14 @@ fn parseClassMember(pa: Parser) -> ClassMember {
         if (pa.failed) {
             return dummyClassMember()
         }
+        opm.attrs = attrs
         return ClassMember.Method(opm)
     }
 
     if ((k == Tok.Init || k == Tok.Deinit) && peekAt(pa, 1) == Tok.LBrace) {
+        for (a in attrs) {
+            errAt(pa, a.span, "attribute `#[...]` is not supported on init or deinit blocks")
+        }
         bump(pa)
         let body = parseBlock(pa)
         if (pa.failed) {
@@ -3258,7 +3320,7 @@ fn parseMethod(pa: Parser, isOverride: bool, isAbstract: bool, isFinal: bool) ->
     if (isAbstract && hasBody) {
         errAt(pa, span, "an `abstract` method cannot have a body")
     }
-    MethodDecl(name, span, Visibility.Default, false, isOverride, false, false, none, generics, params, returnTy, body, isAbstract, isFinal)
+    MethodDecl(name, span, Visibility.Default, false, isOverride, false, false, none, generics, params, returnTy, body, isAbstract, isFinal, List<Attribute>())
 }
 
 fn parseOptionalBody(pa: Parser) -> FnBody? {
@@ -3352,5 +3414,5 @@ fn parseOperatorMethod(pa: Parser, start: Span, isOverride: bool, isAbstract: bo
         return dummyMethodDecl()
     }
     let span = start.to(prevSpan(pa))
-    MethodDecl(op, span, Visibility.Default, false, isOverride, false, false, op, generics, params, returnTy, body, isAbstract, isFinal)
+    MethodDecl(op, span, Visibility.Default, false, isOverride, false, false, op, generics, params, returnTy, body, isAbstract, isFinal, List<Attribute>())
 }

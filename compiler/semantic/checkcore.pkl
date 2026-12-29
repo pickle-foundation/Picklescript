@@ -343,7 +343,9 @@ fn checkExportAttribute(ck: Checker, item: Item, f: FnDecl, a: Attribute, itemId
     }
     if (let some(info) = resolvedUserCallable(ck, f.name)) {
         for (p in info.params) {
-            if (!isExportParamTy(p.ty)) {
+            if (p.rest) {
+                err(ck, p.span, "`#[export]` functions cannot take a rest parameter")
+            } else if (!isExportParamTy(p.ty)) {
                 err(ck, p.span, "`#[export]` parameter `" + p.name + "` must be a scalar, string, or raw pointer")
             }
         }
@@ -459,6 +461,9 @@ fn checkExternAttribute(ck: Checker, item: Item, f: FnDecl, a: Attribute, itemId
     // A body is rejected once, by `checkFnSignatureBodies`, which every
     // function declaration passes through.
     for (p in f.params) {
+        if (p.rest) {
+            err(ck, p.span, "`#[extern]` functions cannot take a rest parameter")
+        }
         if (let some(_) = p.default) {
             err(ck, p.span, "`#[extern]` parameters cannot have default values")
         }
@@ -526,6 +531,22 @@ fn checkProgram(prog: Program, resolved: ResolvedProgram, diags: DiagnosticSink)
     check(ck)
 }
 
+class CheckInfo {
+    var types: Map<string, Ty>
+    var fnSigs: Map<string, List<Param>>
+
+    constructor(types: Map<string, Ty>, fnSigs: Map<string, List<Param>>) {
+        this.types = types
+        this.fnSigs = fnSigs
+    }
+}
+
+fn collectCheckInfo(prog: Program, resolved: ResolvedProgram, diags: DiagnosticSink) -> CheckInfo {
+    let ck = Checker(prog, resolved, diags)
+    check(ck)
+    CheckInfo(ck.types, ck.fnSigs)
+}
+
 fn collectExprTypes(prog: Program, resolved: ResolvedProgram, diags: DiagnosticSink) -> Map<string, Ty> {
     let ck = Checker(prog, resolved, diags)
     check(ck)
@@ -533,6 +554,7 @@ fn collectExprTypes(prog: Program, resolved: ResolvedProgram, diags: DiagnosticS
 }
 
 fn check(ck: Checker) {
+    ck.deprecations = collectDeprecations(ck.prog)
     var itemIdx = 0
     for (item in ck.prog.items) {
         let isFn = match (item.kind) {
@@ -544,6 +566,18 @@ fn check(ck: Checker) {
             case ItemKind.Test(_) -> true
             case _ -> false
         }
+        let isType = match (item.kind) {
+            case ItemKind.Class(_) -> true
+            case ItemKind.Struct(_) -> true
+            case ItemKind.Enum(_) -> true
+            case ItemKind.Interface(_) -> true
+            case _ -> false
+        }
+        let isConst = match (item.kind) {
+            case ItemKind.Const(_) -> true
+            case _ -> false
+        }
+        let itemDeprecated = if (let some(_d) = findDeprecatedAttr(item.attrs)) { true } else { false }
         for (a in item.attrs) {
             if (a.name == "manualAlloc" && isFn) {
                 if (len(a.args) > 0) {
@@ -614,9 +648,17 @@ fn check(ck: Checker) {
                 err(ck, a.span, "`#[extern(...)]` is only allowed on functions")
             } else if (a.name == "tag") {
                 err(ck, a.span, "`#[tag(...)]` is only allowed on test items")
+            } else if (a.name == "deprecated") {
+                if (!(isFn || isType || isConst)) {
+                    err(ck, a.span, "`#[deprecated]` is only allowed on functions, types, and constants")
+                }
+                validateDeprecatedAttr(ck, a)
             } else {
                 err(ck, a.span, "attributes on declarations are not lowered yet (`#[{a.name}]`)")
             }
+        }
+        if (itemDeprecated) {
+            ck.inDeprecatedDecl = ck.inDeprecatedDecl + 1
         }
         match (item.kind) {
             case ItemKind.Fn(f) -> checkFnSignatureBodies(ck, f, item.attrs)
@@ -655,9 +697,22 @@ fn check(ck: Checker) {
                 checkAssignable(ck, ty, got, g.span, "global initializer")
             }
         }
+        if (itemDeprecated) {
+            ck.inDeprecatedDecl = ck.inDeprecatedDecl - 1
+        }
         itemIdx = itemIdx + 1
     }
     checkInterfaceConformance(ck)
+}
+
+fn memberAttrs(m: ClassMember) -> List<Attribute> {
+    match (m) {
+        case ClassMember.Field(_, _, _, _, _, _, attrs, _) -> attrs
+        case ClassMember.Const(_, _, _, _, attrs, _) -> attrs
+        case ClassMember.Method(md) -> md.attrs
+        case ClassMember.Constructor(cd) -> cd.attrs
+        case _ -> List<Attribute>()
+    }
 }
 
 fn primaryCtorParamTys(ck: Checker, table: ClassTable) -> List<Ty> {
@@ -688,6 +743,52 @@ fn checkNamedCtorBody(ck: Checker, cd: ConstructorDecl, table: ClassTable) {
     }
 }
 
+/// Validate a parameter list's rest marker. The rest parameter must be the
+/// last parameter, may appear only once, and needs an element type annotation
+/// (its binding is `List<element>`).
+fn validateRestParams(ck: Checker, params: List<Param>, allowRest: bool) {
+    var seenRest = false
+    var i = 0
+    while (i < len(params)) {
+        let p = params[i]
+        if (p.rest) {
+            if (!allowRest) {
+                err(ck, p.span, "lambda parameters cannot have rest markers")
+            } else {
+                if (seenRest) {
+                    err(ck, p.span, "only one rest parameter is allowed")
+                }
+                seenRest = true
+                if (i != len(params) - 1) {
+                    err(ck, p.span, "rest parameter `..." + p.name + "` must be the last parameter")
+                }
+                if (let none = p.ty) {
+                    err(ck, p.span, "rest parameter `..." + p.name + "` needs an element type annotation")
+                }
+                if (let some(_d) = p.default) {
+                    err(ck, p.span, "rest parameter `..." + p.name + "` cannot have a default value")
+                }
+                for (a in p.attrs) {
+                    if (a.name == "manualAlloc") {
+                        err(ck, a.span, "`#[manualAlloc]` is not supported on a rest parameter")
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// The type a parameter binding has inside the body. A rest parameter's
+/// declared type is its element type; the binding is the list of those values.
+fn paramLocalTy(ck: Checker, p: Param) -> Ty {
+    let pt = resolveParamTy(ck, p)
+    if (p.rest) {
+        return Ty.List(pt)
+    }
+    pt
+}
+
 fn checkParamAttributes(ck: Checker, p: Param) -> bool {
     var manual = false
     for (a in p.attrs) {
@@ -709,7 +810,9 @@ fn checkParamAttributes(ck: Checker, p: Param) -> bool {
 fn checkFieldAttributes(ck: Checker, attrs: List<Attribute>, ty: Ty?, isStatic: bool, isConst: bool, span: Span) -> bool {
     var manual = false
     for (a in attrs) {
-        if (a.name == "manualAlloc") {
+        if (a.name == "deprecated") {
+            validateDeprecatedAttr(ck, a)
+        } else if (a.name == "manualAlloc") {
             if (len(a.args) > 0) {
                 err(ck, a.span, "`#[manualAlloc]` takes no arguments")
             }
@@ -742,6 +845,7 @@ fn checkFieldAttributes(ck: Checker, attrs: List<Attribute>, ty: Ty?, isStatic: 
 }
 
 fn checkFnSignatureBodies(ck: Checker, f: FnDecl, attrs: List<Attribute>) {
+    validateRestParams(ck, f.params, true)
     let isExtern = hasAttr(attrs, "extern")
     if (isExtern) {
         if (let some(_) = f.body) {
@@ -779,7 +883,7 @@ fn checkFnSignatureBodies(ck: Checker, f: FnDecl, attrs: List<Attribute>) {
     }
     for (p in f.params) {
         let manual = checkParamAttributes(ck, p)
-        let ty = resolveParamTy(ck, p)
+        let ty = paramLocalTy(ck, p)
         declare(ck, p.name, ty, true)
         if (manual) {
             if (!isClassOrStruct(ty)) {
@@ -950,6 +1054,14 @@ fn checkStmtInner(ck: Checker, s: Stmt) -> Ty {
                 )
             }
             bindPattern(ck, pattern, finalTy, mutable, span)
+            if (let some(e) = init) {
+                if (let some(fp) = inferFnValueParams(ck, e)) {
+                    match (pattern) {
+                        case Pattern.Binding(name, _) -> setLocalFnParams(ck, name, fp)
+                        case _ -> {}
+                    }
+                }
+            }
             if (isNoneExpr(init)) {
                 // `var x: T` leaves the slot uninitialized until an
                 // assignment on every path reaches it.
@@ -1068,7 +1180,7 @@ fn checkStmtInner(ck: Checker, s: Stmt) -> Ty {
             Ty.Empty
         }
         case Stmt.Try(body, binder, handler, fin, _span) -> {
-            checkTry(ck, body, binder, handler, fin)
+            let _ = checkTry(ck, body, binder, handler, fin)
             Ty.Empty
         }
         case Stmt.Throw(value, span) -> {
@@ -1088,28 +1200,35 @@ fn checkStmtInner(ck: Checker, s: Stmt) -> Ty {
     }
 }
 
-fn checkTry(ck: Checker, body: Block, binder: string?, handler: Block?, fin: Block?) {
+fn checkTry(ck: Checker, body: Block, binder: string?, handler: Block?, fin: Block?) -> Ty {
     // A throw can leave the body at any point, so the handler starts from the
     // state that holds on entry, merged with the body exit (the throw may sit
     // after a move). Afterwards an assignment counts only when the normal
     // body exit and the handler agree on it; a branch that always leaves
     // reaches no join.
     let entry = captureMoved(ck)
-    checkBlock(ck, body)
+    let bodyTy = checkBlock(ck, body)
     let afterBody = captureMoved(ck)
     setMoved(ck, afterBody)
     var mergeState = afterBody
+    var resultTy = bodyTy
     if (let some(h) = handler) {
         var handlerEntry = captureMoved(ck)
         unionMoved(ck, handlerEntry, entry)
         setMoved(ck, handlerEntry)
+        var handlerTy = Ty.Empty
         if (let some(name) = binder) {
             pushScope(ck)
             declare(ck, name, Ty.String, false)
-            checkBlock(ck, h)
+            handlerTy = checkBlock(ck, h)
             popScope(ck)
         } else {
-            checkBlock(ck, h)
+            handlerTy = checkBlock(ck, h)
+        }
+        if (bodyTy == Ty.Empty || bodyTy == Ty.Unknown) {
+            resultTy = handlerTy
+        } else if (handlerTy == Ty.Empty || handlerTy == Ty.Unknown) {
+            resultTy = bodyTy
         }
         let afterHandler = captureMoved(ck)
         if (blockAlwaysExits(h)) {
@@ -1130,6 +1249,7 @@ fn checkTry(ck: Checker, body: Block, binder: string?, handler: Block?, fin: Blo
         mergeState = captureMoved(ck)
     }
     setMoved(ck, mergeState)
+    resultTy
 }
 
 fn checkBoolCond(ck: Checker, e: Expr) {
@@ -1283,11 +1403,17 @@ fn checkClassBodies(ck: Checker, c: ClassDecl) {
         }
         ck.selfArgs = args
         for (m in c.members) {
+            let mdAttrs = memberAttrs(m)
+            let memberDeprecated = if (let some(_d) = findDeprecatedAttr(mdAttrs)) { true } else { false }
+            if (memberDeprecated) {
+                ck.inDeprecatedDecl = ck.inDeprecatedDecl + 1
+            }
             match (m) {
                 case ClassMember.Field(name, fty, init, _visibility, isStatic, isConst, attrs, span) -> {
                     checkFieldDecl(ck, c.name, name, fty, init, isStatic, isConst, attrs, span, table.generics)
                 }
-                case ClassMember.Const(_cname, _visibility, cty, value, cspan) -> {
+                case ClassMember.Const(_cname, _visibility, cty, value, cattrs, cspan) -> {
+                    validateMemberAttrs(ck, cattrs, "a constant")
                     var declaredTy = Ty.Unknown
                     var hasDeclaredTy = false
                     if (let some(t) = cty) {
@@ -1302,11 +1428,13 @@ fn checkClassBodies(ck: Checker, c: ClassDecl) {
                 }
                 case ClassMember.Method(md) -> checkMethodBody(ck, md, table)
                 case ClassMember.Constructor(cd) -> {
+                    validateMemberAttrs(ck, cd.attrs, "a constructor")
+                    validateRestParams(ck, cd.params, true)
                     pushScope(ck)
                     ck.retTy = Ty.Empty
                     ck.fnGenerics = List<string>()
                     for (p in cd.params) {
-                        let pt = resolveParamTy(ck, p)
+                        let pt = paramLocalTy(ck, p)
                         declare(ck, p.name, pt, true)
                         if (let some(d) = p.default) {
                             let dt = checkExpr(ck, d)
@@ -1347,6 +1475,9 @@ fn checkClassBodies(ck: Checker, c: ClassDecl) {
                 }
                 case ClassMember.Property(p) -> checkPropertyBodies(ck, p, table.generics)
             }
+            if (memberDeprecated) {
+                ck.inDeprecatedDecl = ck.inDeprecatedDecl - 1
+            }
         }
         ck.selfTy = none
         ck.selfArgs = Map<string, Ty>()
@@ -1362,6 +1493,11 @@ fn checkStructBodies(ck: Checker, s: StructDecl) {
         }
         ck.selfArgs = args
         for (m in s.members) {
+            let mdAttrs = memberAttrs(m)
+            let memberDeprecated = if (let some(_d) = findDeprecatedAttr(mdAttrs)) { true } else { false }
+            if (memberDeprecated) {
+                ck.inDeprecatedDecl = ck.inDeprecatedDecl + 1
+            }
             match (m) {
                 case ClassMember.Field(name, fty, init, _visibility, isStatic, isConst, attrs, span) -> {
                     checkFieldDecl(ck, s.name, name, fty, init, isStatic, isConst, attrs, span, table.generics)
@@ -1384,6 +1520,9 @@ fn checkStructBodies(ck: Checker, s: StructDecl) {
                 }
                 case _ -> {}
             }
+            if (memberDeprecated) {
+                ck.inDeprecatedDecl = ck.inDeprecatedDecl - 1
+            }
         }
         ck.selfTy = none
         ck.selfArgs = Map<string, Ty>()
@@ -1391,6 +1530,8 @@ fn checkStructBodies(ck: Checker, s: StructDecl) {
 }
 
 fn checkMethodBody(ck: Checker, md: MethodDecl, table: ClassTable) {
+    validateMemberAttrs(ck, md.attrs, "a method")
+    validateRestParams(ck, md.params, true)
     pushScope(ck)
     ck.fnGenerics = List<string>()
     for (g in md.generics) {
@@ -1423,7 +1564,7 @@ fn checkMethodBody(ck: Checker, md: MethodDecl, table: ClassTable) {
     }
     for (p in md.params) {
         let manual = checkParamAttributes(ck, p)
-        let pt = resolveParamTy(ck, p)
+        let pt = paramLocalTy(ck, p)
         declare(ck, p.name, pt, true)
         if (manual) {
             if (!isClassOrStruct(pt)) {
@@ -1829,6 +1970,7 @@ fn checkExprImpl(ck: Checker, e: Expr) -> Ty {
             let _ = checkExpr(ck, end)
             Ty.Range(st)
         }
+        case ExprKind.Try(body, binder, handler, fin) -> checkTry(ck, body, binder, handler, fin)
         case ExprKind.Assign(target, op, value) -> checkAssign(ck, e, target, op, value)
         case ExprKind.Lambda(params, returnTy, isAsync, body) -> {
             let t = checkLambda(ck, e, params, returnTy, isAsync, body)
@@ -1888,6 +2030,61 @@ fn stringTy(ck: Checker, parts: List<StrPart>) -> Ty {
 /// callback in a local `f`), so without this a user function named `f` breaks
 /// the prelude. Only a function-typed binding shadows: the compiler itself
 /// calls helpers such as `kind(pa)` next to unrelated locals of the same name.
+/// The declared parameter list of a top-level function by name, when it is a
+/// user declaration. Used to carry named/default metadata on a function value.
+fn findFnDeclParams(ck: Checker, name: string) -> List<Param>? {
+    for (item in ck.prog.items) {
+        match (item.kind) {
+            case ItemKind.Fn(f) -> {
+                if (f.name == name) {
+                    return f.params
+                }
+            }
+            case ItemKind.Test(f) -> {
+                if (f.name == name) {
+                    return f.params
+                }
+            }
+            case _ -> {}
+        }
+    }
+    none
+}
+
+/// Parameter metadata of a function-valued expression whose origin is known:
+/// a lambda literal, a local whose binding carries metadata, or a top-level
+/// function name used as a value.
+fn inferFnValueParams(ck: Checker, e: Expr) -> List<Param>? {
+    match (e.kind) {
+        case ExprKind.Lambda(params, _ret, _isAsync, _body) -> {
+            return params
+        }
+        case ExprKind.Ident(name) -> {
+            if (let some(l) = lookup(ck, name)) {
+                if (let some(fp) = l.fnParams) {
+                    return fp
+                }
+                return none
+            }
+            return findFnDeclParams(ck, name)
+        }
+        case _ -> {}
+    }
+    none
+}
+
+fn setLocalFnParams(ck: Checker, name: string, params: List<Param>) {
+    if (let some(l) = lookup(ck, name)) {
+        l.fnParams = params
+    }
+}
+
+fn clearLocalFnParams(ck: Checker, name: string) {
+    if (let some(l) = lookup(ck, name)) {
+        l.fnParams = none
+    }
+}
+
 fn localCallable(ck: Checker, name: string) -> bool {
     if (let some(l) = lookup(ck, name)) {
         return match (l.ty) {
@@ -1945,6 +2142,37 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
         let bn = match (callee.kind) {
             case ExprKind.Ident(n) -> n
             case _ -> ""
+        }
+        var bnames: List<string>? = builtinParamNames(bn)
+        if (let none = bnames) {
+            if (let some(fns) = ck.resolved.fns.get(bn)) {
+                for (cand in fns) {
+                    if (cand.span.start == 0 && cand.span.end == 0) {
+                        var candNames = List<string>()
+                        for (cp in cand.params) {
+                            candNames.push(cp.name)
+                        }
+                        bnames = candNames
+                    }
+                }
+            }
+        }
+        if (let some(ns) = bnames) {
+            if (argsHaveNamed(args)) {
+                let bplan = planBuiltinNamedArgs(bn, ns, builtinVariadic(bn), args, e.span)
+                if (bplan.problem != "") {
+                    if (bplan.problemNote == "") {
+                        err(ck, bplan.problemSpan, bplan.problem)
+                    } else {
+                        errNote(ck, bplan.problemSpan, bplan.problem, bplan.problemNote)
+                    }
+                    for (ba in args) {
+                        let _ = checkExpr(ck, ba.value)
+                    }
+                    return Ty.Unknown
+                }
+                args = bplan.args
+            }
         }
         if (bn == "alloc" || bn == "free") {
             return checkRawBuiltin(ck, e, bn, args)
@@ -2123,6 +2351,7 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                             }
                         }
                         if (let some(ft) = ftypes) {
+                            warnDeprecatedTypeName(ck, e.span, enumName)
                             checkArgs(ck, e, ft, args)
                             return Ty.Enum(t.name, List<Ty>())
                         }
@@ -2169,6 +2398,10 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                     ck.diags.emit(Diagnostic.errorAt(e.span, "cannot instantiate abstract class `" + gName + "`").withCode("E0229"))
                     return Ty.Unknown
                 }
+                warnDeprecatedTypeName(ck, e.span, gName)
+                if (let some(ctor) = table.ctor) {
+                    warnDeprecatedAt(ck, e.span, ctor.span, gName)
+                }
                 if (len(gt) != len(table.generics)) {
                     err(ck, e.span, "`{gName}` takes {len(table.generics)} type argument(s), found {len(gt)}")
                     return Ty.Unknown
@@ -2182,7 +2415,7 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                 var gparams = List<Ty>()
                 var gdefs = false
                 if (let some(ctor) = table.ctor) {
-                    gdefs = argsUseDefaults(ctor.params, args)
+                    gdefs = argsUseDefaults(ctor.params, args) || hasRestParam(ctor.params)
                     if (gdefs) {
                         var ginfos = List<ParamInfo>()
                         for (p in ctor.params) {
@@ -2219,6 +2452,7 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
             case _ -> ""
         }
         if (let some(entry) = ck.resolved.types.get(cname)) {
+            warnDeprecatedTypeName(ck, e.span, cname)
             var ct = Ty.Unknown
             var cCtor = true
             match (entry) {
@@ -2259,7 +2493,8 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                     return Ty.Unknown
                 }
                 if (let some(ctor) = c.ctor) {
-                    if (argsUseDefaults(ctor.params, args) || argsHaveNamed(args)) {
+                    warnDeprecatedAt(ck, e.span, ctor.span, cname)
+                    if (argsUseDefaults(ctor.params, args) || argsHaveNamed(args) || hasRestParam(ctor.params)) {
                         checkArgsInfo(ck, e, ctor.params, args)
                     } else {
                         var cps = List<Ty>()
@@ -2302,6 +2537,7 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                 fi = fi + 1
             }
             let first = fns[bestI]
+            warnDeprecatedAt(ck, e.span, first.span, cname)
             if (len(first.generics) > 0) {
                 // A generic function called without explicit type
                 // arguments: infer them from the arguments.
@@ -2365,14 +2601,18 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
             if (let some(entry) = ck.resolved.types.get(stName)) {
                 let gname = entryName(entry)
                 if (let some(m) = findMethod(ck, gname, smName)) {
-                    if (argsUseDefaults(m.params, args) || argsHaveNamed(args)) {
+                    if (argsUseDefaults(m.params, args) || argsHaveNamed(args) || hasRestParam(m.params)) {
+                        warnDeprecatedTypeName(ck, e.span, stName)
+                        warnDeprecatedAt(ck, e.span, m.span, smName)
                         checkArgsInfo(ck, e, m.params, args)
                         checkManualArgs(ck, manualFlagsOf(m.params), args)
                         return methodRetTy(ck, m, Map<string, Ty>())
                     }
                 }
                 if (let some(nc) = findNamedCtor(ck, gname, smName)) {
-                    if (argsUseDefaults(nc.params, args) || argsHaveNamed(args)) {
+                    if (argsUseDefaults(nc.params, args) || argsHaveNamed(args) || hasRestParam(nc.params)) {
+                        warnDeprecatedTypeName(ck, e.span, stName)
+                        warnDeprecatedAt(ck, e.span, nc.span, smName)
                         checkArgsInfo(ck, e, nc.params, args)
                         match (entry) {
                             case TypeTableEntry.Class(c) -> { return Ty.Class(c.name, tyVars(c.generics)) }
@@ -2393,6 +2633,36 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
             // only resolved types) and let the emitter append defaults.
             var usedDefaults = false
             var manualFlags: List<bool>? = none
+            if (let some(meta) = inferFnValueParams(ck, callee)) {
+                var hasDefRest = false
+                for (mp in meta) {
+                    if (let some(_d) = mp.default) {
+                        hasDefRest = true
+                    }
+                    if (mp.rest) {
+                        hasDefRest = true
+                    }
+                }
+                if (argsHaveNamed(args) || hasDefRest) {
+                    ck.fnSigs[spanKey(callee.span)] = meta
+                    var finfos = List<ParamInfo>()
+                    var mi = 0
+                    for (mp in meta) {
+                        var mt = Ty.Unknown
+                        if (mi < len(params)) {
+                            mt = params[mi]
+                        }
+                        var hd = false
+                        if (let some(_d) = mp.default) {
+                            hd = true
+                        }
+                        finfos.push(ParamInfo(mp.name, mt, hd, mp.rest, false, mp.span))
+                        mi = mi + 1
+                    }
+                    checkArgsInfo(ck, e, finfos, args)
+                    usedDefaults = true
+                }
+            }
             if (isMember) {
                 let dmName = match (callee.kind) {
                     case ExprKind.Member(_, n) -> n
@@ -2431,7 +2701,7 @@ fn checkCall(ck: Checker, e: Expr, callee: Expr, args: List<CallArg>) -> Ty {
                 if (recvName != "") {
                     if (let some(m) = findMethod(ck, recvName, dmName)) {
                         manualFlags = manualFlagsOf(m.params)
-                        if (argsUseDefaults(m.params, args) || argsHaveNamed(args)) {
+                        if (argsUseDefaults(m.params, args) || argsHaveNamed(args) || hasRestParam(m.params)) {
                             var infos = List<ParamInfo>()
                             for (mp in m.params) {
                                 infos.push(ParamInfo(mp.name, subst(mp.ty, recvArgs), mp.hasDefault, mp.rest, mp.manual, mp.span))
@@ -3261,11 +3531,13 @@ fn checkMember(ck: Checker, e: Expr, object: Expr, name: string) -> Ty {
         }
         if (let some(entry) = ck.resolved.types.get(tname)) {
             let gname = entryName(entry)
+            warnDeprecatedTypeName(ck, e.span, tname)
             if (let some(f) = findField(ck, gname, name, Map<string, Ty>())) {
                 if (!f.isStatic) {
                     err(ck, e.span, "instance field `{name}` must be accessed on an instance of `{gname}`")
                     return Ty.Unknown
                 }
+                warnDeprecatedAt(ck, e.span, f.span, f.name)
                 return subst(f.ty, Map<string, Ty>())
             }
             if (let some(p) = findProperty(ck, gname, name)) {
@@ -3276,6 +3548,7 @@ fn checkMember(ck: Checker, e: Expr, object: Expr, name: string) -> Ty {
                 return p.ty
             }
             if (let some(m) = findMethod(ck, gname, name)) {
+                warnDeprecatedAt(ck, e.span, m.span, m.name)
                 var mps = List<Ty>()
                 for (mp in m.params) {
                     mps.push(mp.ty)
@@ -3283,6 +3556,7 @@ fn checkMember(ck: Checker, e: Expr, object: Expr, name: string) -> Ty {
                 return Ty.Fn(mps, methodRetTy(ck, m, Map<string, Ty>()))
             }
             if (let some(nc) = findNamedCtor(ck, gname, name)) {
+                warnDeprecatedAt(ck, e.span, nc.span, name)
                 let ret = match (entry) {
                     case TypeTableEntry.Class(c) -> Ty.Class(c.name, tyVars(c.generics))
                     case TypeTableEntry.Struct(s) -> Ty.Struct(s.name, tyVars(s.generics))
@@ -3779,6 +4053,7 @@ fn checkMember(ck: Checker, e: Expr, object: Expr, name: string) -> Ty {
                 err(ck, e.span, "static field `{name}` must be accessed on the type `{tk.name}`, not on an instance")
                 return Ty.Unknown
             }
+            warnDeprecatedAt(ck, e.span, f.span, f.name)
             return subst(f.ty, tk.args)
         }
         if (let some(p) = findProperty(ck, tk.name, name)) {
@@ -3789,6 +4064,7 @@ fn checkMember(ck: Checker, e: Expr, object: Expr, name: string) -> Ty {
             return subst(p.ty, tk.args)
         }
         if (let some(m) = findMethod(ck, tk.name, name)) {
+            warnDeprecatedAt(ck, e.span, m.span, m.name)
             var mps = List<Ty>()
             for (mp in m.params) {
                 mps.push(subst(mp.ty, tk.args))
@@ -3810,12 +4086,14 @@ fn checkOptAccess(ck: Checker, e: Expr, object: Expr, name: string) -> Ty {
     let inner = if (let some(x) = innerOption(ot)) { x } else { Ty.Unknown }
     if (let some(tk) = typeKey(ck, inner)) {
         if (let some(f) = findField(ck, tk.name, name, tk.args)) {
+            warnDeprecatedAt(ck, e.span, f.span, f.name)
             return optOf(subst(f.ty, tk.args))
         }
         if (let some(p) = findProperty(ck, tk.name, name)) {
             return optOf(subst(p.ty, tk.args))
         }
         if (let some(m) = findMethod(ck, tk.name, name)) {
+            warnDeprecatedAt(ck, e.span, m.span, m.name)
             var mps = List<Ty>()
             for (mp in m.params) {
                 mps.push(subst(mp.ty, tk.args))
@@ -4005,10 +4283,19 @@ fn checkBinary(ck: Checker, e: Expr, op: BinOp, lhs: Expr, rhs: Expr) -> Ty {
             case Ty.List(_) -> container = true
             case Ty.Map(_, _) -> container = true
             case Ty.String -> container = true
+            case Ty.Range(inner) -> {
+                container = true
+                if (lt != Ty.Unknown && lt != Ty.Int) {
+                    errNote(ck, e.span, "left side of `in` with a range must be an `int`, found `" + bareName(lt) + "`", "use an integer value")
+                }
+                if (inner != Ty.Unknown && inner != Ty.Int) {
+                    errNote(ck, e.span, "range bounds must be `int`, found `" + bareName(inner) + "`", "use integer bounds")
+                }
+            }
             case _ -> {}
         }
         if (rt != Ty.Unknown && !container) {
-            errNote(ck, e.span, "right side of `in` must be a `List`, `Map`, or `string`", "found `" + bareName(rt) + "`")
+            errNote(ck, e.span, "right side of `in` must be a `List`, `Map`, `string`, or range", "found `" + bareName(rt) + "`")
         }
         Ty.Bool
     }
@@ -4169,6 +4456,11 @@ fn checkAssign(ck: Checker, e: Expr, target: Expr, op: AssignOp, value: Expr) ->
                 }
                 checkAssignable(ck, l.ty, adoptEmptyList(ck, value, l.ty, vt), target.span, "assignment")
                 markAssigned(ck, name)
+                if (let some(fp) = inferFnValueParams(ck, value)) {
+                    l.fnParams = fp
+                } else {
+                    l.fnParams = none
+                }
                 return Ty.Empty
             }
             // A top-level `var` is assignable by name from anywhere in the
@@ -4255,6 +4547,7 @@ fn checkAssign(ck: Checker, e: Expr, target: Expr, op: AssignOp, value: Expr) ->
                         } else if (!f.mutable) {
                             err(ck, target.span, "cannot assign to immutable static field `{name}`")
                         }
+                        warnDeprecatedAt(ck, target.span, f.span, f.name)
                         checkAssignable(ck, f.ty, adoptEmptyList(ck, value, f.ty, vt), target.span, "assignment")
                         return Ty.Empty
                     }
@@ -4297,6 +4590,7 @@ fn checkAssign(ck: Checker, e: Expr, target: Expr, op: AssignOp, value: Expr) ->
             }
             if (let some(tk) = typeKey(ck, ot)) {
                 if (let some(f) = findField(ck, tk.name, name, tk.args)) {
+                    warnDeprecatedAt(ck, target.span, f.span, f.name)
                     if (f.isStatic) {
                         err(ck, target.span, "static field `{name}` must be assigned on the type `{tk.name}`, not on an instance")
                     } else if (!f.mutable) {
@@ -4415,12 +4709,17 @@ fn checkAssign(ck: Checker, e: Expr, target: Expr, op: AssignOp, value: Expr) ->
 
 fn checkLambda(ck: Checker, e: Expr, params: List<Param>, returnTy: TypeExpr?, isAsync: bool, body: FnBody) -> Ty {
     let _ = isAsync
+    validateRestParams(ck, params, false)
     pushScope(ck)
     var paramTys = List<Ty>()
     for (p in params) {
-        let pt = resolveParamTy(ck, p)
+        let pt = paramLocalTy(ck, p)
         paramTys.push(pt)
         declare(ck, p.name, pt, true)
+        if (let some(d) = p.default) {
+            let dt = checkExpr(ck, d)
+            checkAssignable(ck, pt, dt, p.span, "default argument")
+        }
     }
     let savedRet = ck.retTy
     var ret = Ty.Unknown

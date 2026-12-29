@@ -1,11 +1,11 @@
-﻿// checkutil - the checker utility layer carved one-way out of checkcore.
+// checkutil - the checker utility layer carved one-way out of checkcore.
 // Closure by walker_scan.ps1: no member reaches the checkExpr/checkStmt spine,
 // checkcore imports the pool, and the pool imports nothing from checkcore.
 
 module compiler.semantic.checkutil
 
 import * from compiler.syntax.ast
-import { Diagnostic, DiagnosticSink, Span } from compiler.support.diag
+import { Diagnostic, DiagnosticSink, Span, denyDeprecatedEnabled } from compiler.support.diag
 import * from compiler.semantic.ty
 import { entryName } from compiler.semantic.resolvecore
 import * from compiler.semantic.resolvebag
@@ -72,6 +72,271 @@ fn absDiffInt(a: int, b: int) -> int {
 
 fn spanKey(s: Span) -> string {
     "{s.start}:{s.end}"
+}
+
+/// A plain string literal expression as text, or `none` for any other
+/// expression (including an interpolated string).
+fn attrStringValue(e: Expr) -> string? {
+    match (e.kind) {
+        case ExprKind.Lit(lit) -> {
+            match (lit) {
+                case Lit.String(parts) -> {
+                    var out = ""
+                    var plain = true
+                    for (p in parts) {
+                        match (p) {
+                            case StrPart.Text(t) -> out += t
+                            case StrPart.Expr(_) -> plain = false
+                        }
+                    }
+                    if (plain) {
+                        return out
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        case _ -> {}
+    }
+    none
+}
+
+/// True when `arg` is the parser's named attribute argument encoding
+/// `name: value`, represented as a one-argument call to `name`.
+fn attrNamedArg(arg: Expr, name: string) -> Expr? {
+    match (arg.kind) {
+        case ExprKind.Call(callee, cargs) -> {
+            if (len(cargs) == 1) {
+                match (callee.kind) {
+                    case ExprKind.Ident(n) -> {
+                        if (n == name) {
+                            return cargs[0].value
+                        }
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        case _ -> {}
+    }
+    none
+}
+
+fn findDeprecatedAttr(attrs: List<Attribute>) -> Attribute? {
+    for (a in attrs) {
+        if (a.name == "deprecated") {
+            return a
+        }
+    }
+    none
+}
+
+/// Read a `#[deprecated]` attribute into its optional message and `since`
+/// strings. Invalid shapes are reported by `validateDeprecatedAttr`; this only
+/// gathers the values for the declaration map.
+fn depInfoFromAttrs(attrs: List<Attribute>) -> DeprecationInfo? {
+    if (let some(a) = findDeprecatedAttr(attrs)) {
+        var message = ""
+        var since = ""
+        for (arg in a.args) {
+            if (let some(v) = attrNamedArg(arg, "since")) {
+                if (let some(t) = attrStringValue(v)) {
+                    since = t
+                }
+            } else if (let some(t) = attrStringValue(arg)) {
+                message = t
+            }
+        }
+        return DeprecationInfo(message, since)
+    }
+    none
+}
+
+fn validateDeprecatedAttr(ck: Checker, a: Attribute) {
+    var messages = 0
+    var sinceCount = 0
+    for (arg in a.args) {
+        if (let some(v) = attrNamedArg(arg, "since")) {
+            if (let none = attrStringValue(v)) {
+                err(ck, v.span, "`#[deprecated(since: ...)]` requires a string literal")
+            }
+            sinceCount = sinceCount + 1
+            if (sinceCount > 1) {
+                err(ck, arg.span, "`#[deprecated]` takes at most one `since:` argument")
+            }
+        } else {
+            var isNamedOther = false
+            match (arg.kind) {
+                case ExprKind.Call(_, _) -> isNamedOther = true
+                case _ -> {}
+            }
+            if (isNamedOther) {
+                errNote(ck, arg.span, "unsupported `#[deprecated]` argument", "use an optional message string and `since: \"...\"`")
+                continue
+            }
+            if (let none = attrStringValue(arg)) {
+                err(ck, arg.span, "`#[deprecated]` message must be a string literal")
+            }
+            messages = messages + 1
+            if (messages > 1) {
+                err(ck, arg.span, "`#[deprecated]` takes at most one message string")
+            }
+        }
+    }
+}
+
+/// Validate attributes accepted on a method, constructor, field or class
+/// constant: currently `#[deprecated]` (and `manualAlloc` for fields, handled
+/// separately).
+fn validateMemberAttrs(ck: Checker, attrs: List<Attribute>, where: string) {
+    for (a in attrs) {
+        if (a.name == "deprecated") {
+            validateDeprecatedAttr(ck, a)
+        } else {
+            err(ck, a.span, "unknown attribute `#[{a.name}]` on " + where)
+        }
+    }
+}
+
+fn collectMemberDeps(members: List<ClassMember>, out: Map<string, DeprecationInfo>) {
+    for (m in members) {
+        match (m) {
+            case ClassMember.Field(_, _, _, _, _, _, attrs, span) -> {
+                if (let some(info) = depInfoFromAttrs(attrs)) {
+                    out[spanKey(span)] = info
+                }
+            }
+            case ClassMember.Const(_, _, _, _, attrs, span) -> {
+                if (let some(info) = depInfoFromAttrs(attrs)) {
+                    out[spanKey(span)] = info
+                }
+            }
+            case ClassMember.Method(md) -> {
+                if (let some(info) = depInfoFromAttrs(md.attrs)) {
+                    out[spanKey(md.span)] = info
+                }
+            }
+            case ClassMember.Constructor(cd) -> {
+                if (let some(info) = depInfoFromAttrs(cd.attrs)) {
+                    out[spanKey(cd.span)] = info
+                }
+            }
+            case _ -> {}
+        }
+    }
+}
+
+fn collectDeprecations(prog: Program) -> Map<string, DeprecationInfo> {
+    var out = Map<string, DeprecationInfo>()
+    for (item in prog.items) {
+        if (let some(info) = depInfoFromAttrs(item.attrs)) {
+            match (item.kind) {
+                case ItemKind.Fn(f) -> out[spanKey(f.span)] = info
+                case ItemKind.Test(f) -> out[spanKey(f.span)] = info
+                case ItemKind.Class(c) -> out[spanKey(c.span)] = info
+                case ItemKind.Struct(s) -> out[spanKey(s.span)] = info
+                case ItemKind.Enum(e) -> out[spanKey(e.span)] = info
+                case ItemKind.Interface(i) -> out[spanKey(i.span)] = info
+                case ItemKind.Const(c) -> out[spanKey(c.span)] = info
+                case _ -> {}
+            }
+        }
+        match (item.kind) {
+            case ItemKind.Class(c) -> collectMemberDeps(c.members, out)
+            case ItemKind.Struct(s) -> collectMemberDeps(s.members, out)
+            case _ -> {}
+        }
+    }
+    out
+}
+
+fn warnDeprecatedAt(ck: Checker, useSpan: Span, declSpan: Span, name: string) {
+    if (ck.inDeprecatedDecl > 0) {
+        return
+    }
+    if (let some(info) = ck.deprecations.get(spanKey(declSpan))) {
+        let message = "`" + name + "` is deprecated"
+        var d = Diagnostic.warnAt(useSpan, message)
+        if (denyDeprecatedEnabled()) {
+            d = Diagnostic.errorAt(useSpan, message)
+        }
+        d = d.withCode("W0400")
+        if (info.message != "") {
+            d = d.note(info.message)
+        }
+        if (info.since != "") {
+            d = d.note("deprecated since " + info.since)
+        }
+        ck.diags.emit(d)
+    }
+}
+
+fn warnDeprecatedTypeName(ck: Checker, useSpan: Span, name: string) {
+    if (let some(entry) = ck.resolved.types.get(name)) {
+        var span = Span(0, 0)
+        match (entry) {
+            case TypeTableEntry.Class(t) -> span = t.span
+            case TypeTableEntry.Struct(t) -> span = t.span
+            case TypeTableEntry.Enum(t) -> span = t.span
+            case TypeTableEntry.Interface(t) -> span = t.span
+        }
+        warnDeprecatedAt(ck, useSpan, span, name)
+    }
+}
+
+fn warnDeprecatedType(ck: Checker, useSpan: Span, t: Ty) {
+    match (t) {
+        case Ty.Class(n, args) -> {
+            warnDeprecatedTypeName(ck, useSpan, n)
+            for (a in args) {
+                warnDeprecatedType(ck, useSpan, a)
+            }
+        }
+        case Ty.Struct(n, args) -> {
+            warnDeprecatedTypeName(ck, useSpan, n)
+            for (a in args) {
+                warnDeprecatedType(ck, useSpan, a)
+            }
+        }
+        case Ty.Enum(n, args) -> {
+            warnDeprecatedTypeName(ck, useSpan, n)
+            for (a in args) {
+                warnDeprecatedType(ck, useSpan, a)
+            }
+        }
+        case Ty.Interface(n, args) -> {
+            warnDeprecatedTypeName(ck, useSpan, n)
+            for (a in args) {
+                warnDeprecatedType(ck, useSpan, a)
+            }
+        }
+        case Ty.Option(x) -> warnDeprecatedType(ck, useSpan, x)
+        case Ty.List(x) -> warnDeprecatedType(ck, useSpan, x)
+        case Ty.Map(k, v) -> {
+            warnDeprecatedType(ck, useSpan, k)
+            warnDeprecatedType(ck, useSpan, v)
+        }
+        case Ty.Tuple(parts) -> {
+            for (p in parts) {
+                warnDeprecatedType(ck, useSpan, p)
+            }
+        }
+        case Ty.Range(x) -> warnDeprecatedType(ck, useSpan, x)
+        case Ty.Ptr(x) -> warnDeprecatedType(ck, useSpan, x)
+        case Ty.Ref(x) -> warnDeprecatedType(ck, useSpan, x)
+        case Ty.Union(parts) -> {
+            for (p in parts) {
+                warnDeprecatedType(ck, useSpan, p)
+            }
+        }
+        case Ty.Fn(ps, r) -> {
+            for (p in ps) {
+                warnDeprecatedType(ck, useSpan, p)
+            }
+            warnDeprecatedType(ck, useSpan, r)
+        }
+        case _ -> {}
+    }
 }
 
 fn binOpName(op: BinOp) -> string {
@@ -430,6 +695,7 @@ fn patternIntroducesBinding(p: Pattern) -> bool {
         case Pattern.Binding(_, _) -> true
         case Pattern.Wildcard -> false
         case Pattern.Literal(_) -> false
+        case Pattern.Range(_, _, _) -> false
         case Pattern.Variant(_path, payloads) -> {
             var any = false
             for (pl in payloads) {
@@ -1558,7 +1824,9 @@ fn resolvedFnTy(ck: Checker, te: TypeExpr, generics: List<string>) -> Ty {
             }
         }
     }
-    ck.resolved.resolveTy(te, instantiatedGenerics(ck, g), ck.diags)
+    let t = ck.resolved.resolveTy(te, instantiatedGenerics(ck, g), ck.diags)
+    warnDeprecatedType(ck, te.span, t)
+    t
 }
 
 fn instantiatedGenerics(ck: Checker, generics: List<string>) -> List<string> {
@@ -1625,6 +1893,7 @@ fn bindPattern(ck: Checker, p: Pattern, ty: Ty, mutable: bool, span: Span) {
             }
         }
         case Pattern.Literal(_l) -> {}
+        case Pattern.Range(_, _, _) -> {}
         case Pattern.Tuple(parts) -> {
             match (ty) {
                 case Ty.Tuple(tys) -> {
@@ -1775,10 +2044,19 @@ fn identTy(ck: Checker, e: Expr, name: string) -> Ty {
         return l.ty
     }
     if (let some(fns) = ck.resolved.fns.get(name)) {
+        if (len(fns) > 0) {
+            let isUserFn = !(fns[0].span.start == 0 && fns[0].span.end == 0)
+            if (hasRestParam(fns[0].params) && isUserFn) {
+                err(ck, e.span, "function `" + name + "` with a rest parameter cannot be used as a value")
+                return Ty.Unknown
+            }
+            warnDeprecatedAt(ck, e.span, fns[0].span, name)
+        }
         return fnTySig(ck, fns)
     }
     for (c in ck.resolved.consts) {
         if (c.name == name) {
+            warnDeprecatedAt(ck, e.span, c.span, c.name)
             return c.ty
         }
     }
@@ -1792,12 +2070,14 @@ fn identTy(ck: Checker, e: Expr, name: string) -> Ty {
     if (let some(st) = ck.selfTy) {
         if (let some(tk) = typeKey(ck, st)) {
             if (let some(f) = findField(ck, tk.name, name, tk.args)) {
+                warnDeprecatedAt(ck, e.span, f.span, f.name)
                 return subst(f.ty, tk.args)
             }
             if (let some(p) = findProperty(ck, tk.name, name)) {
                 return p.ty
             }
             if (let some(m) = findMethod(ck, tk.name, name)) {
+                warnDeprecatedAt(ck, e.span, m.span, m.name)
                 var mps = List<Ty>()
                 for (mp in m.params) {
                     mps.push(mp.ty)
@@ -1808,6 +2088,7 @@ fn identTy(ck: Checker, e: Expr, name: string) -> Ty {
     }
     // Type name used as a constructor/static receiver.
     if (let some(entry) = ck.resolved.types.get(name)) {
+        warnDeprecatedTypeName(ck, e.span, name)
         match (entry) {
             case TypeTableEntry.Class(t) -> {
                 return Ty.Class(t.name, tyVars(t.generics))
@@ -1983,6 +2264,7 @@ fn genericFnTy(ck: Checker, e: Expr, name: string, typeArgs: List<TypeExpr>) -> 
         }
     }
     if (let some(ff) = f) {
+        warnDeprecatedAt(ck, e.span, ff.span, name)
         // Instantiate the callee signature with the explicit type args.
         var argsTyp = List<Ty>()
         for (te in typeArgs) {
@@ -2139,6 +2421,331 @@ fn paramNamesNote(names: List<string>) -> string {
 /// rest parameter (`...values`) when there is one; a rest parameter collects
 /// the positional tail and cannot be supplied by name. `fallback` locates a
 /// problem that no single argument owns, such as an excess positional.
+/// The named parameter list for builtins whose checker/emitter arms do not
+/// expose it through the resolver/`flatBuiltin` tables. Also covers the
+/// variadic builtins and the overloaded `range`.
+fn builtinParamNames(name: string) -> List<string>? {
+    match (name) {
+        case "print" -> List<string>()
+        case "println" -> List<string>()
+        case "len" -> ["items"]
+        case "abs" -> ["x"]
+        case "min" -> ["a", "b"]
+        case "max" -> ["a", "b"]
+        case "clamp" -> ["x", "lo", "hi"]
+        case "str" -> ["x"]
+        case "format" -> ["template"]
+        case "range" -> ["start", "end", "step"]
+        case "read_file" -> ["path"]
+        case "write_file" -> ["path", "text"]
+        case "file_exists" -> ["path"]
+        case "delete" -> ["path"]
+        case "mkdir" -> ["path"]
+        case "list_dir" -> ["path"]
+        case "bytes" -> ["s"]
+        case "stream_open_read" -> ["path"]
+        case "stream_open_write" -> ["path"]
+        case "stream_open_append" -> ["path"]
+        case "stdout_stream" -> List<string>()
+        case "stderr_stream" -> List<string>()
+        case "stdin_stream" -> List<string>()
+        case "args" -> List<string>()
+        case "run_cmd" -> ["argv", "cwd", "envs", "env_removes", "stdin_bytes", "max_out", "timeout_ms", "inherit_io"]
+        case "run_spawn" -> ["argv", "cwd", "envs", "env_removes", "max_out"]
+        case "proc_wait" -> ["h"]
+        case "proc_running" -> ["h"]
+        case "proc_code" -> ["h"]
+        case "proc_kill" -> ["h"]
+        case "proc_out_read" -> ["h", "n"]
+        case "proc_err_read" -> ["h", "n"]
+        case "proc_in_write" -> ["h", "b"]
+        case "proc_in_close" -> ["h"]
+        case "current_dir" -> List<string>()
+        case "exit" -> ["code"]
+        case "captureBegin" -> List<string>()
+        case "captureTake" -> List<string>()
+        case "assert" -> ["cond", "message"]
+        case "expect" -> ["value"]
+        case "view" -> ["obj"]
+        case "typeof" -> ["x"]
+        case "alloc" -> ["type", "count"]
+        case "free" -> ["p"]
+        case "memcpy" -> ["dst", "src", "n"]
+        case "memset" -> ["p", "value", "n"]
+        case _ -> none
+    }
+}
+
+fn builtinVariadic(name: string) -> bool {
+    name == "print" || name == "println" || name == "format"
+}
+
+/// Whether a written named argument matches a builtin parameter's canonical
+/// name. A few documented spellings differ from the runtime table; both are
+/// accepted.
+fn builtinNameMatches(canonical: string, given: string) -> bool {
+    if (canonical == given) {
+        return true
+    }
+    if (canonical == "task" && given == "handle") {
+        return true
+    }
+    if (canonical == "h" && given == "handle") {
+        return true
+    }
+    if (canonical == "value" && given == "v") {
+        return true
+    }
+    if (canonical == "delta" && given == "d") {
+        return true
+    }
+    if (canonical == "o" && given == "once") {
+        return true
+    }
+    false
+}
+
+class BuiltinArgPlan {
+    var args: List<CallArg>
+    var problem: string
+    var problemSpan: Span
+    var problemNote: string
+
+    constructor(args: List<CallArg>, problem: string, problemSpan: Span, problemNote: string) {
+        this.args = args
+        this.problem = problem
+        this.problemSpan = problemSpan
+        this.problemNote = problemNote
+    }
+}
+
+fn stripArgName(a: CallArg) -> CallArg {
+    CallArg(none, a.value, a.spread, a.span)
+}
+
+fn planRangeNamed(args: List<CallArg>, fallback: Span) -> BuiltinArgPlan {
+    var start: CallArg? = none
+    var end: CallArg? = none
+    var step: CallArg? = none
+    var problem = ""
+    var problemSpan = fallback
+    var problemNote = ""
+    for (a in args) {
+        if (a.spread) {
+            if (problem == "") {
+                problem = "named arguments cannot be combined with a spread argument"
+                problemSpan = a.span
+            }
+            continue
+        }
+        if (isNoneStr(a.name)) {
+            if (problem == "") {
+                problem = "`range` cannot mix positional arguments with named arguments"
+                problemSpan = a.span
+                problemNote = "pass all bounds by name or all positionally"
+            }
+            continue
+        }
+        var an = ""
+        if (let some(nm) = a.name) {
+            an = nm
+        }
+        if (an == "start") {
+            if (let some(_) = start) {
+                if (problem == "") {
+                    problem = "parameter `start` is supplied twice"
+                    problemSpan = a.span
+                }
+            } else {
+                start = a
+            }
+        } else if (an == "end") {
+            if (let some(_) = end) {
+                if (problem == "") {
+                    problem = "parameter `end` is supplied twice"
+                    problemSpan = a.span
+                }
+            } else {
+                end = a
+            }
+        } else if (an == "step") {
+            if (let some(_) = step) {
+                if (problem == "") {
+                    problem = "parameter `step` is supplied twice"
+                    problemSpan = a.span
+                }
+            } else {
+                step = a
+            }
+        } else if (problem == "") {
+            problem = "no parameter named `" + an + "`"
+            problemSpan = a.span
+            problemNote = "parameters are `start`, `end`, `step`"
+        }
+    }
+    var out = List<CallArg>()
+    if (problem == "") {
+        if (let some(s) = start) {
+            if (let none = end) {
+                problem = "missing argument for parameter `end`"
+                problemSpan = fallback
+            } else {
+                out.push(stripArgName(s))
+            }
+        } else if (let some(st) = step) {
+            if (problem == "") {
+                problem = "`range` with `step` also needs `start` and `end`"
+                problemSpan = fallback
+            }
+        }
+        if (let some(e) = end) {
+            if (let some(_) = start) {
+                out.push(stripArgName(e))
+            } else if (problem == "") {
+                out.push(stripArgName(e))
+            }
+        }
+        if (let some(st) = step) {
+            if (let some(_) = start) {
+                if (let some(_) = end) {
+                    out.push(stripArgName(st))
+                }
+            }
+        }
+    }
+    BuiltinArgPlan(out, problem, problemSpan, problemNote)
+}
+
+fn planBuiltinNamedArgs(name: string, names: List<string>, variadic: bool, args: List<CallArg>, fallback: Span) -> BuiltinArgPlan {
+    if (name == "range") {
+        return planRangeNamed(args, fallback)
+    }
+    var slots = List<CallArg?>()
+    var i = 0
+    while (i < len(names)) {
+        slots.push(none)
+        i = i + 1
+    }
+    var tail = List<CallArg>()
+    var problem = ""
+    var problemSpan = fallback
+    var problemNote = ""
+    var seenNamed = false
+    var hasSpread = false
+    var position = 0
+    for (a in args) {
+        if (!isNoneStr(a.name)) {
+            seenNamed = true
+            if (hasSpread) {
+                if (problem == "") {
+                    problem = "named arguments cannot be combined with a spread argument"
+                    problemSpan = a.span
+                    problemNote = "the spread fills the remaining positions at run time"
+                }
+                continue
+            }
+            var an = ""
+            if (let some(nm) = a.name) {
+                an = nm
+            }
+            var idx = -1
+            var k = 0
+            while (k < len(names)) {
+                if (builtinNameMatches(names[k], an)) {
+                    idx = k
+                }
+                k = k + 1
+            }
+            if (idx < 0) {
+                if (problem == "") {
+                    problem = "no parameter named `" + an + "`"
+                    problemSpan = a.span
+                    problemNote = paramNamesNote(names)
+                }
+                continue
+            }
+            if (let some(_) = slots[idx]) {
+                if (problem == "") {
+                    problem = "parameter `" + an + "` is supplied twice"
+                    problemSpan = a.span
+                    problemNote = "remove the duplicate named argument"
+                }
+                continue
+            }
+            slots[idx] = a
+            continue
+        }
+        if (a.spread) {
+            hasSpread = true
+            if (seenNamed && problem == "") {
+                problem = "a positional argument cannot follow a named argument"
+                problemSpan = a.span
+                problemNote = "supply the positional arguments first"
+            }
+            continue
+        }
+        if (seenNamed) {
+            if (problem == "") {
+                problem = "a positional argument cannot follow a named argument"
+                problemSpan = a.span
+                problemNote = "supply the positional arguments first"
+            }
+            continue
+        }
+        if (position < len(names)) {
+            slots[position] = a
+            position = position + 1
+        } else if (variadic) {
+            tail.push(a)
+        } else if (problem == "") {
+            problem = "too many arguments in call"
+            problemSpan = fallback
+        }
+    }
+    // A named call cannot skip an earlier required fixed parameter; builtins
+    // have no defaulted leading parameters.
+    if (problem == "") {
+        var highest = 0 - 1
+        var hi = 0
+        while (hi < len(slots)) {
+            if (let some(_) = slots[hi]) {
+                highest = hi
+            }
+            hi = hi + 1
+        }
+        var gi = 0
+        while (gi <= highest) {
+            if (let none = slots[gi]) {
+                problem = "missing argument for parameter `" + names[gi] + "`"
+                problemSpan = fallback
+                break
+            }
+            gi = gi + 1
+        }
+    }
+    var out = List<CallArg>()
+    if (problem == "") {
+        for (s in slots) {
+            if (let some(a) = s) {
+                out.push(stripArgName(a))
+            }
+        }
+        for (a in tail) {
+            out.push(stripArgName(a))
+        }
+    }
+    BuiltinArgPlan(out, problem, problemSpan, problemNote)
+}
+
+fn hasRestParam(params: List<ParamInfo>) -> bool {
+    for (p in params) {
+        if (p.rest) {
+            return true
+        }
+    }
+    false
+}
+
 fn planCallArgs(names: List<string>, restName: string?, args: List<CallArg>, fallback: Span) -> CallArgPlan {
     var hasRest = false
     if (let some(_) = restName) {
@@ -2416,6 +3023,14 @@ fn checkMatchPattern(ck: Checker, p: Pattern, st: Ty, span: Span) {
             }
         }
         case Pattern.Literal(l) -> checkMatchLiteral(ck, l, st, span)
+        case Pattern.Range(lo, hi, _incl) -> {
+            if (st != Ty.Unknown && st != Ty.Int) {
+                errNote(ck, span, "a range pattern cannot match a value of type `" + bareName(st) + "`", "range patterns require an `int` scrutinee")
+            }
+            if (lo > hi) {
+                errNote(ck, span, "range pattern `" + str(lo) + ".." + str(hi) + "` is empty", "the start bound must not exceed the end bound")
+            }
+        }
         case Pattern.Fields(_) -> {
             errNote(ck, span, "field destructuring is only allowed in a `let` binding", "`let \{x, y\} = obj` binds fields by name; a `match` arm cannot test a field pattern")
         }

@@ -58,6 +58,7 @@ area: 12
 | Raw memory and pointers | [Unsafe code](unsafe.md) |
 | `#[manualAlloc]`, moves, and explicit release | [Ownership](ownership.md) |
 | Native libraries, `#[export]`, and `#[extern]` | [Interop](interop.md) |
+| `#[deprecated]` and `--deny-deprecated` | [Deprecations](deprecations.md) |
 | Known gaps and workarounds | [Limitations](limitations.md) |
 
 ## Design in one page

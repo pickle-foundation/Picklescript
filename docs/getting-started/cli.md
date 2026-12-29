@@ -48,6 +48,7 @@ Compile a standalone executable or a native library. The default output for an e
 | `--runtime <dir>` | Use another runtime source directory. Advanced. |
 | `--no-link` | Emit the object without linking an executable or library. Advanced. |
 | `--json` | Print diagnostics as JSON Lines instead of the human blocks. Progress text such as `built <path>` is suppressed so stdout stays parseable. |
+| `--deny-deprecated` | Promote `warning[W0400]` deprecation warnings to errors on every compile command (`check`, `build`, `run`, `test`, and the IR diagnostics). |
 | `--keep-object` | Keep the intermediate object file. Advanced. |
 
 The default target is the platform the compiler was built for: `win` on Windows, `linux` on Linux x86-64, `linux-arm64` on Linux AArch64, and `linux-riscv64` on Linux riscv64.
@@ -94,7 +95,7 @@ Parse, resolve, and type-check a program without running it. On success:
 ok hello.pkl
 ```
 
-On failure it prints diagnostics and exits 1. `check` is available on Windows and Linux. With `--json` the diagnostics are JSON Lines and the `ok` line is suppressed; see [JSON diagnostics](#json-diagnostics).
+On failure it prints diagnostics and exits 1. Warnings such as `warning[W0400]` deprecation notices are printed before the `ok` line; `--deny-deprecated` turns them into errors and exits 1. `check` is available on Windows and Linux. With `--json` the diagnostics are JSON Lines and the `ok` line is suppressed; see [JSON diagnostics](#json-diagnostics).
 
 ### `pklc test`
 

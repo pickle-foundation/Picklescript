@@ -163,8 +163,12 @@ Patterns supported by the current compiler:
 | Tuple | `case (a, b)` |
 | Enum variant with payload | `case Mood.Busy(level)` |
 | Option | `case some(v)`, `case none` |
+| Int range | `case 0..=3`, `case 4..9`, `case -5..=-1` |
 
-Range patterns are not supported. `case 0..=3` is a parse error.
+An inclusive range pattern matches both bounds (`0..=3` matches 0 through 3);
+an exclusive range pattern matches the lower bound and stops before the upper
+bound (`4..9` matches 4 through 8). Range bounds are integer literals, and the
+scrutinee must be an `int`.
 
 Exhaustiveness is checked at runtime, not compile time. A `match` that reaches the end without a matching arm aborts with `fatal: pickle: match is not exhaustive` and a nonzero exit. Always include a `_` arm unless the scrutinee is an enum with every variant covered.
 
