@@ -5,7 +5,7 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.3] - 2026-12-29
 
 ### Added
 
@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Named arguments work on builtins using their documented parameter names, and on function values whose origin is known (lambdas and named declarations); default arguments work on those function values too.
 - `#[deprecated]` on functions, methods, constructors, types, constants and fields prints `warning[W0400]` with an optional message and `since:` note; a deprecated declaration does not warn about its own deprecated calls, and `--deny-deprecated` promotes these warnings to errors on every compile command.
 - The public registry at `https://picklescript.xyz/api` now signs metadata responses and serves signed package archives with `pickle-manifest.json`, and publishes its current key at `/api/registry/key`, so pinned registry keys and rotation work end to end.
+
+### Fixed
+
+- Registry admins can mark and unmark packages as verified from the package list and details page, so the public Verified only filter has packages to show. Approving a package manually clears an open Suspicious or Manual Review verdict by marking the package reviewed until a rescan, and the public package page no longer describes a manually reviewed package as suspended.
 
 ## [0.4.2] - 2026-12-26
 
@@ -1236,7 +1240,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Windows x64 self-hosted PickleScript toolchain: compiler, CLI, package
   manager, test harness, PE linker, and the standalone `pklc` release driver.
 
-[Unreleased]: https://github.com/pickle-foundation/Picklescript/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/pickle-foundation/Picklescript/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.4.3
 [0.4.2]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.4.2
 [0.4.1]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.4.1
 [0.4.0]: https://github.com/pickle-foundation/Picklescript/releases/tag/v0.4.0

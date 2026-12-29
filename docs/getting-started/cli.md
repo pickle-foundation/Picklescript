@@ -155,7 +155,7 @@ See [Packages](../packages/README.md) for the manifest and registry workflow.
 
 | Command | Output |
 | --- | --- |
-| `pklc --version`, `pklc -V`, `pklc version` | `pickle 0.4.2` |
+| `pklc --version`, `pklc -V`, `pklc version` | `pickle 0.4.3` |
 | `pklc help`, `pklc --help`, `pklc -h` | Usage summary |
 | `pklc jar` | Live diagnostics with a pickle theme: version, image seal and hash, paths, test cache inventory and last failure |
 | `pklc doctor` | Version, targets, image hash and format, stdlib ABI, sources, project and last failure |
