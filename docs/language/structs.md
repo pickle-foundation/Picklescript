@@ -114,7 +114,7 @@ This contradicts the value semantics described by older language notes. Do not r
 
 ## Equality
 
-`==` compares struct identity, not fields. Two separately constructed structs with equal fields compare unequal.
+`==` compares structs structurally: same struct type and field-wise equality with the same value rules as nested fields. Two separately constructed structs with equal fields compare equal.
 
 ```pkl
 let a = Point(3, 4)
@@ -125,10 +125,10 @@ println(str(a == b))
 Output:
 
 ```text
-false
+true
 ```
 
-Implement an explicit comparison method for structural equality.
+Struct fields follow value semantics for equality; a class or interface field still compares by identity. Map keys use the same contract, so equal struct values address the same entry. Assignment and parameter passing still alias the struct object until the copy model lands (see [Limitations](limitations.md)).
 
 ## Destructuring
 

@@ -130,7 +130,7 @@ println(str(table["a"]))
 println(str(pair[0]) + " " + pair[1])
 ```
 
-Map keys may be `int`, `float`, `bool`, `char`, `byte`, `string`, `List<T>`, `Map<K, V>`, a tuple, an option, a class, a struct, or an enum. Keys compare by value, so two separately constructed keys with equal contents address the same entry. See [Collections](collections.md) for the full API.
+Map keys may be `int`, `float`, `bool`, `char`, `byte`, `string`, `List<T>`, `Map<K, V>`, a tuple, an option, a class, a struct, or an enum. Keys use the same equality as `==`: lists, maps, tuples, options, structs, enums and scalars compare structurally, while classes and interfaces compare by identity. Float keys treat `-0.0` and `0.0` as equal and never match NaN. Options compare structurally too (`opt == none`, `some` payload equality). See [Collections](collections.md) for the full API.
 
 ## Options
 

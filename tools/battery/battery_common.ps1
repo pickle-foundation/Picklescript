@@ -265,7 +265,8 @@ $portOnlyPickleKeys = @(
     "tests_pickle_string_strip_test",
     "tests_pickle_string_trim_lines_test",
     "tests_pickle_tuple_index_test",
-    "tests_pickle_tuple_write_test"
+    "tests_pickle_tuple_write_test",
+    "tests_pickle_value_equality_test"
 )
 
 # Build an AOT driver unless a stamp next to it proves the embedded sources are

@@ -1,6 +1,6 @@
 # Collections
 
-PickleScript has `List<T>`, `Map<K, V>`, tuples, and ranges. Lists and maps are reference types; `==` compares identity, not contents.
+PickleScript has `List<T>`, `Map<K, V>`, tuples, and ranges. Lists and maps are reference types (assignment copies the reference), while `==` and `!=` compare contents structurally. Classes and interfaces compare by identity.
 
 ## Lists
 
@@ -171,7 +171,9 @@ Output:
 
 Iteration order is unspecified. `keys()`, `values()`, and `entries()` reflect the hash table layout, not insertion order.
 
-Map keys are compared by value for every supported key type: `int`, `float`, `bool`, `char`, `byte`, `string`, `List<T>`, `Map<K, V>`, tuples, options, classes, structs, and enums. This is separate from `==` on lists, maps, tuples, classes, and structs, which compares identity. Two separately constructed keys with equal contents address the same entry.
+Map keys use the same equality as `==` for every supported key type: `int`, `float`, `bool`, `char`, `byte`, `string`, `List<T>`, `Map<K, V>`, tuples, options, structs, and enums compare structurally, while classes and interfaces compare by identity. Two separately constructed value keys with equal contents address the same entry; two distinct class instances are distinct keys even when their fields match.
+
+Float keys follow IEEE 754 equality: `-0.0` and `0.0` are the same key, and a NaN key never matches any lookup, including itself. A key list or map that mutates after insertion is not snapshotted yet, so mutating a composite key can still make an entry unreachable; use immutable keys or re-insert after mutation.
 
 ## Tuples
 
@@ -188,7 +190,7 @@ Output:
 1one
 ```
 
-Tuples are destructured in `let` and in `match` patterns. They have no methods. `==` compares identity, so two separately written tuples with equal elements compare false; compare elements individually.
+Tuples are destructured in `let` and in `match` patterns. They have no methods. `==` compares tuples structurally: same arity and element-wise equality, with nested composites compared recursively.
 
 The unit type is `()`, written as empty parentheses. It is the result of functions that return nothing.
 

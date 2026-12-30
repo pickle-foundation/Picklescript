@@ -5,6 +5,19 @@ All notable changes to PickleScript are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Shared value equality and hashing for composites: `==` and `!=` compare lists, maps, tuples, options, enums and structs structurally, recursing through nested values, while classes and interfaces compare by identity. Structs keep reference aliasing on assignment until the copy model lands.
+- `opt == none`, `opt != none` and `none == none` work on options; `some` payloads compare structurally.
+- Map keys use the shared `pickle_value_eq`/`pickle_value_hash` contract: class keys match by identity, struct keys structurally, and float keys follow IEEE 754 (`-0.0` equals `0.0`, NaN never matches).
+
+### Changed
+
+- `contains`, `indexOf`, `distinct`, `dedup` and unions use the same structural equality as `==`.
+- Boxed float keys normalize `-0.0` and NaN hashing; classes and interfaces no longer match map keys by field contents.
+
 ## [0.4.3] - 2026-12-29
 
 ### Added
