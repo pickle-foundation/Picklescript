@@ -1,17 +1,16 @@
 # Limitations
 
-This page records behavior that is missing, inconsistent, or surprising in `0.4.3`. Each entry describes the current implementation, not a planned change.
+This page records behavior that is missing, inconsistent, or surprising in the current compiler. Each entry describes the current implementation, not a planned change.
 
 ## Types and values
 
 | Limitation | Observed behavior | Workaround |
 | --- | --- | --- |
-| Structs alias | Assignment and parameter passing share the struct object; `==` compares identity | Copy fields explicitly; write a comparison method |
+| Structs alias | Assignment and parameter passing share the struct object; `==` already compares structurally | Copy fields explicitly |
 | Struct constructors | Rejected at check time: `structs do not support constructors` for a constructor, ``structs do not support `init` blocks`` for an init block | Use the implicit positional constructor and a static factory |
 | Generic classes and structs | Parse, but instantiation is not lowered; fields keep the type parameter | Use a concrete type, a tuple, or a generic function |
 | Generic methods | A method with its own `<T>` fails with `unknown type T` | Move the generic logic to a free function |
-| Tuple equality | `==` compares identity, so separately written equal tuples are unequal | Compare elements individually |
-| List and map equality | `==` compares identity, not contents | Compare lengths and elements, or write a helper |
+| Mutable composite map keys | Mutating a list or map after using it as a map key can make the entry unreachable; keys are not snapshotted on insert yet | Use immutable keys or re-insert after mutation |
 | Enum payload access | Fields cannot be read by name; only positional `match` binding works | Match the variant |
 | Enum to integer | `enumValue as int` is rejected with E0363 | Store the numeric value in a separate field or map |
 
@@ -29,7 +28,6 @@ This page records behavior that is missing, inconsistent, or surprising in `0.4.
 | Match exhaustiveness | Checked at runtime, not compile time; a missing arm aborts | Include `_` or every variant |
 | Union narrowing with `match` | A type-name arm such as `case Dog ->` is rejected with E0364 because it would otherwise bind every value; `match` does not narrow a union by type | Use `is` and `as`/`as?` |
 | `some(x)` as an expression | Rejected with E0351 and a note naming the supported forms | Construct an option with a typed `let`, for example `let v: int? = 3` |
-| `x == none` | Rejected with E0308 and a note naming the supported forms | Use `isNone()`, `if (let none = value)`, or `if (let some(v) = value)` |
 
 ## Object model
 

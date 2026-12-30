@@ -65,7 +65,7 @@ A missing arm is a runtime failure, not a compile-time error. Include every vari
 
 ## Equality and hashing
 
-Unit variants compare by identity:
+Enums compare structurally: same variant tag and field-wise equal payloads, with nested composites compared recursively and classes by identity.
 
 ```pkl
 println(str(Suit.Hearts == Suit.Hearts))

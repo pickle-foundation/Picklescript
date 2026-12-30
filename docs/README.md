@@ -65,6 +65,8 @@ Version `0.4.2` adds pure-Pickle Ed25519 verification, signed registry metadata 
 
 Version `0.4.3` adds range membership with `in`, match range patterns, `try` expressions, rest parameters, and named and default arguments on builtin and function-value calls. `#[deprecated]` reports warnings with an optional `since:` note and `--deny-deprecated` promotes them to errors. Closure mutation remains a documented limitation: captured locals stay by value.
 
+The `0.5.0` development line makes `==` and `!=` structural for lists, maps, tuples, options, enums and structs while classes and interfaces stay identity-based. Options compare with `none` directly, and map keys use the same equality and hashing contract, including identity-based class keys and IEEE float key rules.
+
 ## Conventions
 
 - Code blocks marked `pkl` are PickleScript.
